@@ -18,6 +18,7 @@ export interface UseEventStreamOptions {
   fetchImpl?: typeof fetch;
   onEvent?: (event: FactoryEvent) => void;
   onResync?: () => void | Promise<void>;
+  onUnauthorized?: () => void;
 }
 
 export interface UseEventStreamResult {
@@ -135,6 +136,7 @@ export function useEventStream(
     fetchImpl,
     onEvent,
     onResync,
+    onUnauthorized,
   } = options;
 
   const [status, setStatus] = useState<EventStreamStatus>(
@@ -145,18 +147,29 @@ export function useEventStream(
   const [error, setError] = useState<string | null>(null);
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
 
+  const streamKey = `${url}::${runId ?? ""}`;
+  const prevStreamKeyRef = useRef<string>(streamKey);
   const lastEventIdRef = useRef<number | null>(null);
   const onEventRef = useRef(onEvent);
   const onResyncRef = useRef(onResync);
+  const onUnauthorizedRef = useRef(onUnauthorized);
 
   onEventRef.current = onEvent;
   onResyncRef.current = onResync;
+  onUnauthorizedRef.current = onUnauthorized;
 
   const clearEvents = useCallback(() => {
     setEvents([]);
   }, []);
 
   useEffect(() => {
+    if (prevStreamKeyRef.current !== streamKey) {
+      prevStreamKeyRef.current = streamKey;
+      lastEventIdRef.current = null;
+      setLastEventId(null);
+      setEvents([]);
+    }
+
     if (!enabled) {
       setStatus("disconnected");
       return;
@@ -265,7 +278,20 @@ export function useEventStream(
         }
 
         if (!response.ok) {
+          if (response.status === 401 || response.status === 403) {
+            clearPendingTimer();
+            setStatus("disconnected");
+            setReconnectAttempt(0);
+            setError(`SSE stream unauthorized (HTTP ${response.status})`);
+            onUnauthorizedRef.current?.();
+            return;
+          }
           scheduleReconnect(`SSE connection failed with HTTP ${response.status}`);
+          return;
+        }
+
+        if (!response.body) {
+          scheduleReconnect("SSE stream missing readable body");
           return;
         }
 
@@ -282,18 +308,13 @@ export function useEventStream(
           });
         }
 
-        if (!response.body) {
-          scheduleReconnect("SSE stream missing readable body");
-          return;
-        }
-
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
 
         while (!disposed && !controller.signal.aborted) {
           const { done, value } = await reader.read();
-          if (done) {
+          if (disposed || controller.signal.aborted || done) {
             break;
           }
           buffer += decoder.decode(value, { stream: true });

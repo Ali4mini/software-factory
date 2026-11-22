@@ -452,4 +452,153 @@ describe("API Client & SSE Hook", () => {
     expect(screen.getByTestId("operator-identity")).toHaveTextContent("operator");
     expect(screen.getByTestId("sse-status-pill")).toHaveTextContent("SSE Live");
   });
+
+  it("useEventStream resets Last-Event-ID and clears events when runId changes", async () => {
+    vi.useFakeTimers();
+
+    const run1Event = {
+      id: 101,
+      run_id: "run-1",
+      event_type: "step_started",
+      actor_type: "system",
+      actor_id: "scheduler",
+      payload_json: "{}",
+      created_at: "2026-11-22T12:00:00Z",
+    };
+    const run2Event = {
+      id: 5,
+      run_id: "run-2",
+      event_type: "run_queued",
+      actor_type: "system",
+      actor_id: "scheduler",
+      payload_json: "{}",
+      created_at: "2026-11-22T12:05:00Z",
+    };
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          makeSSEStream(
+            [`id: 101\nevent: step_started\ndata: ${JSON.stringify(run1Event)}\n\n`],
+            true
+          ),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          makeSSEStream(
+            [`id: 5\nevent: run_queued\ndata: ${JSON.stringify(run2Event)}\n\n`],
+            true
+          ),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } }
+        )
+      );
+
+    const { result, rerender, unmount } = renderHook(
+      ({ runId }: { runId: string }) =>
+        useEventStream({
+          runId,
+          token: "op-token",
+          fetchImpl: fetchMock,
+        }),
+      { initialProps: { runId: "run-1" } }
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/v1/events/stream?run_id=run-1");
+    expect(result.current.lastEventId).toBe(101);
+    expect(result.current.events).toHaveLength(1);
+    expect(result.current.events[0].run_id).toBe("run-1");
+
+    // Switch to run-2: must reset Last-Event-ID and clear old run-1 events
+    rerender({ runId: "run-2" });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [url2, init2] = fetchMock.mock.calls[1];
+    expect(url2).toBe("/api/v1/events/stream?run_id=run-2");
+    expect((init2?.headers as Record<string, string>)["Last-Event-ID"]).toBeUndefined();
+    expect(result.current.lastEventId).toBe(5);
+    expect(result.current.events).toHaveLength(1);
+    expect(result.current.events[0].run_id).toBe("run-2");
+
+    unmount();
+  });
+
+  it("useEventStream stops retrying and calls onUnauthorized on 401/403", async () => {
+    vi.useFakeTimers();
+
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: "unauthorized" }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+    const onUnauthorized = vi.fn();
+
+    const { result, unmount } = renderHook(() =>
+      useEventStream({
+        token: "bad-token",
+        fetchImpl: fetchMock,
+        onUnauthorized,
+        initialBackoffMs: 500,
+      })
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+
+    expect(result.current.status).toBe("disconnected");
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10000);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    unmount();
+  });
+
+  it("api client checks existing headers case-insensitively without duplicating", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+
+    const client = new FactoryAPIClient({
+      token: "default-token",
+      fetchImpl: fetchMock,
+    });
+
+    // Use custom lowercase headers via public method or request override
+    await (client as unknown as {
+      request: <T>(path: string, init?: RequestInit) => Promise<T>;
+    }).request("/api/v1/runs/run-1/answer", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer custom-token",
+        "content-type": "application/custom+json",
+      },
+      body: JSON.stringify({ answer: "yes" }),
+    });
+
+    const [, init] = fetchMock.mock.calls[0];
+    const hdrs = init?.headers as Record<string, string>;
+    expect(hdrs["authorization"]).toBe("Bearer custom-token");
+    expect(hdrs["Authorization"]).toBeUndefined();
+    expect(hdrs["content-type"]).toBe("application/custom+json");
+    expect(hdrs["Content-Type"]).toBeUndefined();
+  });
 });

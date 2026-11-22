@@ -508,12 +508,17 @@ export class FactoryAPIClient {
       });
     }
 
+    const hasHeader = (name: string): boolean => {
+      const lower = name.toLowerCase();
+      return Object.keys(headers).some((k) => k.toLowerCase() === lower);
+    };
+
     const token = this.resolveToken();
-    if (token && !headers["Authorization"]) {
+    if (token && !hasHeader("authorization")) {
       headers["Authorization"] = `Bearer ${token}`;
     }
 
-    if (init.body !== undefined && !headers["Content-Type"]) {
+    if (init.body !== undefined && !hasHeader("content-type")) {
       headers["Content-Type"] = "application/json";
     }
 

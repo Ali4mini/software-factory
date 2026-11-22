@@ -234,10 +234,17 @@ export function App() {
     [refreshSnapshot]
   );
 
+  const handleStreamUnauthorized = useCallback(() => {
+    setPrincipal(null);
+    setAuthRequired(true);
+    setAuthModalOpen(true);
+  }, []);
+
   const stream = useEventStream({
     enabled: !authRequired,
     onEvent: handleStreamEvent,
     onResync: refreshSnapshot,
+    onUnauthorized: handleStreamUnauthorized,
   });
 
   const handleTokenSubmit = async (e: FormEvent) => {
