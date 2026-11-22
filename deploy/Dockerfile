@@ -21,7 +21,8 @@ RUN mkdir -p /out && \
     go build -trimpath -ldflags "-s -w" -o /out/factory-plugin-planner ./plugins/planner && \
     go build -trimpath -ldflags "-s -w" -o /out/factory-plugin-coder ./plugins/coder && \
     go build -trimpath -ldflags "-s -w" -o /out/factory-plugin-reviewer ./plugins/reviewer && \
-    go build -trimpath -ldflags "-s -w" -o /out/factory-plugin-release ./plugins/release
+    go build -trimpath -ldflags "-s -w" -o /out/factory-plugin-release ./plugins/release && \
+    go build -trimpath -ldflags "-s -w" -o /out/factory-plugin-retro ./plugins/retro
 
 FROM alpine:3.21
 
@@ -35,6 +36,7 @@ COPY --from=builder /out/factory-plugin-planner /usr/local/bin/factory-plugin-pl
 COPY --from=builder /out/factory-plugin-coder /usr/local/bin/factory-plugin-coder
 COPY --from=builder /out/factory-plugin-reviewer /usr/local/bin/factory-plugin-reviewer
 COPY --from=builder /out/factory-plugin-release /usr/local/bin/factory-plugin-release
+COPY --from=builder /out/factory-plugin-retro /usr/local/bin/factory-plugin-retro
 
 EXPOSE 8080
 

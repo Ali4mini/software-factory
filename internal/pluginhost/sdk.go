@@ -65,6 +65,37 @@ type ReviewFinding struct {
 	Rule     string `json:"rule,omitempty"`
 }
 
+// RetroCluster summarizes a recurring failure or rule-violation cluster passed to
+// the retro agent for classification and proposal generation.
+type RetroCluster struct {
+	PatternHash              string   `json:"pattern_hash"`
+	Category                 string   `json:"category"`
+	Signature                string   `json:"signature"`
+	Occurrences              int      `json:"occurrences"`
+	RunIDs                   []string `json:"run_ids,omitempty"`
+	SampleLogs               []string `json:"sample_logs,omitempty"`
+	PreferDeterministicCheck bool     `json:"prefer_deterministic_check,omitempty"`
+}
+
+// RetroFileChange represents a single file create, update, or delete proposed by the retro agent.
+type RetroFileChange struct {
+	Path    string `json:"path"`
+	Content string `json:"content,omitempty"`
+	Delete  bool   `json:"delete,omitempty"`
+}
+
+// RetroProposal represents one actionable improvement proposal emitted by the retro agent.
+type RetroProposal struct {
+	PatternHash string            `json:"pattern_hash"`
+	ActionType  string            `json:"action_type"` // "project_pr" | "project_issue" | "core_issue"
+	Title       string            `json:"title"`
+	Body        string            `json:"body"`
+	TargetRepo  string            `json:"target_repo"`
+	Files       []RetroFileChange `json:"files,omitempty"`
+	Patch       string            `json:"patch,omitempty"`
+	Summary     string            `json:"summary,omitempty"`
+}
+
 // AgentRunParams is the request payload for agent.run across built-in crew plugins.
 type AgentRunParams struct {
 	Mode            string             `json:"mode,omitempty"` // "prepare" | "parse" | ""
@@ -97,6 +128,10 @@ type AgentRunParams struct {
 	Round           int                `json:"round,omitempty"`
 	RawAgentOutput  string             `json:"raw_agent_output,omitempty"`
 	Usage           *Usage             `json:"usage,omitempty"`
+	ProjectRepo     string             `json:"project_repo,omitempty"`
+	CoreRepo        string             `json:"core_repo,omitempty"`
+	MaxPRsRemaining *int               `json:"max_prs_remaining,omitempty"`
+	Clusters        []RetroCluster     `json:"clusters,omitempty"`
 }
 
 // AgentRunResult is the structured response payload returned by agent.run.
@@ -115,6 +150,7 @@ type AgentRunResult struct {
 	PRTitle          string          `json:"pr_title,omitempty"`
 	PRBody           string          `json:"pr_body,omitempty"`
 	ShouldAutoMerge  bool            `json:"should_auto_merge,omitempty"`
+	Proposals        []RetroProposal `json:"proposals,omitempty"`
 	Usage            Usage           `json:"usage,omitempty"`
 }
 

@@ -1,0 +1,1414 @@
+package retro
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Ali4mini/software-factory/internal/config"
+	"github.com/Ali4mini/software-factory/internal/harness"
+	"github.com/Ali4mini/software-factory/internal/pluginhost"
+	"github.com/Ali4mini/software-factory/internal/sandbox"
+	"github.com/Ali4mini/software-factory/internal/store"
+)
+
+const (
+	// ModeApply runs retrospective analysis and applies guardrailed project PRs and issues.
+	ModeApply = "apply"
+	// ModeScan runs retrospective analysis and classification without mutating repos or retro_actions.
+	ModeScan = "scan"
+
+	// KnobMaxPRsPerWeek is the runtime_knobs key overriding retro.max_prs_per_week within safe bounds.
+	KnobMaxPRsPerWeek = "retro_max_prs_per_week"
+
+	defaultRiskyLabel    = "risky"
+	defaultGitHubPlugin  = "github"
+	defaultRetroPlugin   = "retro"
+	defaultRetroHarness  = "claude-code"
+	maxKnobWeeklyPRCap   = 20
+	retroCleanupTimeout  = 30 * time.Second
+	retroBranchMaxSuffix = 12
+)
+
+// PluginCaller abstracts JSON-RPC 2.0 calls to built-in or external plugins.
+type PluginCaller interface {
+	Call(ctx context.Context, pluginName, method string, params, out any) error
+}
+
+// SandboxBackend abstracts sandbox execution, verification, and git workspace operations.
+type SandboxBackend interface {
+	PrepareWorkspace(ctx context.Context, runID, repoHTTPS, baseBranch, branch, token string) (string, error)
+	RunInSandbox(ctx context.Context, req sandbox.ExecRequest) (sandbox.ExecResult, error)
+	RunVerify(ctx context.Context, runID, workspaceDir string, verify config.VerifyConfig) (sandbox.VerifyReport, error)
+	PushBranch(ctx context.Context, workspaceDir, branch, token string) error
+	CleanupRun(ctx context.Context, runID string) error
+}
+
+// VerifyRunner runs deterministic project verification checks before any retro PR is pushed.
+type VerifyRunner interface {
+	RunVerify(ctx context.Context, runID, workspaceDir string, verify config.VerifyConfig) (sandbox.VerifyReport, error)
+}
+
+// WorkspaceManager manages ephemeral project branch checkouts for retro PR preparation.
+type WorkspaceManager interface {
+	PrepareWorkspace(ctx context.Context, runID, repoHTTPS, baseBranch, branch, token string) (string, error)
+	PushBranch(ctx context.Context, workspaceDir, branch, token string) error
+	CleanupRun(ctx context.Context, runID string) error
+}
+
+// OpenPRInput carries parameters for opening a retro pull request.
+type OpenPRInput struct {
+	Repo      string
+	Title     string
+	Body      string
+	Head      string
+	Base      string
+	Draft     bool
+	AutoMerge bool
+	RiskLevel string
+	Labels    []string
+}
+
+// OpenPROutput reports the opened pull request number and URL.
+type OpenPROutput struct {
+	PRNumber int
+	URL      string
+}
+
+// CreateIssueInput carries parameters for filing a project or core GitHub issue.
+type CreateIssueInput struct {
+	Repo   string
+	Title  string
+	Body   string
+	Labels []string
+}
+
+// CreateIssueOutput reports the created issue number and URL.
+type CreateIssueOutput struct {
+	IssueNumber int
+	URL         string
+}
+
+// RepoActions abstracts GitHub repository mutations (opening PRs, adding labels, filing issues).
+// Notice it intentionally exposes no merge method so retro PRs can never auto-merge.
+type RepoActions interface {
+	OpenPR(ctx context.Context, in OpenPRInput) (OpenPROutput, error)
+	AddLabels(ctx context.Context, repo string, issueOrPR int, labels []string) error
+	CreateIssue(ctx context.Context, in CreateIssueInput) (CreateIssueOutput, error)
+}
+
+// ClassifyRequest passes recurring failure clusters and repo context to a RetroClassifier.
+type ClassifyRequest struct {
+	RunID           string
+	WorkspaceDir    string
+	ProjectRepo     string
+	CoreRepo        string
+	ProjectRules    string
+	VerifySummary   string
+	MaxPRsRemaining int
+	Clusters        []Cluster
+}
+
+// RetroClassifier classifies recurring failure clusters into concrete retro proposals.
+type RetroClassifier interface {
+	Classify(ctx context.Context, req ClassifyRequest) ([]pluginhost.RetroProposal, error)
+}
+
+// Compile-time checks verifying real host/sandbox types satisfy executor interfaces.
+var (
+	_ PluginCaller     = (*pluginhost.Host)(nil)
+	_ SandboxBackend   = (*sandbox.Runner)(nil)
+	_ VerifyRunner     = (*sandbox.Runner)(nil)
+	_ WorkspaceManager = (*sandbox.Runner)(nil)
+)
+
+// ExecutorDeps configures dependencies for the guardrailed retro Executor.
+type ExecutorDeps struct {
+	Store        *store.Store
+	Config       *config.Config
+	Host         PluginCaller
+	Sandbox      SandboxBackend
+	Harnesses    *harness.Registry
+	Classifier   RetroClassifier
+	Repo         RepoActions
+	Verify       VerifyRunner
+	Workspace    WorkspaceManager
+	GitHubToken  string
+	RepoHTTPS    string
+	GitHubPlugin string
+	RetroPlugin  string
+	Window       time.Duration
+	Now          func() time.Time
+	Logger       *slog.Logger
+}
+
+// ActionOutcome describes the result of handling a single retro proposal.
+type ActionOutcome struct {
+	PatternHash string `json:"pattern_hash"`
+	ActionType  string `json:"action_type"`
+	TargetRepo  string `json:"target_repo"`
+	TargetURL   string `json:"target_url,omitempty"`
+	Outcome     string `json:"outcome"` // applied|downgraded_cap|verify_failed|skipped_duplicate|error|scanned
+	Error       string `json:"error,omitempty"`
+}
+
+// RetroSummary summarizes a completed scan or apply retro execution.
+type RetroSummary struct {
+	RunID              string                     `json:"run_id"`
+	Mode               string                     `json:"mode"`
+	TriggerActor       string                     `json:"trigger_actor"`
+	ClustersFound      int                        `json:"clusters_found"`
+	WeeklyPRCap        int                        `json:"weekly_pr_cap"`
+	WeeklyPRsUsed      int                        `json:"weekly_prs_used"`
+	WeeklyPRsRemaining int                        `json:"weekly_prs_remaining"`
+	PRsOpened          int                        `json:"prs_opened"`
+	ProjectIssuesFiled int                        `json:"project_issues_filed"`
+	CoreIssuesFiled    int                        `json:"core_issues_filed"`
+	DowngradedToIssue  int                        `json:"downgraded_to_issue"`
+	VerifyFailures     int                        `json:"verify_failures"`
+	SkippedDuplicates  int                        `json:"skipped_duplicates"`
+	Clusters           []Cluster                  `json:"clusters,omitempty"`
+	Proposals          []pluginhost.RetroProposal `json:"proposals,omitempty"`
+	Results            []ActionOutcome            `json:"results,omitempty"`
+}
+
+// Executor runs retrospective analysis, invokes the retro agent classifier,
+// and enforces P2/D17 guardrails: core issues-only, verify-gated never-auto-merge
+// project PRs, weekly PR caps with runtime knob overrides, and deduplication.
+type Executor struct {
+	store        *store.Store
+	cfg          *config.Config
+	host         PluginCaller
+	sandbox      SandboxBackend
+	harnesses    *harness.Registry
+	classifier   RetroClassifier
+	repo         RepoActions
+	verify       VerifyRunner
+	workspace    WorkspaceManager
+	githubToken  string
+	repoHTTPS    string
+	githubPlugin string
+	retroPlugin  string
+	window       time.Duration
+	now          func() time.Time
+	logger       *slog.Logger
+}
+
+// NewExecutor constructs a guardrailed retro Executor with sensible production defaults.
+func NewExecutor(deps ExecutorDeps) *Executor {
+	logger := deps.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	harnesses := deps.Harnesses
+	if harnesses == nil {
+		harnesses = harness.NewDefaultRegistry()
+	}
+	ghPlugin := resolvePluginName(deps.GitHubPlugin, defaultGitHubPlugin)
+	retroPlugin := defaultRetroPlugin
+	if deps.Config != nil {
+		retroPlugin = resolvePluginName(deps.Config.Retro.Plugin, retroPlugin)
+	}
+	if strings.TrimSpace(deps.RetroPlugin) != "" {
+		retroPlugin = resolvePluginName(deps.RetroPlugin, retroPlugin)
+	}
+	repoHTTPS := strings.TrimSpace(deps.RepoHTTPS)
+	if repoHTTPS == "" && deps.Config != nil && strings.TrimSpace(deps.Config.Project.Repo) != "" {
+		repoHTTPS = "https://github.com/" + strings.TrimSpace(deps.Config.Project.Repo) + ".git"
+	}
+	window := deps.Window
+	if window <= 0 {
+		window = defaultWindow
+	}
+	nowFn := deps.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+
+	verify := deps.Verify
+	if verify == nil && deps.Sandbox != nil {
+		verify = deps.Sandbox
+	}
+	workspace := deps.Workspace
+	if workspace == nil && deps.Sandbox != nil {
+		workspace = deps.Sandbox
+	}
+	repo := deps.Repo
+	if repo == nil && deps.Host != nil {
+		repo = &pluginRepoActions{
+			plugins:      deps.Host,
+			githubPlugin: ghPlugin,
+		}
+	}
+	classifier := deps.Classifier
+	if classifier == nil && deps.Host != nil {
+		classifier = &pluginRetroClassifier{
+			cfg:         deps.Config,
+			plugins:     deps.Host,
+			sandbox:     deps.Sandbox,
+			harnesses:   harnesses,
+			retroPlugin: retroPlugin,
+			repoHTTPS:   repoHTTPS,
+			githubToken: deps.GitHubToken,
+			logger:      logger,
+		}
+	}
+
+	return &Executor{
+		store:        deps.Store,
+		cfg:          deps.Config,
+		host:         deps.Host,
+		sandbox:      deps.Sandbox,
+		harnesses:    harnesses,
+		classifier:   classifier,
+		repo:         repo,
+		verify:       verify,
+		workspace:    workspace,
+		githubToken:  deps.GitHubToken,
+		repoHTTPS:    repoHTTPS,
+		githubPlugin: ghPlugin,
+		retroPlugin:  retroPlugin,
+		window:       window,
+		now:          nowFn,
+		logger:       logger,
+	}
+}
+
+// RunRetro executes a retrospective pass in "scan" (read-only) or "apply" mode.
+func (e *Executor) RunRetro(ctx context.Context, triggerActor string, mode string) (RetroSummary, error) {
+	if e == nil || e.store == nil || e.cfg == nil {
+		return RetroSummary{}, errors.New("retro: store and config are required")
+	}
+
+	normMode := strings.ToLower(strings.TrimSpace(mode))
+	if normMode == "" {
+		normMode = ModeApply
+	}
+	if normMode != ModeScan && normMode != ModeApply {
+		return RetroSummary{}, fmt.Errorf("retro: invalid mode %q (expected %q or %q)", mode, ModeScan, ModeApply)
+	}
+
+	actorID := strings.TrimSpace(triggerActor)
+	if actorID == "" {
+		actorID = "system"
+	}
+	actorType := resolveActorType(actorID)
+
+	now := e.now().UTC()
+	runID := newRetroID("retro-run")
+	prCap := e.resolveWeeklyPRCap(ctx)
+	prsUsed, err := e.store.CountRetroPRsSince(ctx, now.Add(-7*24*time.Hour))
+	if err != nil {
+		return RetroSummary{}, fmt.Errorf("retro: count weekly PRs: %w", err)
+	}
+
+	summary := RetroSummary{
+		RunID:              runID,
+		Mode:               normMode,
+		TriggerActor:       actorID,
+		WeeklyPRCap:        prCap,
+		WeeklyPRsUsed:      prsUsed,
+		WeeklyPRsRemaining: maxInt(0, prCap-prsUsed),
+	}
+
+	e.appendEvent(ctx, "retro_run_started", actorType, actorID, map[string]any{
+		"retro_run_id":  runID,
+		"mode":          normMode,
+		"weekly_pr_cap": prCap,
+		"weekly_prs_used": prsUsed,
+	})
+
+	finishWithError := func(err error) (RetroSummary, error) {
+		e.appendEvent(context.Background(), "retro_run_finished", actorType, actorID, map[string]any{
+			"retro_run_id": runID,
+			"mode":         normMode,
+			"status":       "failed",
+			"error":        err.Error(),
+		})
+		return summary, err
+	}
+
+	minOccurrences := e.cfg.Retro.MinOccurrences
+	if minOccurrences < 1 {
+		minOccurrences = 3
+	}
+
+	clusters, err := Analyze(ctx, e.store, e.window, minOccurrences)
+	if err != nil {
+		return finishWithError(fmt.Errorf("retro: analyze clusters: %w", err))
+	}
+	summary.ClustersFound = len(clusters)
+	summary.Clusters = clusters
+
+	if len(clusters) == 0 {
+		if normMode == ModeScan {
+			e.appendEvent(ctx, "retro_scan_completed", actorType, actorID, map[string]any{
+				"retro_run_id":    runID,
+				"clusters_found":  0,
+				"proposals_count": 0,
+			})
+		}
+		e.appendEvent(ctx, "retro_run_finished", actorType, actorID, map[string]any{
+			"retro_run_id":   runID,
+			"mode":           normMode,
+			"status":         "completed",
+			"clusters_found": 0,
+		})
+		return summary, nil
+	}
+
+	if e.classifier == nil {
+		return finishWithError(errors.New("retro: classifier is not configured"))
+	}
+
+	proposals, err := e.classifier.Classify(ctx, ClassifyRequest{
+		RunID:           runID,
+		ProjectRepo:     strings.TrimSpace(e.cfg.Project.Repo),
+		CoreRepo:        strings.TrimSpace(e.cfg.Retro.CoreRepo),
+		VerifySummary:   formatVerifyConfigSummary(e.cfg.Verify),
+		MaxPRsRemaining: summary.WeeklyPRsRemaining,
+		Clusters:        clusters,
+	})
+	if err != nil {
+		return finishWithError(fmt.Errorf("retro: classify clusters: %w", err))
+	}
+
+	projectRepo := strings.TrimSpace(e.cfg.Project.Repo)
+	coreRepo := strings.TrimSpace(e.cfg.Retro.CoreRepo)
+
+	// Normalize core_repo guardrails in proposals preview as well.
+	normalizedProposals := make([]pluginhost.RetroProposal, 0, len(proposals))
+	for _, p := range proposals {
+		np := p
+		np.PatternHash = strings.TrimSpace(np.PatternHash)
+		np.ActionType = strings.ToLower(strings.TrimSpace(np.ActionType))
+		np.TargetRepo = strings.TrimSpace(np.TargetRepo)
+		if isCoreTargetedProposal(np, coreRepo) {
+			np.ActionType = store.RetroActionCoreIssue
+			if coreRepo != "" {
+				np.TargetRepo = coreRepo
+			}
+			np.Files = nil
+			np.Patch = ""
+		} else if np.TargetRepo == "" {
+			np.TargetRepo = projectRepo
+		}
+		normalizedProposals = append(normalizedProposals, np)
+	}
+	summary.Proposals = normalizedProposals
+
+	if normMode == ModeScan {
+		for _, p := range normalizedProposals {
+			summary.Results = append(summary.Results, ActionOutcome{
+				PatternHash: p.PatternHash,
+				ActionType:  p.ActionType,
+				TargetRepo:  p.TargetRepo,
+				Outcome:     "scanned",
+			})
+		}
+		e.appendEvent(ctx, "retro_scan_completed", actorType, actorID, map[string]any{
+			"retro_run_id":    runID,
+			"clusters_found":  len(clusters),
+			"proposals_count": len(normalizedProposals),
+		})
+		e.appendEvent(ctx, "retro_run_finished", actorType, actorID, map[string]any{
+			"retro_run_id":    runID,
+			"mode":            normMode,
+			"status":          "completed",
+			"clusters_found":  len(clusters),
+			"proposals_count": len(normalizedProposals),
+		})
+		return summary, nil
+	}
+
+	if e.repo == nil {
+		return finishWithError(errors.New("retro: repo actions dependency is required in apply mode"))
+	}
+
+	clusterByHash := make(map[string]Cluster, len(clusters))
+	for _, c := range clusters {
+		clusterByHash[c.PatternHash] = c
+	}
+
+	seenPatterns := make(map[string]bool)
+	capReachedEmitted := false
+
+	for i, rawProp := range proposals {
+		patternHash := strings.TrimSpace(rawProp.PatternHash)
+		if patternHash == "" {
+			summary.Results = append(summary.Results, ActionOutcome{
+				ActionType: rawProp.ActionType,
+				Outcome:    "error",
+				Error:      "missing pattern_hash",
+			})
+			continue
+		}
+
+		if seenPatterns[patternHash] {
+			summary.SkippedDuplicates++
+			summary.Results = append(summary.Results, ActionOutcome{
+				PatternHash: patternHash,
+				ActionType:  rawProp.ActionType,
+				Outcome:     "skipped_duplicate",
+			})
+			continue
+		}
+
+		acted, err := e.store.HasRetroAction(ctx, patternHash)
+		if err != nil {
+			summary.Results = append(summary.Results, ActionOutcome{
+				PatternHash: patternHash,
+				ActionType:  rawProp.ActionType,
+				Outcome:     "error",
+				Error:       err.Error(),
+			})
+			continue
+		}
+		if acted {
+			seenPatterns[patternHash] = true
+			summary.SkippedDuplicates++
+			summary.Results = append(summary.Results, ActionOutcome{
+				PatternHash: patternHash,
+				ActionType:  rawProp.ActionType,
+				Outcome:     "skipped_duplicate",
+			})
+			continue
+		}
+
+		cluster, hasCluster := clusterByHash[patternHash]
+		occurrences := cluster.Occurrences
+		if !hasCluster || occurrences < 1 {
+			occurrences = 1
+		}
+
+		// Review Focus #2: Core bugs = issues ONLY, never PR (even if LLM proposed project_pr targeting core_repo).
+		if isCoreTargetedProposal(rawProp, coreRepo) {
+			if coreRepo == "" {
+				summary.Results = append(summary.Results, ActionOutcome{
+					PatternHash: patternHash,
+					ActionType:  store.RetroActionCoreIssue,
+					Outcome:     "error",
+					Error:       "retro.core_repo is not configured",
+				})
+				continue
+			}
+
+			downgradedFromPR := strings.EqualFold(strings.TrimSpace(rawProp.ActionType), store.RetroActionProjectPR)
+			issueOut, err := e.repo.CreateIssue(ctx, CreateIssueInput{
+				Repo:   coreRepo,
+				Title:  fallbackTitle(rawProp.Title, "Retro core issue"),
+				Body:   formatCoreIssueBody(rawProp, cluster, projectRepo),
+				Labels: []string{"retro"},
+			})
+			if err != nil {
+				summary.Results = append(summary.Results, ActionOutcome{
+					PatternHash: patternHash,
+					ActionType:  store.RetroActionCoreIssue,
+					TargetRepo:  coreRepo,
+					Outcome:     "error",
+					Error:       err.Error(),
+				})
+				continue
+			}
+
+			if err := e.store.RecordRetroAction(ctx, store.RetroAction{
+				PatternHash: patternHash,
+				Occurrences: occurrences,
+				ActionType:  store.RetroActionCoreIssue,
+				TargetURL:   issueOut.URL,
+				CreatedAt:   e.now().UTC(),
+			}); err != nil {
+				summary.Results = append(summary.Results, ActionOutcome{
+					PatternHash: patternHash,
+					ActionType:  store.RetroActionCoreIssue,
+					TargetRepo:  coreRepo,
+					TargetURL:   issueOut.URL,
+					Outcome:     "error",
+					Error:       err.Error(),
+				})
+				continue
+			}
+
+			seenPatterns[patternHash] = true
+			summary.CoreIssuesFiled++
+			e.appendEvent(ctx, "retro_core_issue_filed", actorType, actorID, map[string]any{
+				"retro_run_id":      runID,
+				"pattern_hash":      patternHash,
+				"repo":              coreRepo,
+				"issue_number":      issueOut.IssueNumber,
+				"url":               issueOut.URL,
+				"downgraded_from_pr": downgradedFromPR,
+			})
+			summary.Results = append(summary.Results, ActionOutcome{
+				PatternHash: patternHash,
+				ActionType:  store.RetroActionCoreIssue,
+				TargetRepo:  coreRepo,
+				TargetURL:   issueOut.URL,
+				Outcome:     "applied",
+			})
+			continue
+		}
+
+		actionType := strings.ToLower(strings.TrimSpace(rawProp.ActionType))
+		switch actionType {
+		case store.RetroActionProjectPR:
+			// Review Focus #4: Weekly PR cap & runtime knob override.
+			if prsUsed >= prCap {
+				if !capReachedEmitted {
+					capReachedEmitted = true
+					e.appendEvent(ctx, "retro_cap_reached", actorType, actorID, map[string]any{
+						"retro_run_id":    runID,
+						"weekly_pr_cap":   prCap,
+						"weekly_prs_used": prsUsed,
+						"pattern_hash":    patternHash,
+					})
+				}
+
+				issueOut, err := e.repo.CreateIssue(ctx, CreateIssueInput{
+					Repo:   projectRepo,
+					Title:  fallbackTitle(rawProp.Title, "Retro improvement"),
+					Body:   formatCapDowngradedIssueBody(rawProp, cluster, prsUsed, prCap),
+					Labels: []string{"retro"},
+				})
+				if err != nil {
+					summary.Results = append(summary.Results, ActionOutcome{
+						PatternHash: patternHash,
+						ActionType:  store.RetroActionProjectIssue,
+						TargetRepo:  projectRepo,
+						Outcome:     "error",
+						Error:       err.Error(),
+					})
+					continue
+				}
+
+				if err := e.store.RecordRetroAction(ctx, store.RetroAction{
+					PatternHash: patternHash,
+					Occurrences: occurrences,
+					ActionType:  store.RetroActionProjectIssue,
+					TargetURL:   issueOut.URL,
+					CreatedAt:   e.now().UTC(),
+				}); err != nil {
+					summary.Results = append(summary.Results, ActionOutcome{
+						PatternHash: patternHash,
+						ActionType:  store.RetroActionProjectIssue,
+						TargetRepo:  projectRepo,
+						TargetURL:   issueOut.URL,
+						Outcome:     "error",
+						Error:       err.Error(),
+					})
+					continue
+				}
+
+				seenPatterns[patternHash] = true
+				summary.ProjectIssuesFiled++
+				summary.DowngradedToIssue++
+				e.appendEvent(ctx, "retro_project_issue_filed", actorType, actorID, map[string]any{
+					"retro_run_id":    runID,
+					"pattern_hash":    patternHash,
+					"repo":            projectRepo,
+					"issue_number":    issueOut.IssueNumber,
+					"url":             issueOut.URL,
+					"downgraded_from": store.RetroActionProjectPR,
+					"reason":          "weekly_pr_cap_reached",
+				})
+				summary.Results = append(summary.Results, ActionOutcome{
+					PatternHash: patternHash,
+					ActionType:  store.RetroActionProjectIssue,
+					TargetRepo:  projectRepo,
+					TargetURL:   issueOut.URL,
+					Outcome:     "downgraded_cap",
+				})
+				continue
+			}
+
+			// Review Focus #3: Apply in project workspace/branch, pass verify gate first, NEVER auto-merge!
+			outcome := e.executeProjectPR(ctx, runID, i, actorType, actorID, projectRepo, rawProp, cluster, occurrences)
+			summary.Results = append(summary.Results, outcome)
+			switch outcome.Outcome {
+			case "applied":
+				seenPatterns[patternHash] = true
+				prsUsed++
+				summary.PRsOpened++
+			case "verify_failed":
+				summary.VerifyFailures++
+			}
+
+		case store.RetroActionProjectIssue:
+			issueOut, err := e.repo.CreateIssue(ctx, CreateIssueInput{
+				Repo:   projectRepo,
+				Title:  fallbackTitle(rawProp.Title, "Retro project issue"),
+				Body:   formatProjectIssueBody(rawProp, cluster),
+				Labels: []string{"retro"},
+			})
+			if err != nil {
+				summary.Results = append(summary.Results, ActionOutcome{
+					PatternHash: patternHash,
+					ActionType:  store.RetroActionProjectIssue,
+					TargetRepo:  projectRepo,
+					Outcome:     "error",
+					Error:       err.Error(),
+				})
+				continue
+			}
+
+			if err := e.store.RecordRetroAction(ctx, store.RetroAction{
+				PatternHash: patternHash,
+				Occurrences: occurrences,
+				ActionType:  store.RetroActionProjectIssue,
+				TargetURL:   issueOut.URL,
+				CreatedAt:   e.now().UTC(),
+			}); err != nil {
+				summary.Results = append(summary.Results, ActionOutcome{
+					PatternHash: patternHash,
+					ActionType:  store.RetroActionProjectIssue,
+					TargetRepo:  projectRepo,
+					TargetURL:   issueOut.URL,
+					Outcome:     "error",
+					Error:       err.Error(),
+				})
+				continue
+			}
+
+			seenPatterns[patternHash] = true
+			summary.ProjectIssuesFiled++
+			e.appendEvent(ctx, "retro_project_issue_filed", actorType, actorID, map[string]any{
+				"retro_run_id": runID,
+				"pattern_hash": patternHash,
+				"repo":         projectRepo,
+				"issue_number": issueOut.IssueNumber,
+				"url":          issueOut.URL,
+			})
+			summary.Results = append(summary.Results, ActionOutcome{
+				PatternHash: patternHash,
+				ActionType:  store.RetroActionProjectIssue,
+				TargetRepo:  projectRepo,
+				TargetURL:   issueOut.URL,
+				Outcome:     "applied",
+			})
+
+		default:
+			summary.Results = append(summary.Results, ActionOutcome{
+				PatternHash: patternHash,
+				ActionType:  actionType,
+				Outcome:     "error",
+				Error:       fmt.Sprintf("unsupported retro action_type %q", rawProp.ActionType),
+			})
+		}
+	}
+
+	summary.WeeklyPRsUsed = prsUsed
+	summary.WeeklyPRsRemaining = maxInt(0, prCap-prsUsed)
+
+	e.appendEvent(ctx, "retro_run_finished", actorType, actorID, map[string]any{
+		"retro_run_id":         runID,
+		"mode":                 normMode,
+		"status":               "completed",
+		"clusters_found":       summary.ClustersFound,
+		"prs_opened":           summary.PRsOpened,
+		"project_issues_filed": summary.ProjectIssuesFiled,
+		"core_issues_filed":    summary.CoreIssuesFiled,
+		"downgraded_to_issue":  summary.DowngradedToIssue,
+		"verify_failures":      summary.VerifyFailures,
+		"weekly_pr_cap":        summary.WeeklyPRCap,
+		"weekly_prs_used":      summary.WeeklyPRsUsed,
+	})
+
+	return summary, nil
+}
+
+func (e *Executor) executeProjectPR(
+	ctx context.Context,
+	retroRunID string,
+	idx int,
+	actorType, actorID, projectRepo string,
+	prop pluginhost.RetroProposal,
+	cluster Cluster,
+	occurrences int,
+) ActionOutcome {
+	patternHash := strings.TrimSpace(prop.PatternHash)
+	outcome := ActionOutcome{
+		PatternHash: patternHash,
+		ActionType:  store.RetroActionProjectPR,
+		TargetRepo:  projectRepo,
+	}
+
+	if e.workspace == nil || e.verify == nil {
+		outcome.Outcome = "error"
+		outcome.Error = "workspace manager and verify runner are required for project_pr"
+		return outcome
+	}
+
+	if len(prop.Files) == 0 && strings.TrimSpace(prop.Patch) == "" {
+		outcome.Outcome = "error"
+		outcome.Error = "project_pr requires non-empty files or patch"
+		return outcome
+	}
+
+	baseBranch := strings.TrimSpace(e.cfg.Project.DefaultBranch)
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+	branchPrefix := strings.TrimSpace(e.cfg.Project.BranchPrefix)
+	if branchPrefix == "" {
+		branchPrefix = "factory/"
+	}
+	branch := fmt.Sprintf("%sretro-%s", branchPrefix, shortHash(patternHash))
+	wsRunID := fmt.Sprintf("%s-p%d", retroRunID, idx)
+
+	wsDir, err := e.workspace.PrepareWorkspace(ctx, wsRunID, e.repoHTTPS, baseBranch, branch, e.githubToken)
+	if err != nil {
+		outcome.Outcome = "error"
+		outcome.Error = fmt.Sprintf("prepare workspace: %v", err)
+		return outcome
+	}
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), retroCleanupTimeout)
+		defer cancel()
+		if cleanErr := e.workspace.CleanupRun(cleanCtx, wsRunID); cleanErr != nil {
+			e.logger.Warn("retro workspace cleanup failed", "ws_run_id", wsRunID, "error", cleanErr)
+		}
+	}()
+
+	if err := applyProposalChanges(wsDir, prop); err != nil {
+		e.appendEvent(ctx, "retro_pr_apply_failed", actorType, actorID, map[string]any{
+			"retro_run_id": retroRunID,
+			"pattern_hash": patternHash,
+			"error":        err.Error(),
+		})
+		outcome.Outcome = "error"
+		outcome.Error = fmt.Sprintf("apply proposal changes: %v", err)
+		return outcome
+	}
+
+	// Review Focus #3: Mandatory verify gate BEFORE pushing or opening PR.
+	report, verifyErr := e.verify.RunVerify(ctx, wsRunID, wsDir, e.cfg.Verify)
+	if verifyErr != nil || !report.Passed {
+		errMsg := ""
+		if verifyErr != nil {
+			errMsg = verifyErr.Error()
+		}
+		e.appendEvent(ctx, "retro_pr_verify_failed", actorType, actorID, map[string]any{
+			"retro_run_id": retroRunID,
+			"pattern_hash": patternHash,
+			"failed_check": report.FailedCheck,
+			"error":        errMsg,
+		})
+		outcome.Outcome = "verify_failed"
+		if report.FailedCheck != "" {
+			outcome.Error = fmt.Sprintf("verify check %q failed", report.FailedCheck)
+		} else if verifyErr != nil {
+			outcome.Error = verifyErr.Error()
+		} else {
+			outcome.Error = "verify failed"
+		}
+		return outcome
+	}
+
+	title := fallbackTitle(prop.Title, fmt.Sprintf("Retro fix for pattern %s", shortHash(patternHash)))
+	if err := commitWorkspaceIfGitRepo(ctx, wsDir, "retro: "+title); err != nil {
+		outcome.Outcome = "error"
+		outcome.Error = fmt.Sprintf("commit changes: %v", err)
+		return outcome
+	}
+
+	if err := e.workspace.PushBranch(ctx, wsDir, branch, e.githubToken); err != nil {
+		outcome.Outcome = "error"
+		outcome.Error = fmt.Sprintf("push branch %s: %v", branch, err)
+		return outcome
+	}
+
+	riskyLabel := strings.TrimSpace(e.cfg.Project.RiskyLabel)
+	if riskyLabel == "" {
+		riskyLabel = defaultRiskyLabel
+	}
+
+	// Unconditionally enforce AutoMerge=false, RiskLevel="high", and risky_label.
+	prOut, err := e.repo.OpenPR(ctx, OpenPRInput{
+		Repo:      projectRepo,
+		Title:     title,
+		Body:      formatRetroPRBody(prop, cluster, report, riskyLabel),
+		Head:      branch,
+		Base:      baseBranch,
+		Draft:     false,
+		AutoMerge: false,
+		RiskLevel: "high",
+		Labels:    []string{riskyLabel},
+	})
+	if err != nil {
+		outcome.Outcome = "error"
+		outcome.Error = fmt.Sprintf("open PR: %v", err)
+		return outcome
+	}
+
+	if err := e.repo.AddLabels(ctx, projectRepo, prOut.PRNumber, []string{riskyLabel}); err != nil {
+		e.logger.Warn("failed to add risky label to retro PR", "repo", projectRepo, "pr_number", prOut.PRNumber, "error", err)
+	}
+
+	if err := e.store.RecordRetroAction(ctx, store.RetroAction{
+		PatternHash: patternHash,
+		Occurrences: occurrences,
+		ActionType:  store.RetroActionProjectPR,
+		TargetURL:   prOut.URL,
+		CreatedAt:   e.now().UTC(),
+	}); err != nil {
+		outcome.Outcome = "error"
+		outcome.Error = fmt.Sprintf("record retro action: %v", err)
+		return outcome
+	}
+
+	e.appendEvent(ctx, "retro_pr_opened", actorType, actorID, map[string]any{
+		"retro_run_id": retroRunID,
+		"pattern_hash": patternHash,
+		"repo":         projectRepo,
+		"branch":       branch,
+		"pr_number":    prOut.PRNumber,
+		"pr_url":       prOut.URL,
+		"risk_level":   "high",
+		"auto_merge":   false,
+		"risky_label":  riskyLabel,
+	})
+
+	outcome.TargetURL = prOut.URL
+	outcome.Outcome = "applied"
+	return outcome
+}
+
+func (e *Executor) resolveWeeklyPRCap(ctx context.Context) int {
+	capVal := e.cfg.Retro.MaxPRsPerWeek
+	if capVal < 0 {
+		capVal = 0
+	}
+
+	knob, err := e.store.GetKnob(ctx, KnobMaxPRsPerWeek)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			e.logger.Warn("failed to read retro_max_prs_per_week knob, using config", "error", err)
+		}
+		return capVal
+	}
+
+	parsed, err := strconv.Atoi(strings.TrimSpace(knob.Value))
+	if err != nil {
+		e.logger.Warn("invalid retro_max_prs_per_week knob value, using config", "value", knob.Value, "error", err)
+		return capVal
+	}
+
+	maxBound := maxKnobWeeklyPRCap
+	if capVal > maxBound {
+		maxBound = capVal
+	}
+	if parsed < 0 {
+		parsed = 0
+	}
+	if parsed > maxBound {
+		parsed = maxBound
+	}
+	return parsed
+}
+
+func (e *Executor) appendEvent(ctx context.Context, eventType, actorType, actorID string, payload any) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		raw = []byte("{}")
+	}
+	if _, err := e.store.AppendEvent(ctx, store.Event{
+		EventType:   eventType,
+		ActorType:   actorType,
+		ActorID:     actorID,
+		PayloadJSON: string(raw),
+		CreatedAt:   e.now().UTC(),
+	}); err != nil {
+		e.logger.Warn("failed to append retro event", "event_type", eventType, "error", err)
+	}
+}
+
+func isCoreTargetedProposal(prop pluginhost.RetroProposal, coreRepo string) bool {
+	if strings.EqualFold(strings.TrimSpace(prop.ActionType), store.RetroActionCoreIssue) {
+		return true
+	}
+	core := strings.TrimSpace(coreRepo)
+	target := strings.TrimSpace(prop.TargetRepo)
+	return core != "" && target != "" && strings.EqualFold(target, core)
+}
+
+func applyProposalChanges(wsDir string, prop pluginhost.RetroProposal) error {
+	baseAbs, err := filepath.Abs(wsDir)
+	if err != nil {
+		return fmt.Errorf("resolve workspace dir: %w", err)
+	}
+
+	for _, fc := range prop.Files {
+		relPath, err := sanitizeWorkspaceRelPath(fc.Path)
+		if err != nil {
+			return err
+		}
+		fullPath := filepath.Join(baseAbs, filepath.FromSlash(relPath))
+		relCheck, err := filepath.Rel(baseAbs, fullPath)
+		if err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
+			return fmt.Errorf("file path %q escapes workspace", fc.Path)
+		}
+
+		if fc.Delete {
+			if err := os.Remove(fullPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("delete %s: %w", relPath, err)
+			}
+			continue
+		}
+
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+			return fmt.Errorf("mkdir for %s: %w", relPath, err)
+		}
+		if err := os.WriteFile(fullPath, []byte(fc.Content), 0o644); err != nil {
+			return fmt.Errorf("write %s: %w", relPath, err)
+		}
+	}
+
+	if patchText := strings.TrimSpace(prop.Patch); patchText != "" {
+		cmd := exec.Command("git", "-C", baseAbs, "apply", "--whitespace=nowarn", "-")
+		cmd.Stdin = strings.NewReader(patchText + "\n")
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("git apply patch: %w: %s", err, strings.TrimSpace(stderr.String()))
+		}
+	}
+
+	return nil
+}
+
+func sanitizeWorkspaceRelPath(p string) (string, error) {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return "", errors.New("empty file path in retro proposal")
+	}
+	slashed := filepath.ToSlash(trimmed)
+	if strings.HasPrefix(slashed, "/") {
+		return "", fmt.Errorf("absolute path %q is not allowed in retro proposal", p)
+	}
+	cleaned := path.Clean(slashed)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.ContainsRune(cleaned, '\x00') {
+		return "", fmt.Errorf("invalid relative path %q in retro proposal", p)
+	}
+	if cleaned == ".git" || strings.HasPrefix(cleaned, ".git/") {
+		return "", fmt.Errorf("modifying .git path %q is not allowed", p)
+	}
+	return cleaned, nil
+}
+
+func commitWorkspaceIfGitRepo(ctx context.Context, wsDir, message string) error {
+	if info, err := os.Stat(filepath.Join(wsDir, ".git")); err != nil || !info.IsDir() {
+		return nil
+	}
+
+	statusCmd := exec.CommandContext(ctx, "git", "-C", wsDir, "status", "--porcelain")
+	statusOut, err := statusCmd.Output()
+	if err != nil {
+		return fmt.Errorf("git status: %w", err)
+	}
+	if strings.TrimSpace(string(statusOut)) == "" {
+		return errors.New("retro proposal produced no git changes")
+	}
+
+	addCmd := exec.CommandContext(ctx, "git", "-C", wsDir, "add", "-A")
+	if out, err := addCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git add: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+
+	commitCmd := exec.CommandContext(
+		ctx,
+		"git", "-C", wsDir,
+		"-c", "user.name=Software Factory Retro",
+		"-c", "user.email=factory-retro@users.noreply.github.com",
+		"commit", "-m", message,
+	)
+	if out, err := commitCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git commit: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// --- Default pluginhost / sandbox / harness implementations ---
+
+type pluginRepoActions struct {
+	plugins      PluginCaller
+	githubPlugin string
+}
+
+func (a *pluginRepoActions) OpenPR(ctx context.Context, in OpenPRInput) (OpenPROutput, error) {
+	var res struct {
+		PRNumber int    `json:"pr_number"`
+		URL      string `json:"url"`
+	}
+	err := a.plugins.Call(ctx, a.githubPlugin, "github.open_pr", map[string]any{
+		"repo":  in.Repo,
+		"title": in.Title,
+		"body":  in.Body,
+		"head":  in.Head,
+		"base":  in.Base,
+		"draft": in.Draft,
+	}, &res)
+	if err != nil {
+		return OpenPROutput{}, err
+	}
+	return OpenPROutput{
+		PRNumber: res.PRNumber,
+		URL:      res.URL,
+	}, nil
+}
+
+func (a *pluginRepoActions) AddLabels(ctx context.Context, repo string, issueOrPR int, labels []string) error {
+	if issueOrPR <= 0 || len(labels) == 0 {
+		return nil
+	}
+	var res struct {
+		OK bool `json:"ok"`
+	}
+	return a.plugins.Call(ctx, a.githubPlugin, "github.add_label", map[string]any{
+		"repo":        repo,
+		"issue_or_pr": issueOrPR,
+		"labels":      labels,
+	}, &res)
+}
+
+func (a *pluginRepoActions) CreateIssue(ctx context.Context, in CreateIssueInput) (CreateIssueOutput, error) {
+	var res struct {
+		IssueNumber int    `json:"issue_number"`
+		URL         string `json:"url"`
+	}
+	err := a.plugins.Call(ctx, a.githubPlugin, pluginhost.MethodSourceCreateIssue, map[string]any{
+		"repo":   in.Repo,
+		"title":  in.Title,
+		"body":   in.Body,
+		"labels": in.Labels,
+	}, &res)
+	if err != nil {
+		return CreateIssueOutput{}, err
+	}
+	return CreateIssueOutput{
+		IssueNumber: res.IssueNumber,
+		URL:         res.URL,
+	}, nil
+}
+
+type pluginRetroClassifier struct {
+	cfg         *config.Config
+	plugins     PluginCaller
+	sandbox     SandboxBackend
+	harnesses   *harness.Registry
+	retroPlugin string
+	repoHTTPS   string
+	githubToken string
+	logger      *slog.Logger
+}
+
+func (c *pluginRetroClassifier) Classify(ctx context.Context, req ClassifyRequest) ([]pluginhost.RetroProposal, error) {
+	if c.plugins == nil || c.sandbox == nil || c.harnesses == nil || c.cfg == nil {
+		return nil, errors.New("retro classifier requires plugins, sandbox, harnesses, and config")
+	}
+
+	harnessName := strings.TrimSpace(c.cfg.Retro.Harness)
+	if harnessName == "" {
+		harnessName = defaultRetroHarness
+	}
+	model := strings.TrimSpace(c.cfg.Retro.Model)
+
+	wsDir := strings.TrimSpace(req.WorkspaceDir)
+	projectRules := strings.TrimSpace(req.ProjectRules)
+	if wsDir == "" {
+		baseBranch := strings.TrimSpace(c.cfg.Project.DefaultBranch)
+		if baseBranch == "" {
+			baseBranch = "main"
+		}
+		prepWS, err := c.sandbox.PrepareWorkspace(ctx, req.RunID, c.repoHTTPS, baseBranch, baseBranch, c.githubToken)
+		if err != nil {
+			return nil, fmt.Errorf("prepare retro analysis workspace: %w", err)
+		}
+		wsDir = prepWS
+		defer func() {
+			cleanCtx, cancel := context.WithTimeout(context.Background(), retroCleanupTimeout)
+			defer cancel()
+			if cleanErr := c.sandbox.CleanupRun(cleanCtx, req.RunID); cleanErr != nil {
+				c.logger.Warn("retro classifier workspace cleanup failed", "run_id", req.RunID, "error", cleanErr)
+			}
+		}()
+	}
+
+	if projectRules == "" {
+		projectRules = loadProjectRules(wsDir)
+	}
+
+	pluginClusters := make([]pluginhost.RetroCluster, 0, len(req.Clusters))
+	for _, cl := range req.Clusters {
+		pluginClusters = append(pluginClusters, pluginhost.RetroCluster{
+			PatternHash:              cl.PatternHash,
+			Category:                 cl.Category,
+			Signature:                cl.Signature,
+			Occurrences:              cl.Occurrences,
+			RunIDs:                   cl.RunIDs,
+			SampleLogs:               cl.SampleLogs,
+			PreferDeterministicCheck: cl.PreferDeterministicCheck,
+		})
+	}
+
+	maxRemaining := req.MaxPRsRemaining
+	var prepRes pluginhost.AgentRunResult
+	if err := c.plugins.Call(ctx, c.retroPlugin, pluginhost.MethodAgentRun, pluginhost.AgentRunParams{
+		Mode:            "prepare",
+		RunID:           req.RunID,
+		Step:            "retro",
+		WorkspaceDir:    wsDir,
+		ProjectRepo:     req.ProjectRepo,
+		CoreRepo:        req.CoreRepo,
+		ProjectRules:    projectRules,
+		VerifySummary:   req.VerifySummary,
+		MaxPRsRemaining: &maxRemaining,
+		Clusters:        pluginClusters,
+		Harness:         harnessName,
+		Model:           model,
+	}, &prepRes); err != nil {
+		return nil, fmt.Errorf("retro prepare: %w", err)
+	}
+
+	adapter, err := c.harnesses.Get(harnessName)
+	if err != nil {
+		return nil, fmt.Errorf("resolve retro harness %q: %w", harnessName, err)
+	}
+
+	containerWorkDir := strings.TrimSpace(c.cfg.Sandbox.WorkDir)
+	if containerWorkDir == "" {
+		containerWorkDir = "/workspace"
+	}
+	promptName := fmt.Sprintf(".factory-retro-prompt-%s.txt", req.RunID)
+	containerPromptPath := path.Join(containerWorkDir, promptName)
+	hostPromptPath := filepath.Join(wsDir, promptName)
+	if err := os.WriteFile(hostPromptPath, []byte(prepRes.Prompt), 0o600); err != nil {
+		return nil, fmt.Errorf("write retro prompt file: %w", err)
+	}
+	defer func() { _ = os.Remove(hostPromptPath) }()
+
+	cmd, err := adapter.BuildCommand(harness.Invocation{
+		PromptFile: containerPromptPath,
+		Model:      model,
+		WorkDir:    containerWorkDir,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("build retro harness command: %w", err)
+	}
+
+	execRes, err := c.sandbox.RunInSandbox(ctx, sandbox.ExecRequest{
+		RunID:        req.RunID,
+		Project:      c.cfg.Project.Name,
+		WorkspaceDir: wsDir,
+		Command:      cmd,
+		WorkDir:      containerWorkDir,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("run retro in sandbox: %w", err)
+	}
+
+	hRes, err := adapter.ParseOutput([]byte(execRes.Stdout), []byte(execRes.Stderr))
+	if err != nil {
+		return nil, fmt.Errorf("parse retro harness output: %w", err)
+	}
+
+	usage := pluginhost.UsageFromHarness(hRes)
+	var parseRes pluginhost.AgentRunResult
+	if err := c.plugins.Call(ctx, c.retroPlugin, pluginhost.MethodAgentRun, pluginhost.AgentRunParams{
+		Mode:           "parse",
+		RunID:          req.RunID,
+		Step:           "retro",
+		RawAgentOutput: hRes.Output,
+		Usage:          &usage,
+	}, &parseRes); err != nil {
+		return nil, fmt.Errorf("retro parse: %w", err)
+	}
+	if parseRes.Status == "failed" {
+		return nil, fmt.Errorf("retro plugin parse failed: %s", parseRes.Summary)
+	}
+	return parseRes.Proposals, nil
+}
+
+func formatRetroPRBody(prop pluginhost.RetroProposal, cluster Cluster, report sandbox.VerifyReport, riskyLabel string) string {
+	var b strings.Builder
+	b.WriteString("## Retrospective Summary\n")
+	if body := strings.TrimSpace(prop.Body); body != "" {
+		b.WriteString(body)
+		b.WriteString("\n\n")
+	} else if prop.Summary != "" {
+		b.WriteString(prop.Summary)
+		b.WriteString("\n\n")
+	}
+
+	if cluster.PatternHash != "" {
+		b.WriteString("## Recurring Pattern Evidence\n")
+		fmt.Fprintf(&b, "- **Pattern Hash:** `%s`\n", cluster.PatternHash)
+		fmt.Fprintf(&b, "- **Category:** `%s`\n", cluster.Category)
+		fmt.Fprintf(&b, "- **Occurrences:** %d\n", cluster.Occurrences)
+		if len(cluster.RunIDs) > 0 {
+			fmt.Fprintf(&b, "- **Affected Runs:** %s\n", strings.Join(cluster.RunIDs, ", "))
+		}
+		b.WriteString("\n")
+	}
+
+	b.WriteString("## Verification Evidence\n")
+	if len(report.Checks) == 0 {
+		b.WriteString("- Verification passed.\n\n")
+	} else {
+		for _, chk := range report.Checks {
+			status := "PASS"
+			if !chk.Passed {
+				status = "FAIL"
+			}
+			fmt.Fprintf(&b, "- `%s`: %s\n", chk.Name, status)
+		}
+		b.WriteString("\n")
+	}
+
+	b.WriteString("## Risk & Merge Policy\n")
+	b.WriteString("- **Risk level:** `high`\n")
+	fmt.Fprintf(&b, "- **Label:** `%s`\n", riskyLabel)
+	b.WriteString("- **Merge policy:** Retro PRs never auto-merge (`auto_merge=false`); human review and merge required.\n")
+	return b.String()
+}
+
+func formatCoreIssueBody(prop pluginhost.RetroProposal, cluster Cluster, projectRepo string) string {
+	var b strings.Builder
+	if body := strings.TrimSpace(prop.Body); body != "" {
+		b.WriteString(body)
+		b.WriteString("\n\n")
+	}
+	b.WriteString("## Retrospective Context\n")
+	if projectRepo != "" {
+		fmt.Fprintf(&b, "- **Source Project Repo:** `%s`\n", projectRepo)
+	}
+	fmt.Fprintf(&b, "- **Pattern Hash:** `%s`\n", strings.TrimSpace(prop.PatternHash))
+	if cluster.Category != "" {
+		fmt.Fprintf(&b, "- **Category:** `%s`\n", cluster.Category)
+	}
+	if cluster.Occurrences > 0 {
+		fmt.Fprintf(&b, "- **Occurrences:** %d\n", cluster.Occurrences)
+	}
+	if cluster.Signature != "" {
+		fmt.Fprintf(&b, "- **Signature:** `%s`\n", cluster.Signature)
+	}
+	return b.String()
+}
+
+func formatProjectIssueBody(prop pluginhost.RetroProposal, cluster Cluster) string {
+	var b strings.Builder
+	if body := strings.TrimSpace(prop.Body); body != "" {
+		b.WriteString(body)
+		b.WriteString("\n\n")
+	}
+	b.WriteString("## Retrospective Evidence\n")
+	fmt.Fprintf(&b, "- **Pattern Hash:** `%s`\n", strings.TrimSpace(prop.PatternHash))
+	if cluster.Category != "" {
+		fmt.Fprintf(&b, "- **Category:** `%s`\n", cluster.Category)
+	}
+	if cluster.Occurrences > 0 {
+		fmt.Fprintf(&b, "- **Occurrences:** %d\n", cluster.Occurrences)
+	}
+	if len(cluster.RunIDs) > 0 {
+		fmt.Fprintf(&b, "- **Affected Runs:** %s\n", strings.Join(cluster.RunIDs, ", "))
+	}
+	return b.String()
+}
+
+func formatCapDowngradedIssueBody(prop pluginhost.RetroProposal, cluster Cluster, used, capVal int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "> **Note:** Downgraded from `project_pr` to `project_issue` because the weekly retro PR cap (`%d/%d`) was reached.\n\n", used, capVal)
+	b.WriteString(formatProjectIssueBody(prop, cluster))
+	return b.String()
+}
+
+func formatVerifyConfigSummary(v config.VerifyConfig) string {
+	var parts []string
+	if strings.TrimSpace(v.Build) != "" {
+		parts = append(parts, "build: "+strings.TrimSpace(v.Build))
+	}
+	if strings.TrimSpace(v.Test) != "" {
+		parts = append(parts, "test: "+strings.TrimSpace(v.Test))
+	}
+	if strings.TrimSpace(v.Lint) != "" {
+		parts = append(parts, "lint: "+strings.TrimSpace(v.Lint))
+	}
+	for _, c := range v.Custom {
+		parts = append(parts, fmt.Sprintf("custom(%s): %s", strings.TrimSpace(c.Name), strings.TrimSpace(c.Command)))
+	}
+	return strings.Join(parts, "\n")
+}
+
+func loadProjectRules(workspaceDir string) string {
+	for _, name := range []string{"AGENTS.md", "CLAUDE.md"} {
+		if data, err := os.ReadFile(filepath.Join(workspaceDir, name)); err == nil {
+			if trimmed := strings.TrimSpace(string(data)); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+func resolvePluginName(configured, fallback string) string {
+	name := strings.TrimSpace(configured)
+	name = strings.TrimPrefix(name, "builtin://")
+	name = strings.TrimPrefix(name, "builtin/")
+	if name == "" {
+		return fallback
+	}
+	return name
+}
+
+func resolveActorType(actorID string) string {
+	switch strings.ToLower(strings.TrimSpace(actorID)) {
+	case "", "system", "scheduler", "cron":
+		return "system"
+	default:
+		return "human"
+	}
+}
+
+func fallbackTitle(title, fallback string) string {
+	if trimmed := strings.TrimSpace(title); trimmed != "" {
+		return trimmed
+	}
+	return fallback
+}
+
+func shortHash(h string) string {
+	h = strings.TrimSpace(h)
+	if len(h) > retroBranchMaxSuffix {
+		return h[:retroBranchMaxSuffix]
+	}
+	if h == "" {
+		return "fix"
+	}
+	return h
+}
+
+func newRetroID(prefix string) string {
+	var buf [6]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return fmt.Sprintf("%s-%d", prefix, time.Now().UTC().UnixNano())
+	}
+	return fmt.Sprintf("%s-%s", prefix, hex.EncodeToString(buf[:]))
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
