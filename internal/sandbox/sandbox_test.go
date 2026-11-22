@@ -393,8 +393,8 @@ func TestDocker_RunInSandbox_EnforcesCapsNoSecretsAndOAuthTmpfsCopy(t *testing.T
 	if envMap["LLM_PROXY_URL"] != "http://llmproxy:8081" {
 		t.Fatalf("expected LLM_PROXY_URL in container env, got %q", envMap["LLM_PROXY_URL"])
 	}
-	if envMap["HOME"] != "/tmp/factory-home" {
-		t.Fatalf("expected HOME=/tmp/factory-home, got %q", envMap["HOME"])
+	if envMap["HOME"] != OAuthHomeDir {
+		t.Fatalf("expected HOME=%s, got %q", OAuthHomeDir, envMap["HOME"])
 	}
 
 	// Binds: workspace, RO OAuth mount, and ExtraBinds.
@@ -417,11 +417,11 @@ func TestDocker_RunInSandbox_EnforcesCapsNoSecretsAndOAuthTmpfsCopy(t *testing.T
 	}
 
 	// OAuth writable copy and HOME must be backed by container-local tmpfs.
-	if call.HostConfig.Tmpfs[OAuthWritableDir] != "rw,noexec,nosuid,nodev" {
-		t.Fatalf("expected tmpfs mount for %s with rw,noexec,nosuid,nodev, got %v", OAuthWritableDir, call.HostConfig.Tmpfs)
+	if call.HostConfig.Tmpfs[OAuthWritableDir] != "rw,noexec,nosuid,nodev,size=64m" {
+		t.Fatalf("expected tmpfs mount for %s with rw,noexec,nosuid,nodev,size=64m, got %v", OAuthWritableDir, call.HostConfig.Tmpfs)
 	}
-	if call.HostConfig.Tmpfs[OAuthHomeDir] != "rw,nosuid,nodev" {
-		t.Fatalf("expected tmpfs mount for %s with rw,nosuid,nodev, got %v", OAuthHomeDir, call.HostConfig.Tmpfs)
+	if call.HostConfig.Tmpfs[OAuthHomeDir] != "rw,nosuid,nodev,size=128m" {
+		t.Fatalf("expected tmpfs mount for %s with rw,nosuid,nodev,size=128m, got %v", OAuthHomeDir, call.HostConfig.Tmpfs)
 	}
 
 	// OAuth wrapper copies RO mount to writable /tmp/factory-oauth and runs original command.
@@ -430,7 +430,7 @@ func TestDocker_RunInSandbox_EnforcesCapsNoSecretsAndOAuthTmpfsCopy(t *testing.T
 		t.Fatalf("expected sh -c wrapper for OAuth copy, got %v", cmdSlice)
 	}
 	wrapper := cmdSlice[2]
-	if !strings.Contains(wrapper, "/run/factory-oauth-ro") || !strings.Contains(wrapper, "/tmp/factory-oauth") || !strings.Contains(wrapper, "HOME=/tmp/factory-home") {
+	if !strings.Contains(wrapper, OAuthReadOnlyMount) || !strings.Contains(wrapper, OAuthWritableDir) || !strings.Contains(wrapper, "HOME="+OAuthHomeDir) {
 		t.Fatalf("OAuth wrapper missing expected copy/HOME setup: %q", wrapper)
 	}
 	if cmdSlice[len(cmdSlice)-3] != "claude" || cmdSlice[len(cmdSlice)-2] != "--print" || cmdSlice[len(cmdSlice)-1] != "hello" {

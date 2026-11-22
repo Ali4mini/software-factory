@@ -144,7 +144,12 @@ func TestCodexAdapter_BuildCommandAndParseOutput(t *testing.T) {
 		}
 
 		assertSubsequence(t, cmd, []string{
-			"codex", "exec", "--model", "gpt-5.3-codex", "--json", "--cd", "/workspace", "-",
+			"codex", "exec",
+			"--dangerously-bypass-approvals-and-sandbox",
+			"--ephemeral",
+			"--ignore-user-config",
+			"--skip-git-repo-check",
+			"--model", "gpt-5.3-codex", "--json", "--cd", "/workspace", "-",
 		})
 		if !slices.Contains(cmd, "/workspace/.factory/spec.md") {
 			t.Fatalf("expected command %v to include prompt file path", cmd)
@@ -159,7 +164,14 @@ func TestCodexAdapter_BuildCommandAndParseOutput(t *testing.T) {
 			t.Fatalf("BuildCommand() error = %v", err)
 		}
 
-		want := []string{"codex", "exec", "--model", "gpt-5.3-codex", "--json"}
+		want := []string{
+			"codex", "exec",
+			"--dangerously-bypass-approvals-and-sandbox",
+			"--ephemeral",
+			"--ignore-user-config",
+			"--skip-git-repo-check",
+			"--model", "gpt-5.3-codex", "--json",
+		}
 		if !slices.Equal(cmd, want) {
 			t.Fatalf("BuildCommand() = %v, want %v", cmd, want)
 		}

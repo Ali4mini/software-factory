@@ -45,7 +45,13 @@ func (a *CodexAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) {
 	}
 	env = withMCPConfigEnv(env, inv)
 
-	args := []string{"codex", "exec"}
+	args := []string{
+		"codex", "exec",
+		"--dangerously-bypass-approvals-and-sandbox",
+		"--ephemeral",
+		"--ignore-user-config",
+		"--skip-git-repo-check",
+	}
 	if model := strings.TrimSpace(inv.Model); model != "" {
 		args = append(args, "--model", model)
 	}

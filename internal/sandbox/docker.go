@@ -27,9 +27,11 @@ const (
 	// OAuthReadOnlyMount is the read-only container mount point for host OAuth credentials.
 	OAuthReadOnlyMount = "/run/factory-oauth-ro"
 	// OAuthWritableDir is the ephemeral per-container writable copy of OAuth credentials.
-	OAuthWritableDir = "/tmp/factory-oauth"
+	OAuthWritableDir = "/run/factory-oauth"
 	// OAuthHomeDir is the ephemeral HOME directory used when OAuth credentials are mounted.
-	OAuthHomeDir = "/tmp/factory-home"
+	// Placed under /run rather than /tmp because tools such as Codex CLI refuse helper
+	// binaries under /tmp.
+	OAuthHomeDir = "/run/factory-home"
 
 	// ContainerToolBinaryPath is the read-only mount path for factory-tool inside devcontainers.
 	ContainerToolBinaryPath = "/usr/local/bin/factory-tool"
@@ -320,8 +322,8 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 	}
 	if oauthEnabled {
 		hostCfg.Tmpfs = map[string]string{
-			OAuthWritableDir: "rw,noexec,nosuid,nodev",
-			OAuthHomeDir:     "rw,nosuid,nodev",
+			OAuthWritableDir: "rw,noexec,nosuid,nodev,size=64m",
+			OAuthHomeDir:     "rw,nosuid,nodev,size=128m",
 		}
 	}
 
@@ -505,15 +507,16 @@ func (r *Runner) SweepOrphans(ctx context.Context, project string) ([]string, er
 }
 
 func wrapCommandWithOAuthCopy(command []string) []string {
+	// Copy only regular auth/config files (skipping bulky session/log/history subdirs)
+	// into the ephemeral tmpfs HOME (.codex and .claude) and OAuthWritableDir.
 	script := fmt.Sprintf(
-		`set -e; mkdir -p %s %s; cp -a %s/. %s/ 2>/dev/null || cp -R %s/. %s/; export HOME=%s; exec "$@"`,
+		`set -e; mkdir -p %[1]s %[1]s/.codex %[1]s/.claude %[2]s; `+
+			`for f in %[3]s/* %[3]s/.[!.]*; do if [ -f "$f" ]; then cp "$f" %[2]s/; cp "$f" %[1]s/.codex/; cp "$f" %[1]s/.claude/; fi; done; `+
+			`for d in .codex .claude; do if [ -d "%[3]s/$d" ]; then for f in "%[3]s/$d"/* "%[3]s/$d"/.[!.]*; do if [ -f "$f" ]; then cp "$f" "%[1]s/$d/"; fi; done; fi; done; `+
+			`export HOME=%[1]s CODEX_HOME=%[1]s/.codex CLAUDE_CONFIG_DIR=%[1]s/.claude; exec "$@"`,
 		OAuthHomeDir,
 		OAuthWritableDir,
 		OAuthReadOnlyMount,
-		OAuthWritableDir,
-		OAuthReadOnlyMount,
-		OAuthWritableDir,
-		OAuthHomeDir,
 	)
 	wrapped := make([]string, 0, len(command)+4)
 	wrapped = append(wrapped, "sh", "-c", script, "--")
