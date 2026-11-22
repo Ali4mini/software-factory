@@ -1,0 +1,238 @@
+package harness
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+)
+
+const codexHarnessName = "codex"
+
+// CodexAdapter implements Adapter for the OpenAI Codex CLI (`codex exec`).
+type CodexAdapter struct{}
+
+// NewCodexAdapter returns a new Codex CLI harness adapter.
+func NewCodexAdapter() *CodexAdapter {
+	return &CodexAdapter{}
+}
+
+// Name returns the canonical harness identifier ("codex").
+func (a *CodexAdapter) Name() string {
+	return codexHarnessName
+}
+
+// BuildCommand builds the headless `codex exec --model <model> --json` command slice.
+func (a *CodexAdapter) BuildCommand(inv Invocation) ([]string, error) {
+	args := []string{"codex", "exec"}
+	if model := strings.TrimSpace(inv.Model); model != "" {
+		args = append(args, "--model", model)
+	}
+	args = append(args, "--json")
+	if workDir := strings.TrimSpace(inv.WorkDir); workDir != "" {
+		args = append(args, "--cd", workDir)
+	}
+
+	if promptFile := strings.TrimSpace(inv.PromptFile); promptFile != "" {
+		args = append(args, "-")
+		return wrapCommandWithPromptStdin(promptFile, args), nil
+	}
+	return args, nil
+}
+
+type codexUsage struct {
+	InputTokens  int `json:"input_tokens"`
+	OutputTokens int `json:"output_tokens"`
+}
+
+type codexContentPart struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type codexItem struct {
+	Type    string             `json:"type"`
+	Role    string             `json:"role"`
+	Text    string             `json:"text"`
+	Message string             `json:"message"`
+	Content []codexContentPart `json:"content"`
+}
+
+type codexResponse struct {
+	Output []codexItem `json:"output"`
+	Usage  *codexUsage `json:"usage"`
+}
+
+type codexEvent struct {
+	Type         string          `json:"type"`
+	Role         string          `json:"role"`
+	Output       string          `json:"output"`
+	Result       string          `json:"result"`
+	Text         string          `json:"text"`
+	Message      string          `json:"message"`
+	Content      json.RawMessage `json:"content"`
+	Item         *codexItem      `json:"item"`
+	Response     *codexResponse  `json:"response"`
+	Usage        *codexUsage     `json:"usage"`
+	TotalCostUSD *float64        `json:"total_cost_usd"`
+	CostUSD      *float64        `json:"cost_usd"`
+}
+
+// ParseOutput parses Codex CLI JSONL or JSON stdout into Result, extracting token usage
+// and the final assistant message, falling back cleanly to raw stdout text if non-JSON.
+func (a *CodexAdapter) ParseOutput(stdout, stderr []byte) (Result, error) {
+	trimmed := bytes.TrimSpace(stdout)
+	if len(trimmed) == 0 {
+		return fallbackRawOutput(stdout, stderr), nil
+	}
+
+	// Handle single (potentially multi-line) JSON object first.
+	if trimmed[0] == '{' {
+		var single codexEvent
+		if err := json.Unmarshal(trimmed, &single); err == nil {
+			res, ok := reduceCodexEvents([]codexEvent{single})
+			if ok {
+				return res, nil
+			}
+			return Result{}, nil
+		}
+	}
+
+	// Parse JSONL events line by line without line-length limits.
+	var events []codexEvent
+	for _, line := range bytes.Split(trimmed, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var ev codexEvent
+		if err := json.Unmarshal(line, &ev); err == nil {
+			events = append(events, ev)
+		}
+	}
+
+	if len(events) > 0 {
+		res, _ := reduceCodexEvents(events)
+		return res, nil
+	}
+
+	return fallbackRawOutput(stdout, stderr), nil
+}
+
+func reduceCodexEvents(events []codexEvent) (Result, bool) {
+	var res Result
+	hasData := false
+
+	for _, ev := range events {
+		if msg := extractCodexEventMessage(ev); msg != "" {
+			res.Output = msg
+			hasData = true
+		}
+
+		if ev.Usage != nil {
+			res.TokensIn += ev.Usage.InputTokens
+			res.TokensOut += ev.Usage.OutputTokens
+			hasData = true
+		} else if ev.Response != nil && ev.Response.Usage != nil {
+			res.TokensIn += ev.Response.Usage.InputTokens
+			res.TokensOut += ev.Response.Usage.OutputTokens
+			hasData = true
+		}
+
+		if ev.TotalCostUSD != nil {
+			res.CostUSD = *ev.TotalCostUSD
+			hasData = true
+		} else if ev.CostUSD != nil {
+			res.CostUSD = *ev.CostUSD
+			hasData = true
+		}
+	}
+
+	return res, hasData
+}
+
+func extractCodexEventMessage(ev codexEvent) string {
+	if ev.Item != nil {
+		if isAssistantItem(*ev.Item) {
+			if txt := extractCodexItemText(*ev.Item); txt != "" {
+				return txt
+			}
+		}
+	}
+
+	if ev.Response != nil {
+		var last string
+		for _, item := range ev.Response.Output {
+			if isAssistantItem(item) {
+				if txt := extractCodexItemText(item); txt != "" {
+					last = txt
+				}
+			}
+		}
+		if last != "" {
+			return last
+		}
+	}
+
+	if ev.Output != "" {
+		return ev.Output
+	}
+	if ev.Result != "" {
+		return ev.Result
+	}
+	if ev.Type == "message" || ev.Role == "assistant" {
+		if ev.Text != "" {
+			return ev.Text
+		}
+		if ev.Message != "" {
+			return ev.Message
+		}
+		if len(ev.Content) > 0 {
+			var contentStr string
+			if err := json.Unmarshal(ev.Content, &contentStr); err == nil && contentStr != "" {
+				return contentStr
+			}
+			var parts []codexContentPart
+			if err := json.Unmarshal(ev.Content, &parts); err == nil {
+				if txt := joinCodexParts(parts); txt != "" {
+					return txt
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func isAssistantItem(item codexItem) bool {
+	switch item.Type {
+	case "agent_message", "assistant_message", "message":
+		if item.Role != "" && item.Role != "assistant" {
+			return false
+		}
+		return true
+	default:
+		return item.Role == "assistant"
+	}
+}
+
+func extractCodexItemText(item codexItem) string {
+	if item.Text != "" {
+		return item.Text
+	}
+	if item.Message != "" {
+		return item.Message
+	}
+	return joinCodexParts(item.Content)
+}
+
+func joinCodexParts(parts []codexContentPart) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	var texts []string
+	for _, part := range parts {
+		if part.Text != "" {
+			texts = append(texts, part.Text)
+		}
+	}
+	return strings.Join(texts, "\n")
+}
