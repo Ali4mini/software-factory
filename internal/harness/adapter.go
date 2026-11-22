@@ -1,8 +1,11 @@
 package harness
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -10,12 +13,21 @@ import (
 // Invocation describes a single agent harness CLI execution request.
 type Invocation struct {
 	PromptFile    string
+	Prompt        string
 	Model         string
 	WorkDir       string
 	MCPConfigPath string
 	MaxTurns      int
 	ExtraEnv      []string
 	BaseURL       string
+	ProxyBaseURL  string
+	Env           map[string]string
+}
+
+// CommandSpec bundles a harness CLI command slice with resolved environment variables.
+type CommandSpec struct {
+	Command []string
+	Env     map[string]string
 }
 
 // Result contains the normalized output text and token/cost telemetry from a harness run.
@@ -34,6 +46,13 @@ type Adapter interface {
 	ParseOutput(stdout, stderr []byte) (Result, error)
 }
 
+// CommandSpecAdapter is optionally implemented by adapters that produce
+// harness-specific environment wiring alongside the CLI command.
+type CommandSpecAdapter interface {
+	Adapter
+	BuildCommandSpec(inv Invocation) (CommandSpec, error)
+}
+
 // Registry maps harness names (such as "claude-code" and "codex") to Adapter implementations.
 type Registry struct {
 	mu       sync.RWMutex
@@ -47,11 +66,13 @@ func NewRegistry() *Registry {
 	}
 }
 
-// NewDefaultRegistry returns a Registry pre-populated with built-in Phase 0 adapters.
+// NewDefaultRegistry returns a Registry pre-populated with built-in adapters.
 func NewDefaultRegistry() *Registry {
 	r := NewRegistry()
 	_ = r.Register(NewClaudeCodeAdapter())
 	_ = r.Register(NewCodexAdapter())
+	_ = r.Register(NewOpenCodeAdapter())
+	_ = r.Register(NewPiAdapter())
 	return r
 }
 
@@ -108,6 +129,95 @@ func wrapCommandWithPromptStdin(promptFile string, cmd []string) []string {
 	return wrapped
 }
 
+// wrapCommandWithPromptFileArg reads promptFile via positional sh args and passes
+// its contents as the final positional prompt argument without shell interpolation.
+func wrapCommandWithPromptFileArg(promptFile string, cmd []string) []string {
+	wrapped := make([]string, 0, 5+len(cmd))
+	wrapped = append(wrapped,
+		"sh", "-c",
+		`prompt_file="$1"; shift; exec "$@" "$(cat "$prompt_file")"`,
+		"_",
+		promptFile,
+	)
+	wrapped = append(wrapped, cmd...)
+	return wrapped
+}
+
+func resolveProxyBaseURL(inv Invocation) string {
+	candidates := []string{
+		inv.ProxyBaseURL,
+		inv.BaseURL,
+		inv.Env["FACTORY_LLM_PROXY_URL"],
+	}
+	for _, kv := range inv.ExtraEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok && strings.TrimSpace(k) == "FACTORY_LLM_PROXY_URL" {
+			candidates = append(candidates, v)
+		}
+	}
+	for _, c := range candidates {
+		trimmed := strings.TrimRight(strings.TrimSpace(c), "/")
+		if trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func buildProxyEnvMap(inv Invocation, harnessBaseKey string) map[string]string {
+	proxyBase := resolveProxyBaseURL(inv)
+	if proxyBase != "" {
+		env := map[string]string{
+			"OPENAI_BASE_URL":     proxyBase + "/v1/openai",
+			"ANTHROPIC_BASE_URL":  proxyBase + "/v1/anthropic",
+			"DEEPSEEK_BASE_URL":   proxyBase + "/v1/deepseek",
+			"OPENROUTER_BASE_URL": proxyBase + "/v1/openrouter",
+		}
+		if harnessBaseKey != "" {
+			env[harnessBaseKey] = proxyBase + "/v1/openai"
+		}
+		return env
+	}
+
+	// No explicit proxy prefix: preserve only safe provider base URL overrides if supplied,
+	// never forwarding raw provider API keys or tokens.
+	allowedKeys := []string{
+		"OPENAI_BASE_URL",
+		"ANTHROPIC_BASE_URL",
+		"DEEPSEEK_BASE_URL",
+		"OPENROUTER_BASE_URL",
+	}
+	if harnessBaseKey != "" {
+		allowedKeys = append(allowedKeys, harnessBaseKey)
+	}
+	var env map[string]string
+	for _, k := range allowedKeys {
+		if v := strings.TrimSpace(inv.Env[k]); v != "" {
+			if env == nil {
+				env = make(map[string]string)
+			}
+			env[k] = v
+		}
+	}
+	return env
+}
+
+// EnvMapToSortedSlice converts an environment map into sorted KEY=VALUE entries.
+func EnvMapToSortedSlice(env map[string]string) []string {
+	if len(env) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+env[k])
+	}
+	return out
+}
+
 func fallbackRawOutput(stdout, stderr []byte) Result {
 	if out := strings.TrimSpace(string(stdout)); out != "" {
 		return Result{Output: out}
@@ -116,4 +226,317 @@ func fallbackRawOutput(stdout, stderr []byte) Result {
 		return Result{Output: errOut}
 	}
 	return Result{}
+}
+
+type streamCost struct {
+	Total float64 `json:"total"`
+}
+
+type streamUsage struct {
+	InputTokens      int         `json:"input_tokens"`
+	OutputTokens     int         `json:"output_tokens"`
+	PromptTokens     int         `json:"prompt_tokens"`
+	CompletionTokens int         `json:"completion_tokens"`
+	Input            int         `json:"input"`
+	Output           int         `json:"output"`
+	Cost             *streamCost `json:"cost"`
+}
+
+func (u *streamUsage) inOut() (int, int) {
+	if u == nil {
+		return 0, 0
+	}
+	in := u.InputTokens
+	if in == 0 {
+		in = u.PromptTokens
+	}
+	if in == 0 {
+		in = u.Input
+	}
+	out := u.OutputTokens
+	if out == 0 {
+		out = u.CompletionTokens
+	}
+	if out == 0 {
+		out = u.Output
+	}
+	return in, out
+}
+
+type streamPart struct {
+	Type   string       `json:"type"`
+	Text   string       `json:"text"`
+	Tokens *streamUsage `json:"tokens"`
+	Usage  *streamUsage `json:"usage"`
+	Cost   *float64     `json:"cost"`
+}
+
+type streamChoice struct {
+	Message *struct {
+		Role    string          `json:"role"`
+		Content json.RawMessage `json:"content"`
+	} `json:"message"`
+}
+
+type streamEvent struct {
+	Type             string          `json:"type"`
+	Role             string          `json:"role"`
+	Result           string          `json:"result"`
+	Output           string          `json:"output"`
+	Text             string          `json:"text"`
+	Error            string          `json:"error"`
+	Content          json.RawMessage `json:"content"`
+	Message          json.RawMessage `json:"message"`
+	Part             *streamPart     `json:"part"`
+	Parts            []streamPart    `json:"parts"`
+	Choices          []streamChoice  `json:"choices"`
+	Usage            *streamUsage    `json:"usage"`
+	Tokens           *streamUsage    `json:"tokens"`
+	EstimatedCostUSD *float64        `json:"estimated_cost_usd"`
+	TotalCostUSD     *float64        `json:"total_cost_usd"`
+	CostUSD          *float64        `json:"cost_usd"`
+	Cost             *float64        `json:"cost"`
+}
+
+func parseFlexibleAgentOutput(stdout, stderr []byte) (Result, error) {
+	trimmed := bytes.TrimSpace(stdout)
+	if len(trimmed) == 0 {
+		return fallbackRawOutput(stdout, stderr), nil
+	}
+
+	if trimmed[0] == '{' {
+		var single streamEvent
+		if err := json.Unmarshal(trimmed, &single); err == nil {
+			res, _ := reduceStreamEvents([]streamEvent{single})
+			return res, nil
+		}
+	}
+
+	if trimmed[0] == '[' {
+		var events []streamEvent
+		if err := json.Unmarshal(trimmed, &events); err == nil && len(events) > 0 {
+			if res, ok := reduceStreamEvents(events); ok {
+				return res, nil
+			}
+		}
+	}
+
+	var events []streamEvent
+	for _, line := range bytes.Split(trimmed, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var ev streamEvent
+		if err := json.Unmarshal(line, &ev); err == nil {
+			events = append(events, ev)
+		}
+	}
+	if len(events) > 0 {
+		res, _ := reduceStreamEvents(events)
+		return res, nil
+	}
+
+	return fallbackRawOutput(stdout, stderr), nil
+}
+
+func reduceStreamEvents(events []streamEvent) (Result, bool) {
+	var res Result
+	hasData := false
+	stepTokensSeen := false
+	stepCostSeen := false
+
+	for _, ev := range events {
+		if msg := extractStreamText(ev); msg != "" {
+			res.Output = msg
+			hasData = true
+		}
+
+		in, out, hasUsage := extractStreamUsage(ev)
+		if hasUsage {
+			isSummary := ev.Type == "result" || ev.Type == "done" || ev.Type == "final"
+			if isSummary {
+				if !stepTokensSeen || in > res.TokensIn || out > res.TokensOut {
+					res.TokensIn = in
+					res.TokensOut = out
+				}
+			} else {
+				res.TokensIn += in
+				res.TokensOut += out
+				stepTokensSeen = true
+			}
+			hasData = true
+		}
+
+		if cost, hasCost := extractStreamCost(ev); hasCost {
+			isSummary := ev.Type == "result" || ev.Type == "done" || ev.Type == "final"
+			if isSummary {
+				if !stepCostSeen || cost > res.CostUSD {
+					res.CostUSD = cost
+				}
+			} else {
+				res.CostUSD += cost
+				stepCostSeen = true
+			}
+			hasData = true
+		}
+	}
+
+	return res, hasData
+}
+
+func extractStreamUsage(ev streamEvent) (int, int, bool) {
+	for _, u := range []*streamUsage{ev.Usage, ev.Tokens} {
+		if u != nil {
+			in, out := u.inOut()
+			return in, out, true
+		}
+	}
+	if ev.Part != nil {
+		for _, u := range []*streamUsage{ev.Part.Usage, ev.Part.Tokens} {
+			if u != nil {
+				in, out := u.inOut()
+				return in, out, true
+			}
+		}
+	}
+	if len(ev.Message) > 0 && bytes.TrimSpace(ev.Message)[0] == '{' {
+		var msgMeta struct {
+			Usage  *streamUsage `json:"usage"`
+			Tokens *streamUsage `json:"tokens"`
+		}
+		if err := json.Unmarshal(ev.Message, &msgMeta); err == nil {
+			for _, u := range []*streamUsage{msgMeta.Usage, msgMeta.Tokens} {
+				if u != nil {
+					in, out := u.inOut()
+					return in, out, true
+				}
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func extractStreamCost(ev streamEvent) (float64, bool) {
+	for _, c := range []*float64{ev.EstimatedCostUSD, ev.TotalCostUSD, ev.CostUSD, ev.Cost} {
+		if c != nil {
+			return *c, true
+		}
+	}
+	if ev.Part != nil && ev.Part.Cost != nil {
+		return *ev.Part.Cost, true
+	}
+	if ev.Usage != nil && ev.Usage.Cost != nil {
+		return ev.Usage.Cost.Total, true
+	}
+	if len(ev.Message) > 0 && bytes.TrimSpace(ev.Message)[0] == '{' {
+		var msgMeta struct {
+			EstimatedCostUSD *float64     `json:"estimated_cost_usd"`
+			TotalCostUSD     *float64     `json:"total_cost_usd"`
+			CostUSD          *float64     `json:"cost_usd"`
+			Cost             *float64     `json:"cost"`
+			Usage            *streamUsage `json:"usage"`
+		}
+		if err := json.Unmarshal(ev.Message, &msgMeta); err == nil {
+			for _, c := range []*float64{msgMeta.EstimatedCostUSD, msgMeta.TotalCostUSD, msgMeta.CostUSD, msgMeta.Cost} {
+				if c != nil {
+					return *c, true
+				}
+			}
+			if msgMeta.Usage != nil && msgMeta.Usage.Cost != nil {
+				return msgMeta.Usage.Cost.Total, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func extractStreamText(ev streamEvent) string {
+	if ev.Result != "" {
+		return ev.Result
+	}
+	if ev.Output != "" {
+		return ev.Output
+	}
+	if ev.Text != "" {
+		return ev.Text
+	}
+	if ev.Part != nil && ev.Part.Text != "" {
+		return ev.Part.Text
+	}
+	if txt := joinStreamParts(ev.Parts); txt != "" {
+		return txt
+	}
+	if txt := extractRawContentText(ev.Content); txt != "" {
+		return txt
+	}
+	if len(ev.Message) > 0 {
+		var msgStr string
+		if err := json.Unmarshal(ev.Message, &msgStr); err == nil && msgStr != "" {
+			return msgStr
+		}
+		var msgObj struct {
+			Role    string          `json:"role"`
+			Text    string          `json:"text"`
+			Content json.RawMessage `json:"content"`
+			Parts   []streamPart    `json:"parts"`
+		}
+		if err := json.Unmarshal(ev.Message, &msgObj); err == nil {
+			if msgObj.Role == "" || msgObj.Role == "assistant" {
+				if msgObj.Text != "" {
+					return msgObj.Text
+				}
+				if txt := extractRawContentText(msgObj.Content); txt != "" {
+					return txt
+				}
+				if txt := joinStreamParts(msgObj.Parts); txt != "" {
+					return txt
+				}
+			}
+		}
+	}
+	for _, ch := range ev.Choices {
+		if ch.Message != nil && (ch.Message.Role == "" || ch.Message.Role == "assistant") {
+			if txt := extractRawContentText(ch.Message.Content); txt != "" {
+				return txt
+			}
+		}
+	}
+	if ev.Error != "" {
+		return ev.Error
+	}
+	return ""
+}
+
+func extractRawContentText(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			return s
+		}
+	}
+	if trimmed[0] == '[' {
+		var parts []streamPart
+		if err := json.Unmarshal(trimmed, &parts); err == nil {
+			return joinStreamParts(parts)
+		}
+	}
+	return ""
+}
+
+func joinStreamParts(parts []streamPart) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	var texts []string
+	for _, p := range parts {
+		if p.Text != "" {
+			texts = append(texts, p.Text)
+		}
+	}
+	return strings.Join(texts, "\n")
 }

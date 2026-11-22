@@ -503,6 +503,116 @@ plugins:
 	}
 }
 
+func TestLoadConfig_PerTierAndRoleHarnessValidation(t *testing.T) {
+	t.Run("accepts opencode and pi at role and tier levels", func(t *testing.T) {
+		yml := `
+api_version: v1
+project:
+  name: my-app
+  repo: owner/my-app
+verify:
+  test: "go test ./..."
+  lint: "golangci-lint run"
+crew:
+  planner:
+    harness: pi
+    tiers:
+      - { model: deepseek-chat }
+  coder:
+    harness: opencode
+    tiers:
+      - { model: deepseek-reasoner, harness: opencode }
+      - { model: deepseek-chat, harness: pi }
+      - { model: claude-opus-4-6, harness: claude-code }
+      - { model: gpt-5.3-codex, harness: codex }
+  reviewer:
+    harness: claude-code
+    tiers:
+      - { model: claude-sonnet-4-6 }
+retro:
+  enabled: true
+  harness: opencode
+  model: deepseek-reasoner
+`
+		p := writeTempFile(t, "factory.yaml", yml)
+		cfg, err := Load(p)
+		if err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+		if cfg.Crew.Planner.Harness != "pi" {
+			t.Errorf("Planner.Harness = %q, want pi", cfg.Crew.Planner.Harness)
+		}
+		if cfg.Crew.Coder.Harness != "opencode" {
+			t.Errorf("Coder.Harness = %q, want opencode", cfg.Crew.Coder.Harness)
+		}
+		if cfg.Crew.Coder.Tiers[0].Harness != "opencode" || cfg.Crew.Coder.Tiers[1].Harness != "pi" ||
+			cfg.Crew.Coder.Tiers[2].Harness != "claude-code" || cfg.Crew.Coder.Tiers[3].Harness != "codex" {
+			t.Errorf("unexpected tier harnesses: %+v", cfg.Crew.Coder.Tiers)
+		}
+		if cfg.Retro.Harness != "opencode" {
+			t.Errorf("Retro.Harness = %q, want opencode", cfg.Retro.Harness)
+		}
+	})
+
+	invalidHarnessCases := []struct {
+		name string
+		yml  string
+	}{
+		{
+			name: "unknown role harness",
+			yml: `
+api_version: v1
+project: { name: app, repo: owner/app }
+verify: { test: "go test ./...", lint: "golangci-lint run" }
+crew:
+  planner: { tiers: [{ model: m1 }] }
+  coder: { harness: unknown-cli, tiers: [{ model: m1 }] }
+  reviewer: { tiers: [{ model: m1 }] }
+`,
+		},
+		{
+			name: "unknown tier harness",
+			yml: `
+api_version: v1
+project: { name: app, repo: owner/app }
+verify: { test: "go test ./...", lint: "golangci-lint run" }
+crew:
+  planner: { tiers: [{ model: m1 }] }
+  coder:
+    harness: opencode
+    tiers:
+      - { model: deepseek-reasoner, harness: opencode }
+      - { model: bad-model, harness: invalid-harness }
+  reviewer: { tiers: [{ model: m1 }] }
+`,
+		},
+		{
+			name: "unknown retro harness",
+			yml: `
+api_version: v1
+project: { name: app, repo: owner/app }
+verify: { test: "go test ./...", lint: "golangci-lint run" }
+crew:
+  planner: { tiers: [{ model: m1 }] }
+  coder: { tiers: [{ model: m1 }] }
+  reviewer: { tiers: [{ model: m1 }] }
+retro:
+  enabled: true
+  harness: bogus-harness
+`,
+		},
+	}
+
+	for _, tc := range invalidHarnessCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeTempFile(t, "factory.yaml", tc.yml)
+			if _, err := Load(p); err == nil {
+				t.Fatalf("Load() expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
 func TestWriteLock_DeterministicRoundTrip(t *testing.T) {
 	lockPath := filepath.Join(t.TempDir(), "sub", "factory.lock")
 	lf := &Lockfile{

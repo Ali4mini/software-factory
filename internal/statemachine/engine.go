@@ -671,6 +671,9 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 
 		priorFailure := ""
 		for tierIndex := startTier; tierIndex < len(tiers); tierIndex++ {
+			coderHarness, coderModel := resolveRoleTier(e.cfg.Crew.Coder, tierIndex)
+			revHarness, revModel := resolveRoleTier(e.cfg.Crew.Reviewer, tierIndex)
+
 			if tierIndex != run.CurrentTier {
 				run.CurrentTier = tierIndex
 				if err := e.persistRun(ctx, run, activeStep, cleanup, fmt.Sprintf("persist tier escalation %d", tierIndex)); err != nil {
@@ -678,12 +681,10 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 				}
 				e.appendEvent(ctx, run.ID, "", "tier_escalated", "system", "engine", map[string]any{
 					"tier_index": tierIndex,
+					"harness":    coderHarness,
 					"model":      tiers[tierIndex].Model,
 				})
 			}
-
-			coderHarness, coderModel := resolveRoleTier(e.cfg.Crew.Coder, tierIndex)
-			revHarness, revModel := resolveRoleTier(e.cfg.Crew.Reviewer, tierIndex)
 
 			startRound := 1
 			if tierIndex == startTier {
@@ -1409,13 +1410,28 @@ func (e *Engine) runAgentStep(
 		}
 	}
 
-	cmd, err := adapter.BuildCommand(harness.Invocation{
+	inv := harness.Invocation{
 		PromptFile: containerPromptPath,
 		Model:      params.Model,
 		WorkDir:    containerWorkDir,
-	})
-	if err != nil {
-		return pluginhost.AgentRunResult{}, fmt.Errorf("build harness command (%s): %w", params.Harness, err)
+	}
+	var (
+		cmd      []string
+		extraEnv []string
+	)
+	if specAdapter, ok := adapter.(harness.CommandSpecAdapter); ok {
+		spec, buildErr := specAdapter.BuildCommandSpec(inv)
+		if buildErr != nil {
+			return pluginhost.AgentRunResult{}, fmt.Errorf("build harness command (%s): %w", params.Harness, buildErr)
+		}
+		cmd = spec.Command
+		extraEnv = harness.EnvMapToSortedSlice(spec.Env)
+	} else {
+		var buildErr error
+		cmd, buildErr = adapter.BuildCommand(inv)
+		if buildErr != nil {
+			return pluginhost.AgentRunResult{}, fmt.Errorf("build harness command (%s): %w", params.Harness, buildErr)
+		}
 	}
 
 	execRes, err := e.sandbox.RunInSandbox(ctx, sandbox.ExecRequest{
@@ -1424,6 +1440,7 @@ func (e *Engine) runAgentStep(
 		WorkspaceDir: workspaceDir,
 		Command:      cmd,
 		WorkDir:      containerWorkDir,
+		ExtraEnv:     extraEnv,
 	})
 	if err != nil {
 		return pluginhost.AgentRunResult{}, fmt.Errorf("sandbox exec (%s/%s): %w", pluginName, params.Step, err)

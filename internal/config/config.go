@@ -299,12 +299,18 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(role.cfg.Plugin) == "" {
 			return fmt.Errorf("crew.%s.plugin is required", role.name)
 		}
+		if h := strings.TrimSpace(role.cfg.Harness); h != "" && !isValidHarness(h) {
+			return fmt.Errorf("crew.%s.harness must be one of claude-code|codex|opencode|pi, got %q", role.name, role.cfg.Harness)
+		}
 		if len(role.cfg.Tiers) == 0 {
 			return fmt.Errorf("crew.%s.tiers must be non-empty", role.name)
 		}
 		for i, tier := range role.cfg.Tiers {
 			if strings.TrimSpace(tier.Model) == "" {
 				return fmt.Errorf("crew.%s.tiers[%d].model is required", role.name, i)
+			}
+			if h := strings.TrimSpace(tier.Harness); h != "" && !isValidHarness(h) {
+				return fmt.Errorf("crew.%s.tiers[%d].harness must be one of claude-code|codex|opencode|pi, got %q", role.name, i, tier.Harness)
 			}
 		}
 	}
@@ -328,6 +334,9 @@ func (c *Config) Validate() error {
 	if c.Retro.Enabled {
 		if strings.TrimSpace(c.Retro.Plugin) == "" {
 			return errors.New("retro.plugin is required when retro is enabled")
+		}
+		if h := strings.TrimSpace(c.Retro.Harness); h != "" && !isValidHarness(h) {
+			return fmt.Errorf("retro.harness must be one of claude-code|codex|opencode|pi, got %q", c.Retro.Harness)
 		}
 		if c.Retro.MaxPRsPerWeek < 0 {
 			return fmt.Errorf("retro.max_prs_per_week must be >= 0, got %d", c.Retro.MaxPRsPerWeek)
@@ -529,4 +538,13 @@ func isValidSHA256Digest(s string) bool {
 
 func isAPIv1Compatible(api string) bool {
 	return api == "^1" || api == "1" || strings.HasPrefix(api, "1.") || strings.HasPrefix(api, "^1.")
+}
+
+func isValidHarness(h string) bool {
+	switch strings.TrimSpace(h) {
+	case "claude-code", "codex", "opencode", "pi":
+		return true
+	default:
+		return false
+	}
 }
