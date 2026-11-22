@@ -114,6 +114,19 @@ func TestKnobs_EnforcesAllowlistBoundsAndLogsActorEvent(t *testing.T) {
 		{"boolean value", "concurrency", `{"value":true}`},
 		{"missing value", "concurrency", `{}`},
 		{"malformed json", "concurrency", `{bad`},
+		{"empty body", "concurrency", ``},
+	}
+
+	// Nil body directly invokes handlePatchKnob safely and returns 400.
+	{
+		req := httptest.NewRequest(http.MethodPatch, "/api/v1/knobs/concurrency", nil)
+		req.Body = nil
+		req.Header.Set("Authorization", "Bearer tok-alireza")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("nil body: expected 400 Bad Request, got %d: %s", rec.Code, rec.Body.String())
+		}
 	}
 
 	for _, tc := range invalidCases {

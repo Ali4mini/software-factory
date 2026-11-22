@@ -271,6 +271,10 @@ func (s *Server) handlePatchKnob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.Body == nil {
+		writeError(w, http.StatusBadRequest, "request body is required")
+		return
+	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxKnobUpdateBodyBytes))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("read request body: %v", err))

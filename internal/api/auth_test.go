@@ -282,7 +282,7 @@ func TestAuth_GitHubOAuthSessionResolvesAllowlistedActor(t *testing.T) {
 		}
 	}
 
-	// 2. Mismatched OAuth state is rejected.
+	// 2. Mismatched, missing state param, or missing OAuth state cookie are all rejected with 400.
 	{
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/callback?code=good-code&state=wrong-state", nil)
 		req.AddCookie(stateCookie)
@@ -290,6 +290,32 @@ func TestAuth_GitHubOAuthSessionResolvesAllowlistedActor(t *testing.T) {
 		srv.Handler().ServeHTTP(rec, req)
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("mismatched OAuth state: expected 400, got %d", rec.Code)
+		}
+	}
+	{
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/callback?code=good-code&state="+url.QueryEscape(stateParam), nil)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("missing OAuth state cookie: expected 400, got %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+	{
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/callback?code=good-code", nil)
+		req.AddCookie(stateCookie)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("missing OAuth state query param: expected 400, got %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+	{
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/callback?code=good-code&state=", nil)
+		req.AddCookie(&http.Cookie{Name: oauthStateCookieName, Value: ""})
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("empty OAuth state cookie and query param: expected 400, got %d: %s", rec.Code, rec.Body.String())
 		}
 	}
 
@@ -381,6 +407,21 @@ func TestAuth_GitHubOAuthSessionResolvesAllowlistedActor(t *testing.T) {
 		srv.Handler().ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("tampered session cookie: expected 401, got %d", rec.Code)
+		}
+	}
+
+	// 6b. verifySessionToken rejects empty secret even if token was signed with empty secret.
+	{
+		tok, err := signSessionToken(sessionPayload{
+			ActorID: "alireza",
+			Role:    RoleOperator,
+			Exp:     now.Add(time.Hour).Unix(),
+		}, nil)
+		if err != nil {
+			t.Fatalf("sign with empty secret: %v", err)
+		}
+		if _, ok := verifySessionToken(tok, nil, now); ok {
+			t.Fatalf("expected verifySessionToken to reject empty secret")
 		}
 	}
 

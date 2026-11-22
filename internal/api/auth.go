@@ -169,14 +169,18 @@ func compileAuthConfig(cfg AuthConfig) *compiledAuth {
 		}
 		if len(cp.SessionSecret) > 0 {
 			sessionSecret = append([]byte(nil), cp.SessionSecret...)
+			cp.SessionSecret = sessionSecret
+			oauthCfg = &cp
 		} else {
-			sessionSecret = make([]byte, 32)
-			if _, err := rand.Read(sessionSecret); err != nil {
-				logger.Error("failed to generate random GitHub OAuth session secret", "error", err)
+			generated := make([]byte, 32)
+			if _, err := rand.Read(generated); err != nil {
+				logger.Error("failed to generate random GitHub OAuth session secret; disabling GitHub OAuth", "error", err)
+			} else {
+				sessionSecret = generated
+				cp.SessionSecret = sessionSecret
+				oauthCfg = &cp
 			}
 		}
-		cp.SessionSecret = sessionSecret
-		oauthCfg = &cp
 	}
 
 	return &compiledAuth{
@@ -363,6 +367,9 @@ func signSessionToken(payload sessionPayload, secret []byte) (string, error) {
 }
 
 func verifySessionToken(token string, secret []byte, now time.Time) (sessionPayload, bool) {
+	if len(secret) == 0 {
+		return sessionPayload{}, false
+	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return sessionPayload{}, false
@@ -483,23 +490,22 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if stateCookie, err := r.Cookie(oauthStateCookieName); err == nil {
-		queryState := r.URL.Query().Get("state")
-		if stateCookie.Value == "" || subtle.ConstantTimeCompare([]byte(queryState), []byte(stateCookie.Value)) != 1 {
-			writeError(w, http.StatusBadRequest, "invalid oauth state")
-			return
-		}
-		http.SetCookie(w, &http.Cookie{
-			Name:     oauthStateCookieName,
-			Value:    "",
-			Path:     "/",
-			MaxAge:   -1,
-			Expires:  time.Unix(0, 0).UTC(),
-			HttpOnly: true,
-			SameSite: http.SameSiteLaxMode,
-			Secure:   isCookieSecure(oauth, r),
-		})
+	stateCookie, err := r.Cookie(oauthStateCookieName)
+	queryState := r.URL.Query().Get("state")
+	if err != nil || stateCookie.Value == "" || queryState == "" || subtle.ConstantTimeCompare([]byte(queryState), []byte(stateCookie.Value)) != 1 {
+		writeError(w, http.StatusBadRequest, "invalid or missing oauth state")
+		return
 	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     oauthStateCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0).UTC(),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   isCookieSecure(oauth, r),
+	})
 
 	accessToken, err := exchangeGitHubOAuthCode(r.Context(), oauth, code, oauthCallbackURL(oauth, r))
 	if err != nil {
