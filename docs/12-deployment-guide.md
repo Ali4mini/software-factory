@@ -1,0 +1,229 @@
+# Dev-Server Deployment & Per-Project Spin-Up Guide
+
+This guide covers:
+1. **Shared infrastructure** you set up **once** on your dev server.
+2. **Per-project spin-up** steps you repeat each time you onboard a new repository.
+
+> **Architecture note:** There is **no shared database, message broker, or Kubernetes cluster** to manage. Each project factory is an isolated Docker Compose stack (`core` + `dashboard`) with its own SQLite database (`./state/factory.db`).
+
+---
+
+## Part 1: Shared Dev-Server Infrastructure (One-Time Setup)
+
+### 1.1 Base Server Requirements
+- **Linux host** with **Docker Engine** and **Docker Compose v2** (`docker compose version`).
+- **Private VPN** (Tailscale or WireGuard) on the server so dashboards and `factory-overview` bind strictly to your VPN IP (e.g., `100.x.y.z`) or `127.0.0.1` — **never** expose them to the public internet.
+- **Directory layout** (recommended):
+  ```text
+  /srv/factory-src/          # git clone of Ali4mini/software-factory
+  /srv/factory-auth/         # read-only OAuth credentials (codex / claude)
+  /srv/factory-overview/     # optional agency-wide read-only overview
+  /srv/factories/
+    ├── project-a/           # per-project Compose stack + factory.yaml + state/
+    └── project-b/
+  ```
+
+### 1.2 Build the Shared Docker Images
+Clone the factory repo on the dev server and build the two shared images once (rebuild when upgrading):
+
+```bash
+git clone https://github.com/Ali4mini/software-factory.git /srv/factory-src
+cd /srv/factory-src
+
+# 1. Core image (contains factory, factory-tool, factory-overview, and all 6 built-in plugins)
+docker build -t software-factory:latest -f deploy/Dockerfile .
+
+# 2. Dashboard image (React SPA + nginx reverse proxy)
+docker build -t software-factory-dashboard:latest -f web/Dockerfile web
+```
+
+*(Optional: push these to GHCR if you prefer pulling prebuilt images instead of building on the server.)*
+
+### 1.3 Shared Agent Auth (Subscription OAuth or API Keys)
+You have two options (both can coexist):
+
+- **Option A — Subscription OAuth (Codex / Claude Code):**
+  Sign in once on the dev server (or copy your authenticated `~/.codex` / `~/.claude` directory into `/srv/factory-auth/codex` or `/srv/factory-auth/claude`).
+  - Every project factory mounts this directory **read-only** (`:ro`).
+  - Sandbox containers never get write access to the host auth directory; `factory` automatically copies only lightweight auth/config files (skipping bulky SQLite/log files) into an ephemeral per-step tmpfs.
+  - Refresh the login on the host whenever your subscription token expires.
+
+- **Option B — API Keys via Built-in LLM Proxy:**
+  If you use API-billed models (OpenRouter, Anthropic, OpenAI, DeepSeek), set the provider key env vars on `core` — the built-in `llmproxy` injects a short-lived per-run proxy token into sandboxes so real API keys never enter containers.
+
+### 1.4 Shared GitHub Bot Account & Repo Protection
+- Create a dedicated GitHub bot account (e.g., `myagency-factory-bot`) or a fine-grained PAT with:
+  - **Repository permissions:** Contents (R/W), Issues (R/W), Pull Requests (R/W), Metadata (Read).
+- Add the bot to each onboarded repository.
+- On each repository's `main` branch, enable **Branch Protection**:
+  - Require pull requests before merging.
+  - Require your CI status checks to pass.
+  - Prevent force pushes.
+
+### 1.5 Optional Shared Agency Overview (`factory-overview`)
+If you run 2+ project factories, deploy **one** shared `factory-overview` container (read-only aggregator across all projects):
+
+```bash
+mkdir -p /srv/factory-overview
+cat > /srv/factory-overview/targets.yaml <<'EOF'
+factories:
+  - name: project-a
+    url: http://127.0.0.1:8101
+    read_only_token: "<project-a-hermes-or-readonly-token>"
+  - name: project-b
+    url: http://127.0.0.1:8102
+    read_only_token: "<project-b-hermes-or-readonly-token>"
+EOF
+
+docker run -d --name factory-overview --restart unless-stopped \
+  --network host \
+  -v /srv/factory-overview/targets.yaml:/etc/overview.yaml:ro \
+  --entrypoint /usr/local/bin/factory-overview \
+  software-factory:latest \
+  --config /etc/overview.yaml \
+  --listen "${VPN_IP:-127.0.0.1}:8090"
+```
+
+### 1.6 Optional Shared Infra (Only If Needed)
+- **Hermes Gateway (Telegram/Slack):** If your team triggers tasks from chat, deploy a single Hermes gateway pointing to each project's `core` API using its scoped `role: "hermes"` token (can read status and submit tasks, cannot mutate knobs or pause queues).
+- **External Plugin Egress Network:** Only needed if you install third-party container plugins in `factory.lock` that declare `permissions.network` hosts (e.g., `webhook-sink` posting to Slack/Telegram). Built-in plugins and `NetworkMode: none` plugins do not need this.
+- **CI Preemption Lock File (Optional):** If your dev server also runs a GitHub Actions / GitLab runner, `factory` automatically detects runner processes (`Runner.Worker`, `gitlab-runner`, `actions-runner`) and system load (`max_load_avg_ratio: 0.85`). No extra infra is required.
+
+---
+
+## Part 2: Spinning Up a Factory for a Project (Repeat Per Repo)
+
+Pick a **unique project slug** and **two free ports** on the server:
+- Core API port (localhost only): e.g., `8101`, `8102`, `8103`, ...
+- Dashboard port (VPN IP): e.g., `8201`, `8202`, `8203`, ...
+
+### Step 1 — Stamp the Project Stack
+Available templates: `web` (Node/Go), `android` (JDK/Android SDK), `cpp` (CMake/Ninja/Clang).
+
+```bash
+PROJECT="my-app"
+REPO="my-org/my-app"
+DIR="/srv/factories/${PROJECT}"
+mkdir -p "${DIR}/state"
+
+docker run --rm -v "${DIR}:/out" software-factory:latest \
+  stamp \
+    --template web \
+    --project "${PROJECT}" \
+    --repo "${REPO}" \
+    --default-branch main \
+    --oauth-mount /srv/factory-auth/codex \
+    --out /out
+```
+
+This generates:
+- `${DIR}/factory.yaml`
+- `${DIR}/docker-compose.yml`
+- `${DIR}/.devcontainer/Dockerfile`
+- `${DIR}/README.md`
+
+### Step 2 — Prepare the Project's Devcontainer Sandbox Image
+The sandbox image must contain your project's build/test toolchain **plus** the agent CLI (`codex` or `claude`) and `bash`, `git`, `ca-certificates`.
+
+1. Edit `${DIR}/.devcontainer/Dockerfile` (or commit `.devcontainer/Dockerfile` into your project repo) to match your project's exact runtime versions and install the CLI you use:
+   ```dockerfile
+   # Example addition inside .devcontainer/Dockerfile:
+   RUN npm install -g @openai/codex
+   # (or for Claude Code: RUN npm install -g @anthropic-ai/claude-code)
+   ```
+   > **Codex note:** Installing `@openai/codex` via npm installs `codex`, `codex-code-mode-host`, and `codex-exec-server` together in the same `bin/` directory, which `codex-cli` requires to execute workspace commands.
+2. Build the sandbox image on the dev server:
+   ```bash
+   docker build -t "factory-sandbox-${PROJECT}:latest" -f "${DIR}/.devcontainer/Dockerfile" "${DIR}/.devcontainer"
+   ```
+
+### Step 3 — Customize `factory.yaml`
+Edit `${DIR}/factory.yaml`:
+
+1. **Sandbox image:** Set `sandbox.image: "factory-sandbox-my-app:latest"` (or keep `devcontainer_dir: ".devcontainer"` if `.devcontainer/` lives inside the repo).
+2. **Harness & models:** If using Codex instead of Claude Code, update `crew.{planner,coder,reviewer}.harness: codex` and set your preferred models (e.g., `gpt-5.4` / `o3`).
+3. **Deterministic verification (`verify`):** Set your repo's real build, test, and lint commands — these are your primary safety net:
+   ```yaml
+   verify:
+     build: "npm run build"
+     test: "npm test"
+     lint: "npm run lint"
+   ```
+4. **Safe Week-1 rollout for existing / near-finished projects:** Hold **all** PRs for human review & merge initially:
+   ```yaml
+   risk_policy:
+     paths:
+       - "**"
+   ```
+   Once you trust the factory's PRs on this repo, narrow `risk_policy.paths` back to sensitive directories (`migrations/**`, `src/auth/**`, `factory.yaml`, `.devcontainer/**`, etc.) so low-risk PRs can auto-merge.
+
+### Step 4 — Create the Project's `.env` File
+Generate strong random tokens:
+```bash
+OP_TOKEN=$(openssl rand -hex 24)
+HERMES_TOKEN=$(openssl rand -hex 24)
+echo "Operator token (save for dashboard login): ${OP_TOKEN}"
+echo "Hermes/Overview token: ${HERMES_TOKEN}"
+```
+
+Create `${DIR}/.env` (`chmod 600 ${DIR}/.env`):
+```dotenv
+# Network bindings (keep core on localhost; bind dashboard to your Tailscale/WireGuard IP)
+FACTORY_BIND_ADDR=127.0.0.1:8101
+FACTORY_VPN_BIND_ADDR=100.64.0.10
+FACTORY_DASHBOARD_PORT=8201
+
+# REQUIRED for Docker-outside-of-Docker (must be the exact host path to ./state)
+FACTORY_HOST_STATE_DIR=/srv/factories/my-app/state
+
+# GitHub bot credentials
+FACTORY_GITHUB_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx
+FACTORY_GITHUB_BOT_LOGIN=myagency-factory-bot
+
+# Operator & Hermes/Overview bearer tokens (single-line JSON)
+FACTORY_OPERATORS_JSON={"<OP_TOKEN>":{"actor_id":"alireza","role":"operator"},"<HERMES_TOKEN>":{"actor_id":"hermes","role":"hermes"}}
+```
+
+> **Important:** `FACTORY_HOST_STATE_DIR` must match the real host path of `${DIR}/state` so sibling devcontainers launched via `/var/run/docker.sock` bind-mount the right workspace and MCP socket directories.
+
+### Step 5 — Start the Stack & Run Preflight (`doctor`)
+```bash
+cd "${DIR}"
+docker compose up -d
+
+# Verify GitHub permissions, branch protection, and container health
+docker compose exec core factory doctor --config /etc/factory/factory.yaml
+curl -s http://127.0.0.1:8101/api/v1/health
+```
+
+Open `http://<VPN_IP>:8201` in your browser and sign in with your operator token (`OP_TOKEN`).
+
+### Step 6 — Trigger Your First Run
+- **Via GitHub:** Add the `factory` label (matching `project.trigger_label` in `factory.yaml`) to a small, well-scoped issue.
+- **Via CLI:**
+  ```bash
+  docker compose exec core factory submit \
+    --api http://127.0.0.1:8080 \
+    --token "${OP_TOKEN}" \
+    --title "Fix unit test edge case in billing calculator" \
+    --body "Acceptance criteria: ..."
+  ```
+- Watch progress live in the dashboard or via `factory watch --run <run-id>`.
+
+### Step 7 — Register in `factory-overview` (Optional)
+Add the new project entry to `/srv/factory-overview/targets.yaml` using its `FACTORY_BIND_ADDR` (`http://127.0.0.1:8101`) and `HERMES_TOKEN`, then restart `factory-overview`:
+```bash
+docker restart factory-overview
+```
+
+---
+
+## Part 3: Upgrading & Operations Quick Reference
+
+| Task | Command |
+|---|---|
+| **Upgrade factory core/dashboard** | Pull `/srv/factory-src`, rebuild both images (Part 1.2), then run `docker compose up -d` in each `/srv/factories/<project>` |
+| **Pause a project's queue** | Click **Pause Queue** in dashboard, or `PATCH /api/v1/knobs/queue_paused` |
+| **Adjust concurrency at runtime** | Dashboard **Controls** tab (bounded by `factory.yaml`, audited in SQLite) |
+| **Inspect logs** | `docker compose logs -f core` |
+| **Run live Docker+Codex smoke test** | `cd /srv/factory-src && go test -tags=live_e2e -v -timeout 5m ./internal/e2e/...` |
