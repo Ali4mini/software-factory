@@ -31,6 +31,13 @@ const (
 	// OAuthHomeDir is the ephemeral HOME directory used when OAuth credentials are mounted.
 	OAuthHomeDir = "/tmp/factory-home"
 
+	// ContainerToolBinaryPath is the read-only mount path for factory-tool inside devcontainers.
+	ContainerToolBinaryPath = "/usr/local/bin/factory-tool"
+	// ContainerToolSocketPath is the Unix socket mount path for the host mcpbridge inside devcontainers.
+	ContainerToolSocketPath = "/run/factory/tool.sock"
+	// ContainerMCPConfigPath is the read-only mount path for the per-run MCP config inside devcontainers.
+	ContainerMCPConfigPath = "/run/factory/mcp.json"
+
 	containerRemoveTimeout = 15 * time.Second
 	containerLogsTimeout   = 5 * time.Second
 )
@@ -93,8 +100,11 @@ type ExecRequest struct {
 	ExtraEnv     []string
 	ExtraBinds   []string
 	Timeout      time.Duration
-	Labels       map[string]string
-	DisableOAuth bool
+	Labels           map[string]string
+	DisableOAuth     bool
+	ToolBridgeSocket string
+	ToolBinaryPath   string
+	MCPConfigPath    string
 }
 
 // ExecResult captures the outcome and streams of a sandboxed container step.
@@ -152,9 +162,22 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 	oauthPath := strings.TrimSpace(r.cfg.OAuthMountPath)
 	oauthEnabled := oauthPath != "" && !req.DisableOAuth
 
+	toolBinaryPath := strings.TrimSpace(req.ToolBinaryPath)
+	toolBridgeSocket := strings.TrimSpace(req.ToolBridgeSocket)
+	mcpConfigPath := strings.TrimSpace(req.MCPConfigPath)
+
 	binds := []string{fmt.Sprintf("%s:%s", req.WorkspaceDir, workDir)}
 	if oauthEnabled {
 		binds = append(binds, fmt.Sprintf("%s:%s:ro", oauthPath, OAuthReadOnlyMount))
+	}
+	if toolBinaryPath != "" {
+		binds = append(binds, fmt.Sprintf("%s:%s:ro", toolBinaryPath, ContainerToolBinaryPath))
+	}
+	if toolBridgeSocket != "" {
+		binds = append(binds, fmt.Sprintf("%s:%s", toolBridgeSocket, ContainerToolSocketPath))
+	}
+	if mcpConfigPath != "" {
+		binds = append(binds, fmt.Sprintf("%s:%s:ro", mcpConfigPath, ContainerMCPConfigPath))
 	}
 	for _, b := range req.ExtraBinds {
 		if trimmed := strings.TrimSpace(b); trimmed != "" {
@@ -168,6 +191,12 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 	}
 
 	env := sanitizeEnv(req.Env, req.ExtraEnv, oauthEnabled)
+	if toolBridgeSocket != "" {
+		env = append(env, "FACTORY_TOOL_SOCKET="+ContainerToolSocketPath)
+	}
+	if mcpConfigPath != "" {
+		env = append(env, "FACTORY_MCP_CONFIG="+ContainerMCPConfigPath)
+	}
 
 	project := strings.TrimSpace(req.Project)
 	if project == "" {

@@ -16,6 +16,7 @@ COPY . .
 
 RUN mkdir -p /out && \
     go build -trimpath -ldflags "-s -w -X main.Version=${VERSION}" -o /out/factory ./cmd/factory && \
+    go build -trimpath -ldflags "-s -w" -o /out/factory-tool ./cmd/factory-tool && \
     go build -trimpath -ldflags "-s -w" -o /out/factory-plugin-github ./plugins/github && \
     go build -trimpath -ldflags "-s -w" -o /out/factory-plugin-planner ./plugins/planner && \
     go build -trimpath -ldflags "-s -w" -o /out/factory-plugin-coder ./plugins/coder && \
@@ -28,6 +29,7 @@ RUN apk add --no-cache git ca-certificates tzdata && \
     mkdir -p /data /etc/factory
 
 COPY --from=builder /out/factory /usr/local/bin/factory
+COPY --from=builder /out/factory-tool /usr/local/bin/factory-tool
 COPY --from=builder /out/factory-plugin-github /usr/local/bin/factory-plugin-github
 COPY --from=builder /out/factory-plugin-planner /usr/local/bin/factory-plugin-planner
 COPY --from=builder /out/factory-plugin-coder /usr/local/bin/factory-plugin-coder
