@@ -1,0 +1,392 @@
+package queue
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Ali4mini/software-factory/internal/statemachine"
+	"github.com/Ali4mini/software-factory/internal/store"
+)
+
+const (
+	defaultConcurrency  = 1
+	defaultPollInterval = 500 * time.Millisecond
+)
+
+// RunExecutor executes a single run through the checkpointed state machine.
+type RunExecutor interface {
+	ExecuteRun(ctx context.Context, runID string) error
+}
+
+// PreemptionMonitor controls whether host resources currently permit admitting new runs.
+type PreemptionMonitor interface {
+	ShouldAdmit() (bool, string)
+}
+
+// Compile-time check guaranteeing *statemachine.Engine implements RunExecutor.
+var _ RunExecutor = (*statemachine.Engine)(nil)
+
+// Config configures the concurrency-bounded run queue Scheduler.
+type Config struct {
+	Concurrency  int
+	PollInterval time.Duration
+	Logger       *slog.Logger
+}
+
+// Scheduler polls queued and preempted runs from SQLite and executes them up to
+// the configured concurrency cap, supporting pause/resume, operator cancellation,
+// and preemption monitor admission gating.
+type Scheduler struct {
+	store    *store.Store
+	executor RunExecutor
+	logger   *slog.Logger
+
+	mu           sync.Mutex
+	paused       bool
+	concurrency  int
+	pollInterval time.Duration
+	monitor      PreemptionMonitor
+	active       map[string]context.CancelCauseFunc
+
+	notifyCh chan struct{}
+	wg       sync.WaitGroup
+}
+
+// NewScheduler constructs a Scheduler backed by SQLite store and executor.
+func NewScheduler(st *store.Store, executor RunExecutor, cfg Config) *Scheduler {
+	concurrency := cfg.Concurrency
+	if concurrency < 1 {
+		concurrency = defaultConcurrency
+	}
+	pollInterval := cfg.PollInterval
+	if pollInterval <= 0 {
+		pollInterval = defaultPollInterval
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	return &Scheduler{
+		store:        st,
+		executor:     executor,
+		logger:       logger,
+		concurrency:  concurrency,
+		pollInterval: pollInterval,
+		active:       make(map[string]context.CancelCauseFunc),
+		notifyCh:     make(chan struct{}, 1),
+	}
+}
+
+// AttachPreemptionMonitor registers a host resource / CI preemption monitor whose
+// ShouldAdmit() check gates new run admission.
+func (s *Scheduler) AttachPreemptionMonitor(m PreemptionMonitor) {
+	s.mu.Lock()
+	s.monitor = m
+	s.mu.Unlock()
+	s.signal()
+}
+
+// SetConcurrency dynamically adjusts the maximum number of concurrently executing runs.
+func (s *Scheduler) SetConcurrency(n int) {
+	if n < 1 {
+		n = 1
+	}
+	s.mu.Lock()
+	s.concurrency = n
+	s.mu.Unlock()
+	s.signal()
+}
+
+// Enqueue ensures runID is marked queued in SQLite and wakes up the admission loop.
+func (s *Scheduler) Enqueue(ctx context.Context, runID string) error {
+	if s.store == nil {
+		return errors.New("queue: store is nil")
+	}
+	run, err := s.store.GetRun(ctx, runID)
+	if err != nil {
+		return fmt.Errorf("queue: get run %s: %w", runID, err)
+	}
+	if run.Status != "queued" && run.Status != "preempted" {
+		run.Status = "queued"
+		run.FinishedAt = nil
+		if err := s.store.UpdateRun(ctx, *run); err != nil {
+			return fmt.Errorf("queue: update run %s to queued: %w", runID, err)
+		}
+	}
+	s.signal()
+	return nil
+}
+
+// Pause halts admission of new runs without interrupting already-running runs.
+func (s *Scheduler) Pause(actorID string) {
+	actorID = strings.TrimSpace(actorID)
+	if actorID == "" {
+		actorID = "operator"
+	}
+	s.mu.Lock()
+	s.paused = true
+	s.mu.Unlock()
+
+	s.recordAuditEvent("", "queue_paused", actorID, map[string]any{
+		"paused": true,
+	})
+}
+
+// Resume re-enables admission of queued and preempted runs and wakes the scheduler immediately.
+func (s *Scheduler) Resume(actorID string) {
+	actorID = strings.TrimSpace(actorID)
+	if actorID == "" {
+		actorID = "operator"
+	}
+	s.mu.Lock()
+	s.paused = false
+	s.mu.Unlock()
+
+	s.recordAuditEvent("", "queue_resumed", actorID, map[string]any{
+		"paused": false,
+	})
+	s.signal()
+}
+
+// IsPaused reports whether new run admission is currently paused.
+func (s *Scheduler) IsPaused() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.paused
+}
+
+// ActiveRunIDs returns a snapshot of currently executing run IDs.
+func (s *Scheduler) ActiveRunIDs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ids := make([]string, 0, len(s.active))
+	for id := range s.active {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// PreemptActive cancels all currently executing run contexts with statemachine.ErrPreempted
+// (distinguished from user cancellation) and returns the preempted run IDs.
+func (s *Scheduler) PreemptActive(reason string) []string {
+	cause := statemachine.ErrPreempted
+	if trimmed := strings.TrimSpace(reason); trimmed != "" {
+		cause = fmt.Errorf("%w: %s", statemachine.ErrPreempted, trimmed)
+	}
+
+	s.mu.Lock()
+	ids := make([]string, 0, len(s.active))
+	cancels := make([]context.CancelCauseFunc, 0, len(s.active))
+	for id, cancel := range s.active {
+		ids = append(ids, id)
+		cancels = append(cancels, cancel)
+	}
+	s.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel(cause)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// CancelRun cancels a queued, waiting, preempted, or actively running run, marks it
+// cancelled in SQLite, and appends an operator-attributed run_cancelled audit event.
+func (s *Scheduler) CancelRun(ctx context.Context, runID, actorID string) error {
+	if s.store == nil {
+		return errors.New("queue: store is nil")
+	}
+	actorID = strings.TrimSpace(actorID)
+	if actorID == "" {
+		actorID = "operator"
+	}
+
+	s.mu.Lock()
+	cancelFn, isActive := s.active[runID]
+	s.mu.Unlock()
+
+	if isActive && cancelFn != nil {
+		cancelFn(statemachine.ErrCancelled)
+	}
+
+	run, err := s.store.GetRun(ctx, runID)
+	if err != nil {
+		return fmt.Errorf("queue: get run %s: %w", runID, err)
+	}
+
+	switch run.Status {
+	case "merged", "held_for_human", "failed", "cancelled", "done":
+		// Already terminal; do not overwrite terminal outcome.
+	default:
+		now := time.Now().UTC()
+		run.Status = "cancelled"
+		run.FinishedAt = &now
+		if err := s.store.UpdateRun(ctx, *run); err != nil {
+			return fmt.Errorf("queue: mark run %s cancelled: %w", runID, err)
+		}
+	}
+
+	s.recordAuditEvent(runID, "run_cancelled", actorID, map[string]any{
+		"was_active": isActive,
+	})
+	return nil
+}
+
+// Start runs the scheduler polling and admission loop until ctx is cancelled, then
+// waits for all active workers to finish cleanup cleanly before returning nil.
+func (s *Scheduler) Start(ctx context.Context) error {
+	if s.store == nil {
+		return errors.New("queue: store is nil")
+	}
+	if s.executor == nil {
+		return errors.New("queue: executor is nil")
+	}
+
+	ticker := time.NewTicker(s.pollInterval)
+	defer ticker.Stop()
+
+	s.admit(ctx)
+
+	for {
+		select {
+		case <-ctx.Done():
+			s.wg.Wait()
+			return nil
+		case <-s.notifyCh:
+			s.admit(ctx)
+		case <-ticker.C:
+			s.admit(ctx)
+		}
+	}
+}
+
+func (s *Scheduler) admit(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+
+	s.mu.Lock()
+	if s.paused {
+		s.mu.Unlock()
+		return
+	}
+	mon := s.monitor
+	slots := s.concurrency - len(s.active)
+	s.mu.Unlock()
+
+	if slots <= 0 {
+		return
+	}
+	if mon != nil {
+		if ok, reason := mon.ShouldAdmit(); !ok {
+			s.logger.Debug("admission held by preemption monitor", "reason", reason)
+			return
+		}
+	}
+
+	candidates, err := s.collectCandidates(ctx)
+	if err != nil {
+		s.logger.Warn("scheduler failed to list candidate runs", "error", err)
+		return
+	}
+
+	for _, run := range candidates {
+		if ctx.Err() != nil {
+			return
+		}
+		s.mu.Lock()
+		if s.paused || len(s.active) >= s.concurrency {
+			s.mu.Unlock()
+			return
+		}
+		if _, alreadyActive := s.active[run.ID]; alreadyActive {
+			s.mu.Unlock()
+			continue
+		}
+		runCtx, cancelCause := context.WithCancelCause(ctx)
+		s.active[run.ID] = cancelCause
+		s.wg.Add(1)
+		s.mu.Unlock()
+
+		go func(id string, rctx context.Context, cancel context.CancelCauseFunc) {
+			defer func() {
+				cancel(nil)
+				s.mu.Lock()
+				delete(s.active, id)
+				s.mu.Unlock()
+				s.signal()
+				s.wg.Done()
+			}()
+
+			if execErr := s.executor.ExecuteRun(rctx, id); execErr != nil {
+				if !errors.Is(execErr, statemachine.ErrPreempted) &&
+					!errors.Is(execErr, statemachine.ErrCancelled) &&
+					!errors.Is(execErr, context.Canceled) {
+					s.logger.Error("run execution returned error", "run_id", id, "error", execErr)
+				}
+			}
+		}(run.ID, runCtx, cancelCause)
+	}
+}
+
+// collectCandidates returns preempted runs first (FIFO), followed by queued runs (FIFO).
+func (s *Scheduler) collectCandidates(ctx context.Context) ([]store.Run, error) {
+	preempted, err := s.store.ListRuns(ctx, store.RunFilter{Status: "preempted"})
+	if err != nil {
+		return nil, err
+	}
+	queued, err := s.store.ListRuns(ctx, store.RunFilter{Status: "queued"})
+	if err != nil {
+		return nil, err
+	}
+
+	// ListRuns returns newest first; reverse each bucket to preserve FIFO fairness.
+	slices.Reverse(preempted)
+	slices.Reverse(queued)
+
+	out := make([]store.Run, 0, len(preempted)+len(queued))
+	out = append(out, preempted...)
+	out = append(out, queued...)
+	return out, nil
+}
+
+func (s *Scheduler) signal() {
+	select {
+	case s.notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Scheduler) recordAuditEvent(runID, eventType, actorID string, payload any) {
+	if s.store == nil {
+		return
+	}
+	bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	raw := "{}"
+	if payload != nil {
+		if b, err := json.Marshal(payload); err == nil {
+			raw = string(b)
+		}
+	}
+	if _, err := s.store.AppendEvent(bgCtx, store.Event{
+		RunID:       runID,
+		EventType:   eventType,
+		ActorType:   "human",
+		ActorID:     actorID,
+		PayloadJSON: raw,
+		CreatedAt:   time.Now().UTC(),
+	}); err != nil {
+		s.logger.Warn("failed to record scheduler audit event", "event_type", eventType, "error", err)
+	}
+}
