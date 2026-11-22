@@ -15,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Ali4mini/software-factory/internal/config"
@@ -92,6 +93,8 @@ type ServerDeps struct {
 	Scheduler            RunEnqueuer
 	Preemption           PreemptionStatusProvider
 	Plugins              PluginClient
+	RetroRunner          RetroRunner
+	RetroConfig          *config.RetroConfig
 	GitHubPlugin         string
 	Operators            map[string]Operator
 	OperatorsJSON        string
@@ -109,6 +112,9 @@ type Server struct {
 	scheduler            RunEnqueuer
 	preemption           PreemptionStatusProvider
 	plugins              PluginClient
+	retroRunner          RetroRunner
+	retroConfig          *config.RetroConfig
+	retroRunning         atomic.Bool
 	githubPlugin         string
 	version              string
 	logger               *slog.Logger
@@ -295,6 +301,8 @@ func NewServer(deps ServerDeps) *Server {
 		scheduler:            deps.Scheduler,
 		preemption:           deps.Preemption,
 		plugins:              deps.Plugins,
+		retroRunner:          deps.RetroRunner,
+		retroConfig:          deps.RetroConfig,
 		githubPlugin:         ghPlugin,
 		version:              strings.TrimSpace(deps.Version),
 		logger:               logger,
@@ -305,6 +313,7 @@ func NewServer(deps ServerDeps) *Server {
 	}
 	s.registerPhase0Routes()
 	s.registerPhase1Routes()
+	s.registerPhase3Routes()
 	return s
 }
 
@@ -319,6 +328,11 @@ func (s *Server) registerPhase0Routes() {
 func (s *Server) registerPhase1Routes() {
 	s.mux.HandleFunc("GET /api/v1/events/stream", s.handleEventsStream)
 	s.mux.HandleFunc("GET /api/v1/capacity", s.handleCapacity)
+}
+
+func (s *Server) registerPhase3Routes() {
+	s.mux.Handle("GET /api/v1/retro", s.RequireAuth(http.HandlerFunc(s.handleGetRetro)))
+	s.mux.Handle("POST /api/v1/retro/run", s.RequireAuth(http.HandlerFunc(s.handlePostRetroRun)))
 }
 
 // Handle registers an additional route on the server mux (extension hook for Phases 1–4).

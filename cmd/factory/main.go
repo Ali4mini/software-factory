@@ -29,6 +29,7 @@ import (
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
 	"github.com/Ali4mini/software-factory/internal/preemption"
 	"github.com/Ali4mini/software-factory/internal/queue"
+	"github.com/Ali4mini/software-factory/internal/retro"
 	"github.com/Ali4mini/software-factory/internal/sandbox"
 	"github.com/Ali4mini/software-factory/internal/statemachine"
 	"github.com/Ali4mini/software-factory/internal/store"
@@ -74,6 +75,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		err = runDoctor(args[1:], stdout, stderr)
 	case "plugin":
 		err = runPlugin(args[1:], stdout, stderr)
+	case "retro":
+		err = runRetro(args[1:], stdout, stderr)
 	case "stamp":
 		err = runStamp(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
@@ -105,6 +108,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  watch    Stream live SSE events for a run until completion")
 	_, _ = fmt.Fprintln(w, "  doctor   Verify GitHub bot/Hermes permissions, branch protection, and checkout isolation")
 	_, _ = fmt.Fprintln(w, "  plugin   Install, update, and test external plugins in factory.lock")
+	_, _ = fmt.Fprintln(w, "  retro    Trigger or inspect scheduled retrospective analysis and PRs")
 	_, _ = fmt.Fprintln(w, "  stamp    Generate a per-project factory.yaml, docker-compose.yml, and README")
 	_, _ = fmt.Fprintln(w, "  version  Print the factory binary version")
 }
@@ -185,6 +189,13 @@ func runServe(args []string, stderr io.Writer) error {
 		{name: "reviewer", binary: "factory-plugin-reviewer"},
 		{name: "release", binary: "factory-plugin-release"},
 	}
+	if cfg.Retro.Enabled && isBuiltinRetroPlugin(cfg.Retro.Plugin) {
+		builtinPlugins = append(builtinPlugins, struct {
+			name   string
+			binary string
+			env    []string
+		}{name: "retro", binary: "factory-plugin-retro"})
+	}
 	for _, bp := range builtinPlugins {
 		host.RegisterBuiltin(bp.name, filepath.Join(*pluginsDir, bp.binary), bp.env)
 	}
@@ -234,12 +245,34 @@ func runServe(args []string, stderr io.Writer) error {
 	}
 	recoverCancel()
 
+	retroExec := retro.NewExecutor(retro.ExecutorDeps{
+		Store:        st,
+		Config:       cfg,
+		Host:         host,
+		Sandbox:      sbRunner,
+		Harnesses:    harness.NewDefaultRegistry(),
+		GitHubToken:  strings.TrimSpace(os.Getenv("FACTORY_GITHUB_TOKEN")),
+		GitHubPlugin: "github",
+		Logger:       logger,
+	})
+	retroSched, err := retro.NewScheduler(retro.SchedulerConfig{
+		Config:   cfg.Retro,
+		Runner:   retroExec,
+		Store:    st,
+		Admitter: preemptMonitor,
+		Logger:   logger,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize retro scheduler: %w", err)
+	}
+
 	apiSrv := api.NewServer(api.ServerDeps{
 		Config:       cfg,
 		Store:        st,
 		Scheduler:    scheduler,
 		Preemption:   preemptMonitor,
 		Plugins:      host,
+		RetroRunner:  retroExec,
 		GitHubPlugin: "github",
 		Operators:    operators,
 		Version:      Version,
@@ -272,10 +305,18 @@ func runServe(args []string, stderr io.Writer) error {
 		"repo", cfg.Project.Repo,
 		"bind", *bindAddr,
 		"poll_interval", poller.interval.String(),
+		"retro_enabled", cfg.Retro.Enabled,
 		"version", Version,
 	)
 
-	return serveLifecycle(sigCtx, httpSrv, scheduler.Start, poller.Run, logger)
+	return serveLifecycleAll(sigCtx, httpSrv, scheduler.Start, []func(context.Context){poller.Run, retroSched.Start}, logger)
+}
+
+func isBuiltinRetroPlugin(configured string) bool {
+	trimmed := strings.TrimSpace(configured)
+	trimmed = strings.TrimPrefix(trimmed, "builtin://")
+	trimmed = strings.TrimPrefix(trimmed, "builtin/")
+	return trimmed == "" || trimmed == "retro"
 }
 
 func serveLifecycle(
@@ -283,6 +324,16 @@ func serveLifecycle(
 	httpSrv *http.Server,
 	startScheduler func(context.Context) error,
 	runPoller func(context.Context),
+	logger *slog.Logger,
+) error {
+	return serveLifecycleAll(ctx, httpSrv, startScheduler, []func(context.Context){runPoller}, logger)
+}
+
+func serveLifecycleAll(
+	ctx context.Context,
+	httpSrv *http.Server,
+	startScheduler func(context.Context) error,
+	backgroundLoops []func(context.Context),
 	logger *slog.Logger,
 ) error {
 	if logger == nil {
@@ -293,7 +344,7 @@ func serveLifecycle(
 	defer cancelRun()
 
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(1 + len(backgroundLoops))
 
 	schedErrCh := make(chan error, 1)
 	go func() {
@@ -305,10 +356,15 @@ func serveLifecycle(
 		}
 	}()
 
-	go func() {
-		defer wg.Done()
-		runPoller(runCtx)
-	}()
+	for _, loop := range backgroundLoops {
+		fn := loop
+		go func() {
+			defer wg.Done()
+			if fn != nil {
+				fn(runCtx)
+			}
+		}()
+	}
 
 	httpErrCh := make(chan error, 1)
 	go func() {

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -42,6 +43,9 @@ const (
 	retroCleanupTimeout  = 30 * time.Second
 	retroBranchMaxSuffix = 12
 )
+
+// ErrRunInProgress is returned when a retro run is already executing.
+var ErrRunInProgress = errors.New("retro: run already in progress")
 
 // PluginCaller abstracts JSON-RPC 2.0 calls to built-in or external plugins.
 type PluginCaller interface {
@@ -205,6 +209,7 @@ type Executor struct {
 	window       time.Duration
 	now          func() time.Time
 	logger       *slog.Logger
+	running      atomic.Bool
 }
 
 // NewExecutor constructs a guardrailed retro Executor with sensible production defaults.
@@ -287,6 +292,14 @@ func NewExecutor(deps ExecutorDeps) *Executor {
 	}
 }
 
+// IsRunning reports whether RunRetro is currently executing.
+func (e *Executor) IsRunning() bool {
+	if e == nil {
+		return false
+	}
+	return e.running.Load()
+}
+
 // RunRetro executes a retrospective pass in "scan" (read-only) or "apply" mode.
 func (e *Executor) RunRetro(ctx context.Context, triggerActor string, mode string) (RetroSummary, error) {
 	if e == nil || e.store == nil || e.cfg == nil {
@@ -300,6 +313,11 @@ func (e *Executor) RunRetro(ctx context.Context, triggerActor string, mode strin
 	if normMode != ModeScan && normMode != ModeApply {
 		return RetroSummary{}, fmt.Errorf("retro: invalid mode %q (expected %q or %q)", mode, ModeScan, ModeApply)
 	}
+
+	if !e.running.CompareAndSwap(false, true) {
+		return RetroSummary{}, ErrRunInProgress
+	}
+	defer e.running.Store(false)
 
 	actorID := strings.TrimSpace(triggerActor)
 	if actorID == "" {
@@ -884,22 +902,34 @@ func (e *Executor) executeProjectPR(
 }
 
 func (e *Executor) resolveWeeklyPRCap(ctx context.Context) int {
-	capVal := e.cfg.Retro.MaxPRsPerWeek
+	return ResolveWeeklyPRCap(ctx, e.store, e.cfg.Retro, e.logger)
+}
+
+// ResolveWeeklyPRCap returns the effective weekly retro PR cap, applying the
+// bounded runtime_knobs override (retro_max_prs_per_week) when present.
+func ResolveWeeklyPRCap(ctx context.Context, st *store.Store, cfg config.RetroConfig, logger *slog.Logger) int {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	capVal := cfg.MaxPRsPerWeek
 	if capVal < 0 {
 		capVal = 0
 	}
+	if st == nil {
+		return capVal
+	}
 
-	knob, err := e.store.GetKnob(ctx, KnobMaxPRsPerWeek)
+	knob, err := st.GetKnob(ctx, KnobMaxPRsPerWeek)
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
-			e.logger.Warn("failed to read retro_max_prs_per_week knob, using config", "error", err)
+			logger.Warn("failed to read retro_max_prs_per_week knob, using config", "error", err)
 		}
 		return capVal
 	}
 
 	parsed, err := strconv.Atoi(strings.TrimSpace(knob.Value))
 	if err != nil {
-		e.logger.Warn("invalid retro_max_prs_per_week knob value, using config", "value", knob.Value, "error", err)
+		logger.Warn("invalid retro_max_prs_per_week knob value, using config", "value", knob.Value, "error", err)
 		return capVal
 	}
 
@@ -1702,7 +1732,7 @@ func resolvePluginName(configured, fallback string) string {
 
 func resolveActorType(actorID string) string {
 	switch strings.ToLower(strings.TrimSpace(actorID)) {
-	case "", "system", "scheduler", "cron":
+	case "", "system", "scheduler", "cron", SchedulerActorID:
 		return "system"
 	default:
 		return "human"
