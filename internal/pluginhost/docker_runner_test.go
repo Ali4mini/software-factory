@@ -285,6 +285,38 @@ func TestDockerRunner_NetworkNoneWhenEmptyPermissions(t *testing.T) {
 			t.Fatalf("factory.plugin.network label = %q, want normalized hosts", got.Config.Labels["factory.plugin.network"])
 		}
 	})
+
+	t.Run("non-empty permissions.network without EgressNetwork fails closed without creating container", func(t *testing.T) {
+		docker := &fakePluginDocker{}
+		locked := config.LockedPlugin{
+			Name:           "net-no-egress",
+			Source:         "https://example.com/net.git",
+			Version:        "1.0.0",
+			Commit:         strings.Repeat("a", 40),
+			ImageDigest:    testDigest("e"),
+			ManifestSHA256: testDigest("f"),
+			API:            "^1",
+			GrantedPermissions: config.GrantedPermissions{
+				Network:    []string{"api.github.com"},
+				Filesystem: "none",
+			},
+		}
+
+		if _, err := NewContainerTransport(docker, ContainerTransportConfig{
+			Locked: locked,
+		}); err == nil {
+			t.Fatal("expected error when network is non-empty and EgressNetwork is empty")
+		}
+
+		host := NewHost().SetDockerClient(docker)
+		if err := host.RegisterExternal(locked, nil, ""); err == nil {
+			t.Fatal("expected Host.RegisterExternal to fail closed without SetEgressNetwork")
+		}
+
+		if len(docker.createCalls) != 0 {
+			t.Fatalf("expected 0 ContainerCreate calls on fail-closed network error, got %d", len(docker.createCalls))
+		}
+	})
 }
 
 func TestDockerRunner_InjectsOnlyDeclaredSecretsAndMountMode(t *testing.T) {
@@ -653,12 +685,13 @@ func TestDockerRunner_HTTPProtocolAndLabelsAndResourceCaps(t *testing.T) {
 	}
 
 	tr, err := NewContainerTransport(docker, ContainerTransportConfig{
-		Locked:      locked,
-		Image:       "ghcr.io/org/http-plugin:latest",
-		Protocol:    "http",
-		HTTPPort:    port,
-		CPULimit:    "1.5",
-		MemoryLimit: "256m",
+		Locked:        locked,
+		Image:         "ghcr.io/org/http-plugin:latest",
+		Protocol:      "http",
+		EgressNetwork: "factory-egress",
+		HTTPPort:      port,
+		CPULimit:      "1.5",
+		MemoryLimit:   "256m",
 	})
 	if err != nil {
 		t.Fatalf("NewContainerTransport(http) error = %v", err)
@@ -710,6 +743,130 @@ func TestDockerRunner_HTTPProtocolAndLabelsAndResourceCaps(t *testing.T) {
 	}
 }
 
+func TestDockerRunner_HTTPReadinessWaitAndTimeout(t *testing.T) {
+	t.Run("waits through transient errors until HTTP server is ready", func(t *testing.T) {
+		var attempts sync.Mutex
+		count := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Lock()
+			count++
+			cur := count
+			attempts.Unlock()
+
+			if cur <= 2 {
+				http.Error(w, "starting up", http.StatusServiceUnavailable)
+				return
+			}
+			var req RPCRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			raw, _ := json.Marshal(HealthStatus{OK: true, Detail: "ready after retry"})
+			_ = json.NewEncoder(w).Encode(RPCResponse{
+				JSONRPC: JSONRPCVersion,
+				ID:      req.ID,
+				Result:  raw,
+			})
+		}))
+		defer srv.Close()
+
+		docker := &fakePluginDocker{}
+		locked := config.LockedPlugin{
+			Name:           "http-retry-plugin",
+			Source:         "https://example.com/http-retry.git",
+			Version:        "1.0.0",
+			Commit:         strings.Repeat("3", 40),
+			ImageDigest:    testDigest("1"),
+			ManifestSHA256: testDigest("2"),
+			API:            "^1",
+			GrantedPermissions: config.GrantedPermissions{
+				Filesystem: "none",
+			},
+		}
+
+		tr, err := NewContainerTransport(docker, ContainerTransportConfig{
+			Locked:            locked,
+			Protocol:          "http",
+			HTTPEndpoint:      srv.URL,
+			HTTPReadyTimeout:  2 * time.Second,
+			HTTPReadyInterval: 10 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewContainerTransport() error = %v", err)
+		}
+		defer func() { _ = tr.Close() }()
+
+		if err := tr.Start(context.Background()); err != nil {
+			t.Fatalf("Start() error = %v, want readiness wait to succeed after transient 503s", err)
+		}
+
+		attempts.Lock()
+		gotAttempts := count
+		attempts.Unlock()
+		if gotAttempts < 3 {
+			t.Fatalf("expected >= 3 HTTP readiness attempts, got %d", gotAttempts)
+		}
+
+		resp, err := tr.Call(context.Background(), RPCRequest{JSONRPC: JSONRPCVersion, ID: 1, Method: MethodPluginHealth})
+		if err != nil {
+			t.Fatalf("Call() after Start() error = %v", err)
+		}
+		var hs HealthStatus
+		if err := json.Unmarshal(resp.Result, &hs); err != nil || !hs.OK {
+			t.Fatalf("unexpected health after retry: err=%v hs=%+v", err, hs)
+		}
+	})
+
+	t.Run("removes container if HTTP readiness times out", func(t *testing.T) {
+		// Reserve an unused local port and close listener immediately so connections are refused.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+
+		docker := &fakePluginDocker{}
+		locked := config.LockedPlugin{
+			Name:           "http-unready-plugin",
+			Source:         "https://example.com/http-unready.git",
+			Version:        "1.0.0",
+			Commit:         strings.Repeat("4", 40),
+			ImageDigest:    testDigest("3"),
+			ManifestSHA256: testDigest("4"),
+			API:            "^1",
+			GrantedPermissions: config.GrantedPermissions{
+				Filesystem: "none",
+			},
+		}
+
+		tr, err := NewContainerTransport(docker, ContainerTransportConfig{
+			Locked:            locked,
+			Protocol:          "http",
+			HTTPEndpoint:      "http://" + addr + "/rpc",
+			HTTPReadyTimeout:  60 * time.Millisecond,
+			HTTPReadyInterval: 10 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewContainerTransport() error = %v", err)
+		}
+		defer func() { _ = tr.Close() }()
+
+		err = tr.Start(context.Background())
+		if err == nil {
+			t.Fatal("expected Start() error when HTTP endpoint never becomes ready")
+		}
+
+		docker.mu.Lock()
+		removes := append([]recordedDockerRemove(nil), docker.removeCalls...)
+		docker.mu.Unlock()
+		if len(removes) != 1 || !removes[0].Options.Force || !removes[0].Options.RemoveVolumes {
+			t.Fatalf("expected ContainerRemove(Force:true, RemoveVolumes:true) on readiness timeout, got %+v", removes)
+		}
+	})
+}
+
 func TestHost_RegisterExternal_VerifiesLockAndLiveManifestPermissions(t *testing.T) {
 	t.Run("valid external plugin starts, indexes capabilities/hooks, calls RPC, and cleans up on Close", func(t *testing.T) {
 		docker := &fakePluginDocker{
@@ -737,7 +894,7 @@ func TestHost_RegisterExternal_VerifiesLockAndLiveManifestPermissions(t *testing
 			},
 		}
 
-		host := NewHost().SetDockerClient(docker)
+		host := NewHost().SetDockerClient(docker).SetEgressNetwork("factory-egress")
 		t.Cleanup(func() { _ = host.Close() })
 
 		if err := host.RegisterExternal(locked, map[string]string{"TOOL_TOKEN": "tok-1"}, t.TempDir()); err != nil {
@@ -794,7 +951,7 @@ func TestHost_RegisterExternal_VerifiesLockAndLiveManifestPermissions(t *testing
 			},
 		}
 
-		host := NewHost().SetDockerClient(docker)
+		host := NewHost().SetDockerClient(docker).SetEgressNetwork("factory-egress")
 		t.Cleanup(func() { _ = host.Close() })
 
 		if err := host.RegisterExternal(locked, nil, t.TempDir()); err != nil {

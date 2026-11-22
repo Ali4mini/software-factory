@@ -29,12 +29,13 @@ import (
 )
 
 const (
-	defaultPluginCPULimit      = "1.0"
-	defaultPluginMemoryLimit   = "512m"
-	defaultPluginEgressNetwork = "bridge"
-	defaultPluginHTTPPort      = "8080"
-	defaultPluginRemoveTimeout = 10 * time.Second
-	defaultPluginHTTPTimeout   = 30 * time.Second
+	defaultPluginCPULimit          = "1.0"
+	defaultPluginMemoryLimit       = "512m"
+	defaultPluginHTTPPort          = "8080"
+	defaultPluginRemoveTimeout     = 10 * time.Second
+	defaultPluginHTTPTimeout       = 30 * time.Second
+	defaultPluginHTTPReadyTimeout  = 10 * time.Second
+	defaultPluginHTTPReadyInterval = 25 * time.Millisecond
 
 	containerWorkspaceMount = "/workspace"
 )
@@ -105,23 +106,25 @@ func (a *DockerClientAdapter) ContainerLogs(ctx context.Context, containerID str
 
 // ContainerTransportConfig configures a scoped Docker container plugin Transport.
 type ContainerTransportConfig struct {
-	Locked          config.LockedPlugin
-	Manifest        *Manifest
-	RawManifest     []byte
-	ResolvedSecrets map[string]string
-	WorkspaceDir    string
-	Image           string
-	Protocol        string
-	Command         []string
-	EgressNetwork   string
-	CPULimit        string
-	MemoryLimit     string
-	HTTPPort        string
-	HTTPEndpoint    string
-	HTTPClient      *http.Client
-	RemoveTimeout   time.Duration
-	RPCTimeout      time.Duration
-	Logger          *slog.Logger
+	Locked            config.LockedPlugin
+	Manifest          *Manifest
+	RawManifest       []byte
+	ResolvedSecrets   map[string]string
+	WorkspaceDir      string
+	Image             string
+	Protocol          string
+	Command           []string
+	EgressNetwork     string
+	CPULimit          string
+	MemoryLimit       string
+	HTTPPort          string
+	HTTPEndpoint      string
+	HTTPClient        *http.Client
+	HTTPReadyTimeout  time.Duration
+	HTTPReadyInterval time.Duration
+	RemoveTimeout     time.Duration
+	RPCTimeout        time.Duration
+	Logger            *slog.Logger
 }
 
 // ContainerTransport runs an external plugin inside a digest-pinned Docker
@@ -132,21 +135,23 @@ type ContainerTransport struct {
 	locked config.LockedPlugin
 	logger *slog.Logger
 
-	protocol      string
-	imageRef      string
-	command       []string
-	env           []string
-	binds         []string
-	workingDir    string
-	networkMode   string
-	labels        map[string]string
-	nanoCPUs      int64
-	memoryBytes   int64
-	httpPort      string
-	httpEndpoint  string
-	httpClient    *http.Client
-	removeTimeout time.Duration
-	rpcTimeout    time.Duration
+	protocol          string
+	imageRef          string
+	command           []string
+	env               []string
+	binds             []string
+	workingDir        string
+	networkMode       string
+	labels            map[string]string
+	nanoCPUs          int64
+	memoryBytes       int64
+	httpPort          string
+	httpEndpoint      string
+	httpClient        *http.Client
+	httpReadyTimeout  time.Duration
+	httpReadyInterval time.Duration
+	removeTimeout     time.Duration
+	rpcTimeout        time.Duration
 
 	nextID atomic.Int64
 
@@ -253,7 +258,8 @@ func NewContainerTransport(docker PluginDockerAPI, cfg ContainerTransportConfig)
 		return nil, err
 	}
 
-	// Enforce network isolation: empty network list => NetworkMode "none".
+	// Enforce network isolation: empty network list => NetworkMode "none";
+	// non-empty network list fails closed unless an explicit egress-allowlist network is configured.
 	networkHosts := normalizeNetworkList(cfg.Locked.GrantedPermissions.Network)
 	networkMode := "none"
 	labels := map[string]string{
@@ -263,7 +269,7 @@ func NewContainerTransport(docker PluginDockerAPI, cfg ContainerTransportConfig)
 	if len(networkHosts) > 0 {
 		egress := strings.TrimSpace(cfg.EgressNetwork)
 		if egress == "" {
-			egress = defaultPluginEgressNetwork
+			return nil, fmt.Errorf("plugin %q requires network access (%s) but no egress-allowlist network is configured", name, strings.Join(networkHosts, ","))
 		}
 		networkMode = egress
 		labels["factory.plugin.network"] = strings.Join(networkHosts, ",")
@@ -296,6 +302,15 @@ func NewContainerTransport(docker PluginDockerAPI, cfg ContainerTransportConfig)
 		httpClient = &http.Client{Timeout: defaultPluginHTTPTimeout}
 	}
 
+	httpReadyTimeout := cfg.HTTPReadyTimeout
+	if httpReadyTimeout <= 0 {
+		httpReadyTimeout = defaultPluginHTTPReadyTimeout
+	}
+	httpReadyInterval := cfg.HTTPReadyInterval
+	if httpReadyInterval <= 0 {
+		httpReadyInterval = defaultPluginHTTPReadyInterval
+	}
+
 	removeTimeout := cfg.RemoveTimeout
 	if removeTimeout <= 0 {
 		removeTimeout = defaultPluginRemoveTimeout
@@ -315,28 +330,30 @@ func NewContainerTransport(docker PluginDockerAPI, cfg ContainerTransportConfig)
 	}
 
 	return &ContainerTransport{
-		docker:        docker,
-		name:          name,
-		locked:        cfg.Locked,
-		logger:        logger,
-		protocol:      protocol,
-		imageRef:      imageRef,
-		command:       command,
-		env:           env,
-		binds:         binds,
-		workingDir:    workingDir,
-		networkMode:   networkMode,
-		labels:        labels,
-		nanoCPUs:      nanoCPUs,
-		memoryBytes:   memoryBytes,
-		httpPort:      httpPort,
-		httpEndpoint:  endpoint,
-		httpClient:    httpClient,
-		removeTimeout: removeTimeout,
-		rpcTimeout:    cfg.RPCTimeout,
-		pending:       make(map[string]chan RPCResponse),
-		readClosed:    make(chan struct{}),
-		exited:        make(chan struct{}),
+		docker:            docker,
+		name:              name,
+		locked:            cfg.Locked,
+		logger:            logger,
+		protocol:          protocol,
+		imageRef:          imageRef,
+		command:           command,
+		env:               env,
+		binds:             binds,
+		workingDir:        workingDir,
+		networkMode:       networkMode,
+		labels:            labels,
+		nanoCPUs:          nanoCPUs,
+		memoryBytes:       memoryBytes,
+		httpPort:          httpPort,
+		httpEndpoint:      endpoint,
+		httpClient:        httpClient,
+		httpReadyTimeout:  httpReadyTimeout,
+		httpReadyInterval: httpReadyInterval,
+		removeTimeout:     removeTimeout,
+		rpcTimeout:        cfg.RPCTimeout,
+		pending:           make(map[string]chan RPCResponse),
+		readClosed:        make(chan struct{}),
+		exited:            make(chan struct{}),
 	}, nil
 }
 
@@ -424,7 +441,8 @@ func (t *ContainerTransport) Start(ctx context.Context) error {
 	}
 
 	if t.protocol == "http" {
-		if t.httpEndpoint == "" {
+		endpoint := t.httpEndpoint
+		if endpoint == "" {
 			inspect, err := t.docker.ContainerInspect(ctx, created.ID)
 			if err != nil {
 				_ = t.removeContainer()
@@ -435,9 +453,14 @@ func (t *ContainerTransport) Start(ctx context.Context) error {
 				_ = t.removeContainer()
 				return fmt.Errorf("plugin %s container %s has no reachable IP for http protocol", t.name, created.ID)
 			}
-			t.httpEndpoint = fmt.Sprintf("http://%s:%s/rpc", ip, t.httpPort)
+			endpoint = fmt.Sprintf("http://%s:%s/rpc", ip, t.httpPort)
+		}
+		if err := t.waitHTTPReady(ctx, endpoint); err != nil {
+			_ = t.removeContainer()
+			return err
 		}
 		t.mu.Lock()
+		t.httpEndpoint = endpoint
 		t.started = true
 		t.mu.Unlock()
 		close(t.readClosed)
@@ -650,6 +673,86 @@ func (t *ContainerTransport) callStdio(ctx context.Context, hijacked *types.Hija
 	case <-ctx.Done():
 		_ = t.cleanup()
 		return RPCResponse{}, ctx.Err()
+	}
+}
+
+func (t *ContainerTransport) waitHTTPReady(ctx context.Context, endpoint string) error {
+	readyCtx := ctx
+	var cancel context.CancelFunc
+	if t.httpReadyTimeout > 0 {
+		readyCtx, cancel = context.WithTimeout(ctx, t.httpReadyTimeout)
+		defer cancel()
+	}
+
+	probePayload, err := json.Marshal(RPCRequest{
+		JSONRPC: JSONRPCVersion,
+		ID:      0,
+		Method:  MethodPluginHealth,
+		Params:  struct{}{},
+	})
+	if err != nil {
+		return fmt.Errorf("marshal plugin %s readiness probe: %w", t.name, err)
+	}
+
+	interval := t.httpReadyInterval
+	if interval <= 0 {
+		interval = defaultPluginHTTPReadyInterval
+	}
+	const maxBackoff = 200 * time.Millisecond
+
+	var lastErr error
+	for {
+		probeTimeout := time.Second
+		if deadline, ok := readyCtx.Deadline(); ok {
+			if rem := time.Until(deadline); rem > 0 && rem < probeTimeout {
+				probeTimeout = rem
+			}
+		}
+		probeCtx, probeCancel := context.WithTimeout(readyCtx, probeTimeout)
+		req, reqErr := http.NewRequestWithContext(probeCtx, http.MethodPost, endpoint, bytes.NewReader(probePayload))
+		if reqErr != nil {
+			probeCancel()
+			return fmt.Errorf("build plugin %s readiness request: %w", t.name, reqErr)
+		}
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, doErr := t.httpClient.Do(req)
+		if doErr == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			probeCancel()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				return nil
+			}
+			lastErr = fmt.Errorf("http status %d", resp.StatusCode)
+		} else {
+			probeCancel()
+			lastErr = doErr
+		}
+
+		if readyCtx.Err() != nil {
+			if lastErr != nil {
+				return fmt.Errorf("plugin %s http endpoint %s not ready (%v): %w", t.name, endpoint, lastErr, readyCtx.Err())
+			}
+			return fmt.Errorf("plugin %s http endpoint %s not ready: %w", t.name, endpoint, readyCtx.Err())
+		}
+
+		timer := time.NewTimer(interval)
+		select {
+		case <-readyCtx.Done():
+			timer.Stop()
+			if lastErr != nil {
+				return fmt.Errorf("plugin %s http endpoint %s not ready (%v): %w", t.name, endpoint, lastErr, readyCtx.Err())
+			}
+			return fmt.Errorf("plugin %s http endpoint %s not ready: %w", t.name, endpoint, readyCtx.Err())
+		case <-timer.C:
+		}
+		if interval < maxBackoff {
+			interval *= 2
+			if interval > maxBackoff {
+				interval = maxBackoff
+			}
+		}
 	}
 }
 

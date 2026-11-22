@@ -383,20 +383,23 @@ type ExternalPluginOptions struct {
 	EgressNetwork   string
 	CPULimit        string
 	MemoryLimit     string
-	HTTPPort        string
-	HTTPEndpoint    string
-	HTTPClient      *http.Client
-	RemoveTimeout   time.Duration
-	RPCTimeout      time.Duration
-	Docker          PluginDockerAPI
+	HTTPPort          string
+	HTTPEndpoint      string
+	HTTPClient        *http.Client
+	HTTPReadyTimeout  time.Duration
+	HTTPReadyInterval time.Duration
+	RemoveTimeout     time.Duration
+	RPCTimeout        time.Duration
+	Docker            PluginDockerAPI
 }
 
 // Host manages registered plugins, enforces strict api: ^1 compatibility at
 // startup, indexes capabilities and hooks, and dispatches JSON-RPC 2.0 calls.
 type Host struct {
-	logger *slog.Logger
-	docker PluginDockerAPI
-	nextID atomic.Int64
+	logger        *slog.Logger
+	docker        PluginDockerAPI
+	egressNetwork string
+	nextID        atomic.Int64
 
 	mu        sync.RWMutex
 	order     []string
@@ -428,6 +431,15 @@ func (h *Host) WithLogger(logger *slog.Logger) *Host {
 func (h *Host) SetDockerClient(docker PluginDockerAPI) *Host {
 	h.mu.Lock()
 	h.docker = docker
+	h.mu.Unlock()
+	return h
+}
+
+// SetEgressNetwork configures the dedicated Docker egress-allowlist network
+// attached to external container plugins that declare non-empty network permissions.
+func (h *Host) SetEgressNetwork(name string) *Host {
+	h.mu.Lock()
+	h.egressNetwork = strings.TrimSpace(name)
 	h.mu.Unlock()
 	return h
 }
@@ -509,6 +521,7 @@ func (h *Host) RegisterExternalWithOptions(locked config.LockedPlugin, opts Exte
 
 	h.mu.RLock()
 	defaultDocker := h.docker
+	defaultEgressNetwork := h.egressNetwork
 	logger := h.logger
 	h.mu.RUnlock()
 
@@ -516,25 +529,31 @@ func (h *Host) RegisterExternalWithOptions(locked config.LockedPlugin, opts Exte
 	if docker == nil {
 		docker = defaultDocker
 	}
+	egressNetwork := strings.TrimSpace(opts.EgressNetwork)
+	if egressNetwork == "" {
+		egressNetwork = defaultEgressNetwork
+	}
 
 	tr, err := NewContainerTransport(docker, ContainerTransportConfig{
-		Locked:          locked,
-		Manifest:        opts.Manifest,
-		RawManifest:     opts.RawManifest,
-		ResolvedSecrets: opts.ResolvedSecrets,
-		WorkspaceDir:    opts.WorkspaceDir,
-		Image:           opts.Image,
-		Protocol:        opts.Protocol,
-		Command:         opts.Command,
-		EgressNetwork:   opts.EgressNetwork,
-		CPULimit:        opts.CPULimit,
-		MemoryLimit:     opts.MemoryLimit,
-		HTTPPort:        opts.HTTPPort,
-		HTTPEndpoint:    opts.HTTPEndpoint,
-		HTTPClient:      opts.HTTPClient,
-		RemoveTimeout:   opts.RemoveTimeout,
-		RPCTimeout:      opts.RPCTimeout,
-		Logger:          logger,
+		Locked:            locked,
+		Manifest:          opts.Manifest,
+		RawManifest:       opts.RawManifest,
+		ResolvedSecrets:   opts.ResolvedSecrets,
+		WorkspaceDir:      opts.WorkspaceDir,
+		Image:             opts.Image,
+		Protocol:          opts.Protocol,
+		Command:           opts.Command,
+		EgressNetwork:     egressNetwork,
+		CPULimit:          opts.CPULimit,
+		MemoryLimit:       opts.MemoryLimit,
+		HTTPPort:          opts.HTTPPort,
+		HTTPEndpoint:      opts.HTTPEndpoint,
+		HTTPClient:        opts.HTTPClient,
+		HTTPReadyTimeout:  opts.HTTPReadyTimeout,
+		HTTPReadyInterval: opts.HTTPReadyInterval,
+		RemoveTimeout:     opts.RemoveTimeout,
+		RPCTimeout:        opts.RPCTimeout,
+		Logger:            logger,
 	})
 	if err != nil {
 		return err
