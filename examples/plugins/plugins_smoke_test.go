@@ -352,13 +352,57 @@ func TestExamplePlugins_ManifestValidAndPassesFixtureTest(t *testing.T) {
 		if err := host.Call(ctx, "open-code-review", pluginhost.MethodAgentRun, pluginhost.AgentRunParams{
 			Mode: "parse",
 			RawAgentOutput: pluginhost.FactoryJSONStartMarker + "\n" +
-				`{"status":"failed","summary":"1 blocking defect","blocking_findings":["auth.go:10: missing nil check"],"warnings":[],"risk_flag":false,"risk_reason":""}` +
+				`{"status":"failed","summary":"1 blocking defect","blocking_findings":["auth.go:10: missing nil check"],"warnings":[],"findings":[{"severity":"warning","file":"auth.go","line":"unknown","message":"consider refactor"}],"risk_flag":false,"risk_reason":""}` +
 				"\n" + pluginhost.FactoryJSONEndMarker,
 		}, &parseRes); err != nil {
 			t.Fatalf("agent.run(parse) error = %v", err)
 		}
-		if parseRes.Status != "failed" || len(parseRes.BlockingFindings) != 1 {
+		if parseRes.Status != "failed" || len(parseRes.BlockingFindings) != 1 || len(parseRes.Warnings) != 1 {
 			t.Fatalf("unexpected agent.run(parse) result: %+v", parseRes)
+		}
+	})
+
+	t.Run("open-code-review entrypoint.sh accepts leading self-command arg from ContainerTransport", func(t *testing.T) {
+		entrypoint := filepath.Join(ocrDir, "entrypoint.sh")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		host := pluginhost.NewHost()
+		defer func() { _ = host.Close() }()
+
+		tr := pluginhost.NewStdioTransport("open-code-review", entrypoint, []string{"./entrypoint.sh"}, nil, nil)
+		if err := host.RegisterTransport("open-code-review", tr); err != nil {
+			t.Fatalf("RegisterTransport() error = %v", err)
+		}
+		if err := host.Start(ctx); err != nil {
+			t.Fatalf("host.Start() with leading ./entrypoint.sh error = %v", err)
+		}
+
+		health := host.Health(ctx)
+		if hs := health["open-code-review"]; !hs.OK {
+			t.Fatalf("open-code-review plugin.health = %+v, want OK=true", hs)
+		}
+	})
+
+	t.Run("open-code-review entrypoint.sh explicit --stdio overrides PORT env var", func(t *testing.T) {
+		entrypoint := filepath.Join(ocrDir, "entrypoint.sh")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		host := pluginhost.NewHost()
+		defer func() { _ = host.Close() }()
+
+		tr := pluginhost.NewStdioTransport("open-code-review", entrypoint, []string{"./entrypoint.sh", "--stdio"}, []string{"PORT=18080"}, nil)
+		if err := host.RegisterTransport("open-code-review", tr); err != nil {
+			t.Fatalf("RegisterTransport() error = %v", err)
+		}
+		if err := host.Start(ctx); err != nil {
+			t.Fatalf("host.Start() with ./entrypoint.sh --stdio error = %v", err)
+		}
+
+		health := host.Health(ctx)
+		if hs := health["open-code-review"]; !hs.OK {
+			t.Fatalf("open-code-review plugin.health = %+v, want OK=true", hs)
 		}
 	})
 }
@@ -388,7 +432,10 @@ func waitForHTTPPlugin(t *testing.T, ctx context.Context, endpoint string, stder
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			t.Fatalf("NewRequestWithContext(%s): %v", endpoint, err)
+		}
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := client.Do(req)
 		if err == nil {

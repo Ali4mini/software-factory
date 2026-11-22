@@ -2,12 +2,17 @@
 set -euo pipefail
 
 HTTP_MODE=0
+MODE_EXPLICIT=0
 LISTEN_ADDR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    ./entrypoint.sh|/app/entrypoint.sh|entrypoint.sh)
+      shift
+      ;;
     --http)
       HTTP_MODE=1
+      MODE_EXPLICIT=1
       shift
       ;;
     --listen)
@@ -16,11 +21,13 @@ while [[ $# -gt 0 ]]; do
         exit 2
       fi
       HTTP_MODE=1
+      MODE_EXPLICIT=1
       LISTEN_ADDR="$2"
       shift 2
       ;;
     --stdio)
       HTTP_MODE=0
+      MODE_EXPLICIT=1
       shift
       ;;
     *)
@@ -30,7 +37,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -n "${PORT:-}" && "${HTTP_MODE}" -eq 0 ]]; then
+if [[ -n "${PORT:-}" && "${MODE_EXPLICIT}" -eq 0 ]]; then
   HTTP_MODE=1
 fi
 if [[ -z "${LISTEN_ADDR}" ]]; then
@@ -272,7 +279,13 @@ def parse_review_output(params: dict) -> dict:
             continue
         sev = str(f.get("severity") or "warning").strip().lower()
         file_path = str(f.get("file") or "").strip()
-        line_no = int(f.get("line") or 0)
+        raw_line = f.get("line")
+        try:
+            line_no = int(raw_line) if raw_line not in (None, "") and not isinstance(raw_line, bool) else 0
+        except (TypeError, ValueError):
+            line_no = 0
+        if line_no < 0:
+            line_no = 0
         rule = str(f.get("rule") or "").strip()
         norm = {"severity": sev, "message": msg}
         if file_path:
@@ -441,7 +454,12 @@ def serve_stdio() -> None:
             sys.stdout.flush()
 
 
+MAX_RPC_BYTES = 4 * 1024 * 1024
+
+
 class RPCHandler(BaseHTTPRequestHandler):
+    timeout = 10
+
     def log_message(self, fmt: str, *args) -> None:
         log(fmt % args)
 
@@ -460,7 +478,21 @@ class RPCHandler(BaseHTTPRequestHandler):
         if self.path != "/rpc":
             self.send_error(404, "not found")
             return
-        length = int(self.headers.get("Content-Length") or 0)
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            length = 0
+        else:
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self.send_error(400, "invalid Content-Length")
+                return
+        if length < 0:
+            self.send_error(400, "invalid Content-Length")
+            return
+        if length > MAX_RPC_BYTES:
+            self.send_error(413, "request body too large")
+            return
         raw = self.rfile.read(length)
         try:
             req = json.loads(raw.decode("utf-8"))
