@@ -45,13 +45,21 @@ func (a *OpenCodeAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) 
 	if model == "" {
 		return CommandSpec{}, errors.New("opencode adapter: model is required")
 	}
+	if strings.HasPrefix(model, "-") {
+		return CommandSpec{}, fmt.Errorf("opencode adapter: model must not start with '-': %q", model)
+	}
 	prompt := strings.TrimSpace(inv.Prompt)
 	promptFile := strings.TrimSpace(inv.PromptFile)
 	if prompt == "" && promptFile == "" {
 		return CommandSpec{}, errors.New("opencode adapter: prompt or prompt_file is required")
 	}
 
-	args := []string{"opencode", "run", "--model", model, "--format", "json"}
+	env, err := buildProxyEnvMap(inv, "OPENCODE_API_BASE_URL")
+	if err != nil {
+		return CommandSpec{}, fmt.Errorf("opencode adapter: %w", err)
+	}
+
+	args := []string{"opencode", "run", "--model", model, "--format", "json", "--"}
 	var cmd []string
 	if prompt != "" {
 		cmd = append(args, prompt)
@@ -61,7 +69,7 @@ func (a *OpenCodeAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) 
 
 	return CommandSpec{
 		Command: cmd,
-		Env:     buildProxyEnvMap(inv, "OPENCODE_API_BASE_URL"),
+		Env:     env,
 	}, nil
 }
 

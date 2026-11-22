@@ -45,13 +45,21 @@ func (a *PiAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) {
 	if model == "" {
 		return CommandSpec{}, errors.New("pi adapter: model is required")
 	}
+	if strings.HasPrefix(model, "-") {
+		return CommandSpec{}, fmt.Errorf("pi adapter: model must not start with '-': %q", model)
+	}
 	prompt := strings.TrimSpace(inv.Prompt)
 	promptFile := strings.TrimSpace(inv.PromptFile)
 	if prompt == "" && promptFile == "" {
 		return CommandSpec{}, errors.New("pi adapter: prompt or prompt_file is required")
 	}
 
-	args := []string{"pi", "--print", "--model", model, "--output-format", "json"}
+	env, err := buildProxyEnvMap(inv, "PI_API_BASE_URL")
+	if err != nil {
+		return CommandSpec{}, fmt.Errorf("pi adapter: %w", err)
+	}
+
+	args := []string{"pi", "--print", "--model", model, "--output-format", "json", "--"}
 	var cmd []string
 	if prompt != "" {
 		cmd = append(args, prompt)
@@ -61,7 +69,7 @@ func (a *PiAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) {
 
 	return CommandSpec{
 		Command: cmd,
-		Env:     buildProxyEnvMap(inv, "PI_API_BASE_URL"),
+		Env:     env,
 	}, nil
 }
 

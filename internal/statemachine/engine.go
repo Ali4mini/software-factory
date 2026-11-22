@@ -682,7 +682,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 				e.appendEvent(ctx, run.ID, "", "tier_escalated", "system", "engine", map[string]any{
 					"tier_index": tierIndex,
 					"harness":    coderHarness,
-					"model":      tiers[tierIndex].Model,
+					"model":      coderModel,
 				})
 			}
 

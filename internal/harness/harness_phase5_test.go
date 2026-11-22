@@ -34,6 +34,38 @@ func TestOpenCodeAndPiAdapters_BuildCommandWithProxyBaseURL(t *testing.T) {
 		if _, err := adapter.BuildCommand(Invocation{Model: "deepseek-reasoner", Prompt: "fix", MaxTurns: -1}); err == nil {
 			t.Fatal("expected error when max_turns < 0")
 		}
+		if _, err := adapter.BuildCommand(Invocation{Model: "--bad-model", Prompt: "fix"}); err == nil {
+			t.Fatal("expected error when model starts with '-'")
+		}
+	})
+
+	t.Run("opencode and pi place -- separator before prompt starting with dashes and reject leading-dash model", func(t *testing.T) {
+		oc := NewOpenCodeAdapter()
+		for _, p := range []string{"--- frontmatter", "--flag-like-prompt"} {
+			cmd, err := oc.BuildCommand(Invocation{Model: "deepseek-reasoner", Prompt: p})
+			if err != nil {
+				t.Fatalf("opencode BuildCommand(%q) error = %v", p, err)
+			}
+			want := []string{"opencode", "run", "--model", "deepseek-reasoner", "--format", "json", "--", p}
+			if !slices.Equal(cmd, want) {
+				t.Fatalf("opencode cmd = %v, want %v", cmd, want)
+			}
+		}
+
+		pi := NewPiAdapter()
+		if _, err := pi.BuildCommand(Invocation{Model: "-bad-model", Prompt: "fix"}); err == nil {
+			t.Fatal("pi expected error when model starts with '-'")
+		}
+		for _, p := range []string{"--- frontmatter", "--flag-like-prompt"} {
+			cmd, err := pi.BuildCommand(Invocation{Model: "deepseek-chat", Prompt: p})
+			if err != nil {
+				t.Fatalf("pi BuildCommand(%q) error = %v", p, err)
+			}
+			want := []string{"pi", "--print", "--model", "deepseek-chat", "--output-format", "json", "--", p}
+			if !slices.Equal(cmd, want) {
+				t.Fatalf("pi cmd = %v, want %v", cmd, want)
+			}
+		}
 	})
 
 	t.Run("opencode adapter builds non-interactive command and wires proxy base URLs without leaking raw keys", func(t *testing.T) {
@@ -61,6 +93,7 @@ func TestOpenCodeAndPiAdapters_BuildCommandWithProxyBaseURL(t *testing.T) {
 			"opencode", "run",
 			"--model", "deepseek-reasoner",
 			"--format", "json",
+			"--",
 			"Fix the failing unit test in pkg/calc",
 		}
 		if !slices.Equal(spec.Command, wantCmd) {
@@ -114,7 +147,7 @@ func TestOpenCodeAndPiAdapters_BuildCommandWithProxyBaseURL(t *testing.T) {
 			t.Fatalf("BuildCommandSpec() error = %v", err)
 		}
 		assertSubsequence(t, spec.Command, []string{
-			"opencode", "run", "--model", "openrouter/deepseek/deepseek-r1", "--format", "json",
+			"opencode", "run", "--model", "openrouter/deepseek/deepseek-r1", "--format", "json", "--",
 		})
 		if !slices.Contains(spec.Command, "/workspace/.factory/prompt with spaces.txt") {
 			t.Fatalf("expected prompt file in command %v", spec.Command)
@@ -213,6 +246,7 @@ func TestOpenCodeAndPiAdapters_BuildCommandWithProxyBaseURL(t *testing.T) {
 			"pi", "--print",
 			"--model", "deepseek-chat",
 			"--output-format", "json",
+			"--",
 			"Implement feature X",
 		}
 		if !slices.Equal(spec.Command, wantCmd) {
@@ -245,7 +279,7 @@ func TestOpenCodeAndPiAdapters_BuildCommandWithProxyBaseURL(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BuildCommand(PromptFile) error = %v", err)
 		}
-		assertSubsequence(t, cmdPF, []string{"pi", "--print", "--model", "deepseek-chat", "--output-format", "json"})
+		assertSubsequence(t, cmdPF, []string{"pi", "--print", "--model", "deepseek-chat", "--output-format", "json", "--"})
 		if !slices.Contains(cmdPF, "/workspace/.factory/prompt.txt") {
 			t.Fatalf("expected prompt file in command %v", cmdPF)
 		}
@@ -283,6 +317,100 @@ func TestOpenCodeAndPiAdapters_BuildCommandWithProxyBaseURL(t *testing.T) {
 		}
 		if resPlain.Output != "plain pi output" {
 			t.Errorf("plain got %+v", resPlain)
+		}
+	})
+
+	t.Run("proxy URL normalizes trailing /v1 and rejects invalid proxy or fallback base URLs", func(t *testing.T) {
+		oc := NewOpenCodeAdapter()
+		spec, err := oc.BuildCommandSpec(Invocation{
+			Model:        "deepseek-reasoner",
+			Prompt:       "fix",
+			ProxyBaseURL: "http://proxy:8081/v1/",
+		})
+		if err != nil {
+			t.Fatalf("BuildCommandSpec(/v1/) error = %v", err)
+		}
+		if got := spec.Env["OPENAI_BASE_URL"]; got != "http://proxy:8081/v1/openai" {
+			t.Errorf("OPENAI_BASE_URL = %q, want http://proxy:8081/v1/openai", got)
+		}
+		if got := spec.Env["OPENCODE_API_BASE_URL"]; got != "http://proxy:8081/v1/openai" {
+			t.Errorf("OPENCODE_API_BASE_URL = %q, want http://proxy:8081/v1/openai", got)
+		}
+
+		invalidURLs := []string{
+			"not-a-url",
+			"ftp://proxy:8081",
+			"http://",
+			"http://user:pass@proxy:8081",
+			"http://proxy:8081?token=1",
+			"http://proxy:8081#frag",
+		}
+		for _, bad := range invalidURLs {
+			if _, err := oc.BuildCommandSpec(Invocation{
+				Model:        "deepseek-reasoner",
+				Prompt:       "fix",
+				ProxyBaseURL: bad,
+			}); err == nil {
+				t.Errorf("expected error for invalid ProxyBaseURL %q, got nil", bad)
+			}
+			if _, err := oc.BuildCommandSpec(Invocation{
+				Model:  "deepseek-reasoner",
+				Prompt: "fix",
+				Env:    map[string]string{"OPENAI_BASE_URL": bad},
+			}); err == nil {
+				t.Errorf("expected error for invalid fallback OPENAI_BASE_URL %q, got nil", bad)
+			}
+		}
+	})
+
+	t.Run("parser handles error objects, skips echoed user lines, handles whitespace message, and updates tokens independently", func(t *testing.T) {
+		oc := NewOpenCodeAdapter()
+
+		// Error object payload {error: {message: "..."}}
+		resErrObj, err := oc.ParseOutput([]byte(`{"error":{"message":"rate limit exceeded"}}`), nil)
+		if err != nil {
+			t.Fatalf("ParseOutput(error obj) error = %v", err)
+		}
+		if resErrObj.Output != "rate limit exceeded" {
+			t.Errorf("error obj Output = %q, want %q", resErrObj.Output, "rate limit exceeded")
+		}
+
+		// Error string payload {error: "..."}
+		resErrStr, err := oc.ParseOutput([]byte(`{"error":"bad request"}`), nil)
+		if err != nil {
+			t.Fatalf("ParseOutput(error str) error = %v", err)
+		}
+		if resErrStr.Output != "bad request" {
+			t.Errorf("error str Output = %q, want %q", resErrStr.Output, "bad request")
+		}
+
+		// Whitespace-only message must not panic, echoed role:"user" lines must be ignored,
+		// and summary result must update TokensIn and TokensOut independently.
+		ndjson := strings.Join([]string{
+			`{"role":"assistant","text":"assistant answer","message":"   ","usage":{"input_tokens":500,"output_tokens":50}}`,
+			`{"role":"user","text":"echoed user prompt"}`,
+			`{"role":"user","content":"echoed user content"}`,
+			`{"role":"user","parts":[{"text":"echoed user part"}]}`,
+			`{"type":"result","usage":{"input_tokens":400,"output_tokens":120}}`,
+		}, "\n")
+		resStream, err := oc.ParseOutput([]byte(ndjson), nil)
+		if err != nil {
+			t.Fatalf("ParseOutput(ndjson edge cases) error = %v", err)
+		}
+		if resStream.Output != "assistant answer" {
+			t.Errorf("Output = %q, want %q", resStream.Output, "assistant answer")
+		}
+		if resStream.TokensIn != 500 || resStream.TokensOut != 120 {
+			t.Errorf("tokens = (%d, %d), want (500, 120)", resStream.TokensIn, resStream.TokensOut)
+		}
+
+		// Unrecognized JSON object falls back to raw stdout rather than empty Result.
+		resUnknown, err := oc.ParseOutput([]byte(`{"status":"ok"}`), nil)
+		if err != nil {
+			t.Fatalf("ParseOutput(unknown json) error = %v", err)
+		}
+		if resUnknown.Output != `{"status":"ok"}` {
+			t.Errorf("unknown json Output = %q, want raw fallback", resUnknown.Output)
 		}
 	})
 }

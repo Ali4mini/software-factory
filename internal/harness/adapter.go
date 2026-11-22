@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -135,7 +136,7 @@ func wrapCommandWithPromptFileArg(promptFile string, cmd []string) []string {
 	wrapped := make([]string, 0, 5+len(cmd))
 	wrapped = append(wrapped,
 		"sh", "-c",
-		`prompt_file="$1"; shift; exec "$@" "$(cat "$prompt_file")"`,
+		`prompt_file="$1"; shift; prompt=$(cat "$prompt_file") || exit 1; exec "$@" "$prompt"`,
 		"_",
 		promptFile,
 	)
@@ -143,7 +144,31 @@ func wrapCommandWithPromptFileArg(promptFile string, cmd []string) []string {
 	return wrapped
 }
 
-func resolveProxyBaseURL(inv Invocation) string {
+func validateHTTPBaseURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid base URL %q: %w", raw, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", fmt.Errorf("invalid base URL %q: scheme must be http or https", raw)
+	}
+	if u.Host == "" {
+		return "", fmt.Errorf("invalid base URL %q: host is required", raw)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("invalid base URL %q: userinfo is not allowed", raw)
+	}
+	if u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(trimmed, "?#") {
+		return "", fmt.Errorf("invalid base URL %q: query and fragment are not allowed", raw)
+	}
+	return strings.TrimRight(trimmed, "/"), nil
+}
+
+func resolveProxyBaseURL(inv Invocation) (string, error) {
 	candidates := []string{
 		inv.ProxyBaseURL,
 		inv.BaseURL,
@@ -155,16 +180,23 @@ func resolveProxyBaseURL(inv Invocation) string {
 		}
 	}
 	for _, c := range candidates {
-		trimmed := strings.TrimRight(strings.TrimSpace(c), "/")
-		if trimmed != "" {
-			return trimmed
+		if strings.TrimSpace(c) == "" {
+			continue
 		}
+		validated, err := validateHTTPBaseURL(c)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSuffix(validated, "/v1"), nil
 	}
-	return ""
+	return "", nil
 }
 
-func buildProxyEnvMap(inv Invocation, harnessBaseKey string) map[string]string {
-	proxyBase := resolveProxyBaseURL(inv)
+func buildProxyEnvMap(inv Invocation, harnessBaseKey string) (map[string]string, error) {
+	proxyBase, err := resolveProxyBaseURL(inv)
+	if err != nil {
+		return nil, err
+	}
 	if proxyBase != "" {
 		env := map[string]string{
 			"OPENAI_BASE_URL":     proxyBase + "/v1/openai",
@@ -175,10 +207,10 @@ func buildProxyEnvMap(inv Invocation, harnessBaseKey string) map[string]string {
 		if harnessBaseKey != "" {
 			env[harnessBaseKey] = proxyBase + "/v1/openai"
 		}
-		return env
+		return env, nil
 	}
 
-	// No explicit proxy prefix: preserve only safe provider base URL overrides if supplied,
+	// No explicit proxy prefix: preserve only validated provider base URL overrides if supplied,
 	// never forwarding raw provider API keys or tokens.
 	allowedKeys := []string{
 		"OPENAI_BASE_URL",
@@ -192,13 +224,17 @@ func buildProxyEnvMap(inv Invocation, harnessBaseKey string) map[string]string {
 	var env map[string]string
 	for _, k := range allowedKeys {
 		if v := strings.TrimSpace(inv.Env[k]); v != "" {
+			validated, err := validateHTTPBaseURL(v)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", k, err)
+			}
 			if env == nil {
 				env = make(map[string]string)
 			}
-			env[k] = v
+			env[k] = validated
 		}
 	}
-	return env
+	return env, nil
 }
 
 // EnvMapToSortedSlice converts an environment map into sorted KEY=VALUE entries.
@@ -284,7 +320,7 @@ type streamEvent struct {
 	Result           string          `json:"result"`
 	Output           string          `json:"output"`
 	Text             string          `json:"text"`
-	Error            string          `json:"error"`
+	Error            json.RawMessage `json:"error"`
 	Content          json.RawMessage `json:"content"`
 	Message          json.RawMessage `json:"message"`
 	Part             *streamPart     `json:"part"`
@@ -307,8 +343,9 @@ func parseFlexibleAgentOutput(stdout, stderr []byte) (Result, error) {
 	if trimmed[0] == '{' {
 		var single streamEvent
 		if err := json.Unmarshal(trimmed, &single); err == nil {
-			res, _ := reduceStreamEvents([]streamEvent{single})
-			return res, nil
+			if res, ok := reduceStreamEvents([]streamEvent{single}); ok {
+				return res, nil
+			}
 		}
 	}
 
@@ -333,8 +370,9 @@ func parseFlexibleAgentOutput(stdout, stderr []byte) (Result, error) {
 		}
 	}
 	if len(events) > 0 {
-		res, _ := reduceStreamEvents(events)
-		return res, nil
+		if res, ok := reduceStreamEvents(events); ok {
+			return res, nil
+		}
 	}
 
 	return fallbackRawOutput(stdout, stderr), nil
@@ -356,9 +394,16 @@ func reduceStreamEvents(events []streamEvent) (Result, bool) {
 		if hasUsage {
 			isSummary := ev.Type == "result" || ev.Type == "done" || ev.Type == "final"
 			if isSummary {
-				if !stepTokensSeen || in > res.TokensIn || out > res.TokensOut {
+				if !stepTokensSeen {
 					res.TokensIn = in
 					res.TokensOut = out
+				} else {
+					if in > res.TokensIn {
+						res.TokensIn = in
+					}
+					if out > res.TokensOut {
+						res.TokensOut = out
+					}
 				}
 			} else {
 				res.TokensIn += in
@@ -400,12 +445,12 @@ func extractStreamUsage(ev streamEvent) (int, int, bool) {
 			}
 		}
 	}
-	if len(ev.Message) > 0 && bytes.TrimSpace(ev.Message)[0] == '{' {
+	if trimmedMsg := bytes.TrimSpace(ev.Message); len(trimmedMsg) > 0 && trimmedMsg[0] == '{' {
 		var msgMeta struct {
 			Usage  *streamUsage `json:"usage"`
 			Tokens *streamUsage `json:"tokens"`
 		}
-		if err := json.Unmarshal(ev.Message, &msgMeta); err == nil {
+		if err := json.Unmarshal(trimmedMsg, &msgMeta); err == nil {
 			for _, u := range []*streamUsage{msgMeta.Usage, msgMeta.Tokens} {
 				if u != nil {
 					in, out := u.inOut()
@@ -429,7 +474,7 @@ func extractStreamCost(ev streamEvent) (float64, bool) {
 	if ev.Usage != nil && ev.Usage.Cost != nil {
 		return ev.Usage.Cost.Total, true
 	}
-	if len(ev.Message) > 0 && bytes.TrimSpace(ev.Message)[0] == '{' {
+	if trimmedMsg := bytes.TrimSpace(ev.Message); len(trimmedMsg) > 0 && trimmedMsg[0] == '{' {
 		var msgMeta struct {
 			EstimatedCostUSD *float64     `json:"estimated_cost_usd"`
 			TotalCostUSD     *float64     `json:"total_cost_usd"`
@@ -437,7 +482,7 @@ func extractStreamCost(ev streamEvent) (float64, bool) {
 			Cost             *float64     `json:"cost"`
 			Usage            *streamUsage `json:"usage"`
 		}
-		if err := json.Unmarshal(ev.Message, &msgMeta); err == nil {
+		if err := json.Unmarshal(trimmedMsg, &msgMeta); err == nil {
 			for _, c := range []*float64{msgMeta.EstimatedCostUSD, msgMeta.TotalCostUSD, msgMeta.CostUSD, msgMeta.Cost} {
 				if c != nil {
 					return *c, true
@@ -458,39 +503,45 @@ func extractStreamText(ev streamEvent) string {
 	if ev.Output != "" {
 		return ev.Output
 	}
-	if ev.Text != "" {
-		return ev.Text
-	}
-	if ev.Part != nil && ev.Part.Text != "" {
-		return ev.Part.Text
-	}
-	if txt := joinStreamParts(ev.Parts); txt != "" {
-		return txt
-	}
-	if txt := extractRawContentText(ev.Content); txt != "" {
-		return txt
-	}
-	if len(ev.Message) > 0 {
-		var msgStr string
-		if err := json.Unmarshal(ev.Message, &msgStr); err == nil && msgStr != "" {
-			return msgStr
+	if ev.Role == "" || ev.Role == "assistant" {
+		if ev.Text != "" {
+			return ev.Text
 		}
-		var msgObj struct {
-			Role    string          `json:"role"`
-			Text    string          `json:"text"`
-			Content json.RawMessage `json:"content"`
-			Parts   []streamPart    `json:"parts"`
+		if ev.Part != nil && ev.Part.Text != "" {
+			return ev.Part.Text
 		}
-		if err := json.Unmarshal(ev.Message, &msgObj); err == nil {
-			if msgObj.Role == "" || msgObj.Role == "assistant" {
-				if msgObj.Text != "" {
-					return msgObj.Text
-				}
-				if txt := extractRawContentText(msgObj.Content); txt != "" {
-					return txt
-				}
-				if txt := joinStreamParts(msgObj.Parts); txt != "" {
-					return txt
+		if txt := joinStreamParts(ev.Parts); txt != "" {
+			return txt
+		}
+		if txt := extractRawContentText(ev.Content); txt != "" {
+			return txt
+		}
+	}
+	if trimmedMsg := bytes.TrimSpace(ev.Message); len(trimmedMsg) > 0 {
+		if trimmedMsg[0] == '"' && (ev.Role == "" || ev.Role == "assistant") {
+			var msgStr string
+			if err := json.Unmarshal(trimmedMsg, &msgStr); err == nil && msgStr != "" {
+				return msgStr
+			}
+		}
+		if trimmedMsg[0] == '{' {
+			var msgObj struct {
+				Role    string          `json:"role"`
+				Text    string          `json:"text"`
+				Content json.RawMessage `json:"content"`
+				Parts   []streamPart    `json:"parts"`
+			}
+			if err := json.Unmarshal(trimmedMsg, &msgObj); err == nil {
+				if msgObj.Role == "" || msgObj.Role == "assistant" {
+					if msgObj.Text != "" {
+						return msgObj.Text
+					}
+					if txt := extractRawContentText(msgObj.Content); txt != "" {
+						return txt
+					}
+					if txt := joinStreamParts(msgObj.Parts); txt != "" {
+						return txt
+					}
 				}
 			}
 		}
@@ -502,8 +553,34 @@ func extractStreamText(ev streamEvent) string {
 			}
 		}
 	}
-	if ev.Error != "" {
-		return ev.Error
+	if errMsg := extractErrorMessage(ev.Error); errMsg != "" {
+		return errMsg
+	}
+	return ""
+}
+
+func extractErrorMessage(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			return s
+		}
+	}
+	if trimmed[0] == '{' {
+		var errObj struct {
+			Message string `json:"message"`
+			Error   string `json:"error"`
+		}
+		if err := json.Unmarshal(trimmed, &errObj); err == nil {
+			if errObj.Message != "" {
+				return errObj.Message
+			}
+			return errObj.Error
+		}
 	}
 	return ""
 }
