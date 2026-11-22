@@ -1,8 +1,12 @@
 package bench_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,8 +16,14 @@ import (
 	"time"
 
 	"github.com/Ali4mini/software-factory/internal/bench"
+	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/harness"
+	"github.com/Ali4mini/software-factory/internal/sandbox"
 	"github.com/Ali4mini/software-factory/internal/store"
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/pkg/stdcopy"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 func openBenchTestStore(t *testing.T) *store.Store {
@@ -342,13 +352,22 @@ func TestBenchRunner_ReplaysOfflineWithZeroGitHubSideEffects(t *testing.T) {
 	if len(persisted) != 4 {
 		t.Fatalf("expected 4 persisted benchmark_runs rows, got %d", len(persisted))
 	}
+	persistedIDs := make(map[string]bool, len(persisted))
 	for _, row := range persisted {
+		persistedIDs[row.ID] = true
 		var metrics map[string]any
 		if err := json.Unmarshal([]byte(row.MetricsJSON), &metrics); err != nil {
 			t.Fatalf("invalid metrics_json %q: %v", row.MetricsJSON, err)
 		}
 		if _, ok := metrics["verify_passed"]; !ok {
 			t.Fatalf("persisted coder metrics missing verify_passed: %+v", metrics)
+		}
+	}
+	for _, sum := range report.Summaries {
+		for _, r := range sum.Results {
+			if r.BenchmarkID == "" || !persistedIDs[r.BenchmarkID] {
+				t.Fatalf("expected RunReplayResult.BenchmarkID to match persisted row ID, got %q", r.BenchmarkID)
+			}
 		}
 	}
 
@@ -535,4 +554,213 @@ type stubRoleExecutor struct {
 
 func (s *stubRoleExecutor) Replay(_ context.Context, _ bench.ReplayRequest) (bench.ReplayOutcome, error) {
 	return s.outcome, nil
+}
+
+type benchFakeDockerAPI struct {
+	createErr   error
+	waitErr     error
+	exitCodes   []int64
+	createCount int
+}
+
+func (f *benchFakeDockerAPI) ContainerCreate(_ context.Context, _ *container.Config, _ *container.HostConfig, _ *network.NetworkingConfig, _ *ocispec.Platform, _ string) (container.CreateResponse, error) {
+	f.createCount++
+	if f.createErr != nil {
+		return container.CreateResponse{}, f.createErr
+	}
+	return container.CreateResponse{ID: "ctr-bench-1"}, nil
+}
+
+func (f *benchFakeDockerAPI) ContainerStart(_ context.Context, _ string, _ container.StartOptions) error {
+	return nil
+}
+
+func (f *benchFakeDockerAPI) ContainerWait(_ context.Context, _ string, _ container.WaitCondition) (<-chan container.WaitResponse, <-chan error) {
+	statusCh := make(chan container.WaitResponse, 1)
+	errCh := make(chan error, 1)
+	if f.waitErr != nil {
+		errCh <- f.waitErr
+		close(errCh)
+		return statusCh, errCh
+	}
+	code := int64(0)
+	if len(f.exitCodes) > 0 {
+		code = f.exitCodes[0]
+		f.exitCodes = f.exitCodes[1:]
+	}
+	statusCh <- container.WaitResponse{StatusCode: code}
+	close(statusCh)
+	close(errCh)
+	return statusCh, errCh
+}
+
+func (f *benchFakeDockerAPI) ContainerLogs(_ context.Context, _ string, _ container.LogsOptions) (io.ReadCloser, error) {
+	var buf bytes.Buffer
+	w := stdcopy.NewStdWriter(&buf, stdcopy.Stdout)
+	_, _ = w.Write([]byte(`{"type":"result","result":"done"}`))
+	return io.NopCloser(&buf), nil
+}
+
+func (f *benchFakeDockerAPI) ContainerRemove(_ context.Context, _ string, _ container.RemoveOptions) error {
+	return nil
+}
+
+func (f *benchFakeDockerAPI) ContainerList(_ context.Context, _ container.ListOptions) ([]container.Summary, error) {
+	return nil, nil
+}
+
+func TestSandboxReplayExecutor_PropagatesInfraErrorsAndRecordsTimeouts(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := openBenchTestStore(t)
+
+	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+	if err := st.CreateRun(ctx, store.Run{
+		ID:          "run-infra-1",
+		IssueNumber: 401,
+		IssueTitle:  "Infra error test",
+		IssueURL:    "https://github.com/acme/pilot/issues/401",
+		Branch:      "factory/issue-401",
+		Status:      "merged",
+		CurrentStep: "release",
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}); err != nil {
+		t.Fatalf("CreateRun() failed: %v", err)
+	}
+
+	cands := []bench.Candidate{{Harness: "opencode", Model: "deepseek-reasoner"}}
+	cfg := &config.Config{
+		Sandbox: config.SandboxConfig{Image: "golang:1.24", WorkDir: "/workspace"},
+		Verify:  config.VerifyConfig{Test: "go test ./..."},
+	}
+
+	// 1. Non-timeout Docker infra failure must abort and persist ZERO bogus 0.0 rows.
+	infraDocker := &benchFakeDockerAPI{createErr: errors.New("docker daemon unavailable")}
+	infraRunner := bench.NewRunner(bench.RunnerDeps{
+		Store:     st,
+		Harnesses: harness.NewDefaultRegistry(),
+		Config:    cfg,
+		Executor: &bench.SandboxReplayExecutor{
+			Sandbox:   sandbox.NewRunner(infraDocker, cfg.Sandbox, t.TempDir()),
+			Harnesses: harness.NewDefaultRegistry(),
+			Config:    cfg,
+		},
+		WorkspaceProvider: &bench.TempWorkspaceProvider{},
+	})
+	if _, err := infraRunner.Run(ctx, bench.RunRequest{
+		Role:       "coder",
+		Candidates: cands,
+		Last:       1,
+	}); err == nil {
+		t.Fatal("expected Runner.Run to fail on non-timeout sandbox infra error, got nil")
+	}
+	rows, err := st.ListBenchmarkRuns(ctx, "coder")
+	if err != nil {
+		t.Fatalf("ListBenchmarkRuns() failed: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("expected 0 persisted benchmark_runs after infra error, got %d", len(rows))
+	}
+
+	// 2. Non-zero harness exit code must NOT invoke RunVerify.
+	exitFailDocker := &benchFakeDockerAPI{exitCodes: []int64{2}}
+	exitFailRunner := bench.NewRunner(bench.RunnerDeps{
+		Store:     st,
+		Harnesses: harness.NewDefaultRegistry(),
+		Config:    cfg,
+		Executor: &bench.SandboxReplayExecutor{
+			Sandbox:   sandbox.NewRunner(exitFailDocker, cfg.Sandbox, t.TempDir()),
+			Harnesses: harness.NewDefaultRegistry(),
+			Config:    cfg,
+		},
+		WorkspaceProvider: &bench.TempWorkspaceProvider{},
+	})
+	repFail, err := exitFailRunner.Run(ctx, bench.RunRequest{
+		Role:       "coder",
+		Candidates: cands,
+		Last:       1,
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run() with non-zero agent exit code failed unexpectedly: %v", err)
+	}
+	if exitFailDocker.createCount != 1 {
+		t.Fatalf("expected RunVerify to be skipped when agent exits non-zero (createCount=%d, want 1)", exitFailDocker.createCount)
+	}
+	if repFail.Summaries[0].PassCount != 0 {
+		t.Fatalf("expected 0 passes on non-zero exit, got %+v", repFail.Summaries[0])
+	}
+
+	// 3. Genuine timeout (TimedOut=true) is recorded as a 0.0 outcome with metrics["error"].
+	timeoutDocker := &benchFakeDockerAPI{waitErr: context.DeadlineExceeded}
+	timeoutRunner := bench.NewRunner(bench.RunnerDeps{
+		Store:     st,
+		Harnesses: harness.NewDefaultRegistry(),
+		Config:    cfg,
+		Executor: &bench.SandboxReplayExecutor{
+			Sandbox:   sandbox.NewRunner(timeoutDocker, cfg.Sandbox, t.TempDir()),
+			Harnesses: harness.NewDefaultRegistry(),
+			Config:    cfg,
+		},
+		WorkspaceProvider: &bench.TempWorkspaceProvider{},
+	})
+	repTimeout, err := timeoutRunner.Run(ctx, bench.RunRequest{
+		Role:       "coder",
+		Candidates: cands,
+		Last:       1,
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run() on timeout failed unexpectedly: %v", err)
+	}
+	if repTimeout.Summaries[0].MeanScore != 0 {
+		t.Fatalf("expected 0.0 score on timeout, got %v", repTimeout.Summaries[0].MeanScore)
+	}
+	if errVal, ok := repTimeout.Summaries[0].Results[0].Metrics["error"].(string); !ok || errVal == "" {
+		t.Fatalf("expected metrics[\"error\"] populated on timeout, got %+v", repTimeout.Summaries[0].Results[0].Metrics)
+	}
+}
+
+func TestBenchRunner_SanitizesNonFiniteAndNegativeCost(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := openBenchTestStore(t)
+
+	now := time.Date(2026, 11, 22, 11, 0, 0, 0, time.UTC)
+	if err := st.CreateRun(ctx, store.Run{
+		ID:          "run-cost-1",
+		IssueNumber: 402,
+		IssueTitle:  "Cost sanitization test",
+		IssueURL:    "https://github.com/acme/pilot/issues/402",
+		Branch:      "factory/issue-402",
+		Status:      "merged",
+		CurrentStep: "release",
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}); err != nil {
+		t.Fatalf("CreateRun() failed: %v", err)
+	}
+
+	for _, badCost := range []float64{-5.0, math.NaN(), math.Inf(1)} {
+		runner := bench.NewRunner(bench.RunnerDeps{
+			Store: st,
+			Executor: &stubRoleExecutor{outcome: bench.ReplayOutcome{
+				VerifyPassed:     true,
+				Rounds:           1,
+				MaxRounds:        2,
+				EstimatedCostUSD: badCost,
+			}},
+			WorkspaceProvider: &bench.TempWorkspaceProvider{},
+		})
+		rep, err := runner.Run(ctx, bench.RunRequest{
+			Role:       "coder",
+			Candidates: []bench.Candidate{{Harness: "claude-code", Model: "claude-opus-4-6"}},
+			Last:       1,
+		})
+		if err != nil {
+			t.Fatalf("Runner.Run(badCost=%v) failed: %v", badCost, err)
+		}
+		if rep.Summaries[0].TotalCostUSD != 0 || rep.Summaries[0].CostDisplay != "Subscription / N/A" {
+			t.Fatalf("expected sanitized 0 cost for badCost=%v, got %+v", badCost, rep.Summaries[0])
+		}
+	}
 }

@@ -3,10 +3,13 @@ package bench
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,7 +21,6 @@ import (
 
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/harness"
-	"github.com/Ali4mini/software-factory/internal/retro"
 	"github.com/Ali4mini/software-factory/internal/sandbox"
 	"github.com/Ali4mini/software-factory/internal/store"
 )
@@ -301,20 +303,22 @@ func (e *SandboxReplayExecutor) Replay(ctx context.Context, req ReplayRequest) (
 		Summary:          parsed.Output,
 	}
 	if execErr != nil {
+		if !execRes.TimedOut {
+			return ReplayOutcome{}, fmt.Errorf("bench: sandbox exec: %w", execErr)
+		}
 		outcome.Error = execErr.Error()
 		return outcome, nil
 	}
 
 	switch req.Role {
 	case store.BenchmarkRoleCoder:
-		var verifyCfg config.VerifyConfig
-		if e.Config != nil {
-			verifyCfg = e.Config.Verify
-		}
-		vReport, vErr := e.Sandbox.RunVerify(ctx, benchRunID, req.WorkspaceDir, verifyCfg)
-		outcome.VerifyPassed = vErr == nil && vReport.Passed
-		if execRes.ExitCode != 0 {
-			outcome.VerifyPassed = false
+		if execRes.ExitCode == 0 {
+			var verifyCfg config.VerifyConfig
+			if e.Config != nil {
+				verifyCfg = e.Config.Verify
+			}
+			vReport, vErr := e.Sandbox.RunVerify(ctx, benchRunID, req.WorkspaceDir, verifyCfg)
+			outcome.VerifyPassed = vErr == nil && vReport.Passed
 		}
 	case store.BenchmarkRoleReviewer:
 		expectedBlocking := runHistoricallyBlockedOrReverted(req.Run, req.Events)
@@ -580,13 +584,25 @@ func (r *Runner) replaySingle(ctx context.Context, role string, cand Candidate, 
 		return RunReplayResult{}, fmt.Errorf("bench: replay %s with %s: %w", run.ID, cand.String(), err)
 	}
 
+	if outcome.EstimatedCostUSD < 0 || math.IsNaN(outcome.EstimatedCostUSD) || math.IsInf(outcome.EstimatedCostUSD, 0) {
+		outcome.EstimatedCostUSD = 0
+	}
+
 	scoreRes, passed := evaluateOutcome(role, outcome)
+	if strings.TrimSpace(outcome.Error) != "" {
+		if scoreRes.Metrics == nil {
+			scoreRes.Metrics = make(map[string]any)
+		}
+		scoreRes.Metrics["error"] = outcome.Error
+	}
 	metricsBytes, err := json.Marshal(scoreRes.Metrics)
 	if err != nil {
 		return RunReplayResult{}, fmt.Errorf("bench: marshal metrics: %w", err)
 	}
 
+	benchID := newBenchRunID()
 	benchRow := store.BenchmarkRun{
+		ID:               benchID,
 		Role:             role,
 		CandidateHarness: cand.Harness,
 		CandidateModel:   cand.Model,
@@ -609,6 +625,7 @@ func (r *Runner) replaySingle(ctx context.Context, role string, cand Candidate, 
 		TokensOut:   max(0, outcome.TokensOut),
 		CostUSD:     outcome.EstimatedCostUSD,
 		Metrics:     scoreRes.Metrics,
+		BenchmarkID: benchID,
 	}, nil
 }
 
@@ -797,14 +814,18 @@ func parseRetroOutput(output string, _ store.Run) (actionable, total, violations
 				violations++
 			}
 		}
-		if total == 0 && len(parsed.Proposals) > 0 {
-			total = len(parsed.Proposals)
-		}
 		return actionable, total, violations
 	}
 	if strings.TrimSpace(output) != "" {
 		return 1, 1, 0
 	}
-	_ = retro.CategoryVerifyFailure
 	return 0, 1, 0
+}
+
+func newBenchRunID() string {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return fmt.Sprintf("bench-%d", time.Now().UTC().UnixNano())
+	}
+	return "bench-" + hex.EncodeToString(buf[:])
 }
