@@ -65,6 +65,7 @@ func (r *Runner) RunVerify(ctx context.Context, runID, workspaceDir string, veri
 			Project:      r.projectName,
 			WorkspaceDir: workspaceDir,
 			Command:      []string{"sh", "-c", chk.command},
+			DisableOAuth: true,
 		})
 		output := combineCheckOutput(res.Stdout, res.Stderr)
 		if err != nil {

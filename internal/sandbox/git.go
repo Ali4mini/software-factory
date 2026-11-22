@@ -28,11 +28,20 @@ func (r *Runner) PrepareWorkspace(ctx context.Context, runID, repoHTTPS, baseBra
 	if strings.TrimSpace(repoHTTPS) == "" {
 		return "", errors.New("repoHTTPS is required")
 	}
+	if err := validateNoLeadingDash("repoHTTPS", repoHTTPS); err != nil {
+		return "", err
+	}
 	if strings.TrimSpace(baseBranch) == "" {
 		return "", errors.New("baseBranch is required")
 	}
+	if err := validateNoLeadingDash("baseBranch", baseBranch); err != nil {
+		return "", err
+	}
 	if strings.TrimSpace(branch) == "" {
 		return "", errors.New("branch is required")
+	}
+	if err := validateNoLeadingDash("branch", branch); err != nil {
+		return "", err
 	}
 	if err := validateRepoURLNoEmbeddedCreds(repoHTTPS); err != nil {
 		return "", err
@@ -50,12 +59,12 @@ func (r *Runner) PrepareWorkspace(ctx context.Context, runID, repoHTTPS, baseBra
 		return "", fmt.Errorf("reset workspace %s: %w", wsDir, err)
 	}
 
-	if _, err := runGit(ctx, "", token, "clone", "--branch", baseBranch, "--single-branch", repoHTTPS, wsDir); err != nil {
+	if _, err := runGit(ctx, "", token, "clone", "--branch", baseBranch, "--single-branch", "--", repoHTTPS, wsDir); err != nil {
 		return "", fmt.Errorf("git clone %s: %w", repoHTTPS, err)
 	}
 
 	if branch != baseBranch {
-		if _, err := runGit(ctx, wsDir, "", "checkout", "-b", branch); err != nil {
+		if _, err := runGit(ctx, wsDir, "", "checkout", "-b", branch, "--"); err != nil {
 			return "", fmt.Errorf("git checkout -b %s: %w", branch, err)
 		}
 	}
@@ -72,6 +81,9 @@ func (r *Runner) DiffStats(ctx context.Context, workspaceDir, baseBranch string)
 	}
 	if strings.TrimSpace(baseBranch) == "" {
 		return nil, 0, "", errors.New("baseBranch is required")
+	}
+	if err := validateNoLeadingDash("baseBranch", baseBranch); err != nil {
+		return nil, 0, "", err
 	}
 
 	compareRef, err := resolveCompareRef(ctx, workspaceDir, baseBranch)
@@ -132,8 +144,11 @@ func (r *Runner) PushBranch(ctx context.Context, workspaceDir, branch, token str
 	if strings.TrimSpace(branch) == "" {
 		return errors.New("branch is required")
 	}
+	if err := validateNoLeadingDash("branch", branch); err != nil {
+		return err
+	}
 
-	if _, err := runGit(ctx, workspaceDir, token, "push", "origin", branch); err != nil {
+	if _, err := runGit(ctx, workspaceDir, token, "push", "--", "origin", branch); err != nil {
 		return fmt.Errorf("git push origin %s: %w", branch, err)
 	}
 	return nil
@@ -203,6 +218,13 @@ func redactSecrets(s string, secrets ...string) string {
 		}
 	}
 	return out
+}
+
+func validateNoLeadingDash(field, val string) error {
+	if strings.HasPrefix(strings.TrimSpace(val), "-") {
+		return fmt.Errorf("%s must not start with '-': %q", field, val)
+	}
+	return nil
 }
 
 func validateRepoURLNoEmbeddedCreds(raw string) error {

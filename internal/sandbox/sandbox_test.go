@@ -41,13 +41,15 @@ type fakeDockerAPI struct {
 	}
 	listCalls []container.ListOptions
 
-	nextID         int
-	startErr       error
-	waitDelay      time.Duration
-	exitCodes      []int64
-	stdoutByCall   []string
-	stderrByCall   []string
-	listContainers []container.Summary
+	nextID             int
+	startErr           error
+	waitDelay          time.Duration
+	closeErrChFirst    bool
+	closeStatusChEmpty bool
+	exitCodes          []int64
+	stdoutByCall       []string
+	stderrByCall       []string
+	listContainers     []container.Summary
 }
 
 func (f *fakeDockerAPI) ContainerCreate(_ context.Context, cfg *container.Config, hostCfg *container.HostConfig, _ *network.NetworkingConfig, _ *ocispec.Platform, containerName string) (container.CreateResponse, error) {
@@ -83,20 +85,32 @@ func (f *fakeDockerAPI) ContainerWait(ctx context.Context, _ string, _ container
 	f.mu.Lock()
 	idx := len(f.startCalls) - 1
 	delay := f.waitDelay
+	closeErrFirst := f.closeErrChFirst
+	closeStatusEmpty := f.closeStatusChEmpty
 	var code int64
 	if idx >= 0 && idx < len(f.exitCodes) {
 		code = f.exitCodes[idx]
 	}
 	f.mu.Unlock()
 
+	if closeErrFirst {
+		close(errCh)
+	}
+
 	go func() {
 		if delay > 0 {
 			select {
 			case <-time.After(delay):
 			case <-ctx.Done():
-				errCh <- ctx.Err()
+				if !closeErrFirst {
+					errCh <- ctx.Err()
+				}
 				return
 			}
+		}
+		if closeStatusEmpty {
+			close(statusCh)
+			return
 		}
 		statusCh <- container.WaitResponse{StatusCode: code}
 	}()
@@ -396,6 +410,14 @@ func TestDocker_RunInSandbox_EnforcesCapsNoSecretsAndOAuthTmpfsCopy(t *testing.T
 		}
 	}
 
+	// OAuth writable copy and HOME must be backed by container-local tmpfs.
+	if call.HostConfig.Tmpfs[OAuthWritableDir] != "rw,noexec,nosuid,nodev" {
+		t.Fatalf("expected tmpfs mount for %s with rw,noexec,nosuid,nodev, got %v", OAuthWritableDir, call.HostConfig.Tmpfs)
+	}
+	if call.HostConfig.Tmpfs[OAuthHomeDir] != "rw,nosuid,nodev" {
+		t.Fatalf("expected tmpfs mount for %s with rw,nosuid,nodev, got %v", OAuthHomeDir, call.HostConfig.Tmpfs)
+	}
+
 	// OAuth wrapper copies RO mount to writable /tmp/factory-oauth and runs original command.
 	cmdSlice := []string(call.Config.Cmd)
 	if len(cmdSlice) < 4 || cmdSlice[0] != "sh" || cmdSlice[1] != "-c" {
@@ -435,8 +457,12 @@ func TestDocker_RunInSandbox_EnforcesCapsNoSecretsAndOAuthTmpfsCopy(t *testing.T
 		}
 	})
 
-	t.Run("enforces step_timeout and removes container", func(t *testing.T) {
-		fTimeout := &fakeDockerAPI{waitDelay: 500 * time.Millisecond}
+	t.Run("enforces step_timeout, captures logs, and removes container", func(t *testing.T) {
+		fTimeout := &fakeDockerAPI{
+			waitDelay:    500 * time.Millisecond,
+			stdoutByCall: []string{"partial stdout before timeout\n"},
+			stderrByCall: []string{"partial stderr before timeout\n"},
+		}
 		shortCfg := cfg
 		shortCfg.StepTimeout = 30 * time.Millisecond
 		r := NewRunner(fTimeout, shortCfg, baseWorkDir)
@@ -453,8 +479,55 @@ func TestDocker_RunInSandbox_EnforcesCapsNoSecretsAndOAuthTmpfsCopy(t *testing.T
 		if !res.TimedOut {
 			t.Fatal("expected res.TimedOut == true")
 		}
+		if res.Stdout != "partial stdout before timeout\n" {
+			t.Fatalf("expected timeout stdout captured, got %q", res.Stdout)
+		}
+		if res.Stderr != "partial stderr before timeout\n" {
+			t.Fatalf("expected timeout stderr captured, got %q", res.Stderr)
+		}
 		if len(fTimeout.removeCalls) != 1 || !fTimeout.removeCalls[0].Options.Force {
 			t.Fatalf("expected container force-removed on timeout, got %+v", fTimeout.removeCalls)
+		}
+	})
+
+	t.Run("handles closed errCh without silently succeeding", func(t *testing.T) {
+		fClosedErr := &fakeDockerAPI{
+			closeErrChFirst: true,
+			waitDelay:       15 * time.Millisecond,
+			exitCodes:       []int64{7},
+			stdoutByCall:    []string{"still waited for status\n"},
+		}
+		r := NewRunner(fClosedErr, cfg, baseWorkDir)
+		res, err := r.RunInSandbox(context.Background(), ExecRequest{
+			RunID:        "run-closed-errch",
+			Project:      "my-web-app",
+			WorkspaceDir: wsDir,
+			Command:      []string{"false"},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.ExitCode != 7 {
+			t.Fatalf("expected exit code 7 after errCh close, got %d", res.ExitCode)
+		}
+		if res.Stdout != "still waited for status\n" {
+			t.Fatalf("unexpected stdout: %q", res.Stdout)
+		}
+	})
+
+	t.Run("errors if statusCh closes without exit status", func(t *testing.T) {
+		fClosedStatus := &fakeDockerAPI{
+			closeErrChFirst:    true,
+			closeStatusChEmpty: true,
+		}
+		r := NewRunner(fClosedStatus, cfg, baseWorkDir)
+		if _, err := r.RunInSandbox(context.Background(), ExecRequest{
+			RunID:        "run-closed-status",
+			Project:      "my-web-app",
+			WorkspaceDir: wsDir,
+			Command:      []string{"true"},
+		}); err == nil {
+			t.Fatal("expected error when statusCh closes without status")
 		}
 	})
 
@@ -579,6 +652,84 @@ func TestVerify_BuildOptionalAndCustomChecksRunInOrder(t *testing.T) {
 			t.Fatalf("failed check output missing stdout/stderr: %q", failed.Output)
 		}
 	})
+
+	t.Run("does not expose OAuth mount or override HOME when OAuthMountPath configured", func(t *testing.T) {
+		oauthCfg := cfg
+		oauthCfg.OAuthMountPath = "/host/oauth/claude"
+		fake := &fakeDockerAPI{
+			exitCodes:    []int64{0, 0},
+			stdoutByCall: []string{"test ok", "lint ok"},
+		}
+		runner := NewRunner(fake, oauthCfg, baseWorkDir).WithProject("my-app")
+
+		report, err := runner.RunVerify(context.Background(), "run-v3", wsDir, config.VerifyConfig{
+			Test: "go test ./...",
+			Lint: "golangci-lint run",
+		})
+		if err != nil {
+			t.Fatalf("RunVerify failed: %v", err)
+		}
+		if !report.Passed {
+			t.Fatalf("expected Passed=true, got %+v", report)
+		}
+		if len(fake.createCalls) != 2 {
+			t.Fatalf("expected 2 container calls, got %d", len(fake.createCalls))
+		}
+		for i, call := range fake.createCalls {
+			for _, b := range call.HostConfig.Binds {
+				if strings.Contains(b, OAuthReadOnlyMount) || strings.Contains(b, "/host/oauth/claude") {
+					t.Fatalf("verify call[%d] unexpectedly mounted OAuth dir: %q", i, b)
+				}
+			}
+			if len(call.HostConfig.Tmpfs) != 0 {
+				t.Fatalf("verify call[%d] unexpectedly set Tmpfs: %v", i, call.HostConfig.Tmpfs)
+			}
+			for _, kv := range call.Config.Env {
+				if strings.HasPrefix(kv, "HOME=") {
+					t.Fatalf("verify call[%d] unexpectedly overrode HOME: %q", i, kv)
+				}
+			}
+			if len(call.Config.Cmd) != 3 || call.Config.Cmd[0] != "sh" || call.Config.Cmd[1] != "-c" || strings.Contains(call.Config.Cmd[2], OAuthReadOnlyMount) {
+				t.Fatalf("verify call[%d] unexpectedly wrapped cmd with OAuth copy: %v", i, call.Config.Cmd)
+			}
+		}
+	})
+}
+
+func TestGit_RejectsLeadingDashArguments(t *testing.T) {
+	bareRepo := setupBareRepo(t)
+	baseWorkDir := t.TempDir()
+	runner := NewRunner(nil, config.SandboxConfig{}, baseWorkDir)
+	ctx := context.Background()
+
+	assertLeadingDashErr := func(t *testing.T, err error, field string) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected leading-dash rejection for %s", field)
+		}
+		if !strings.Contains(err.Error(), "must not start with '-'") {
+			t.Fatalf("expected validation error for %s, got: %v", field, err)
+		}
+	}
+
+	_, err := runner.PrepareWorkspace(ctx, "run-dash-repo", "--upload-pack=evil", "main", "factory/ok", "")
+	assertLeadingDashErr(t, err, "repoHTTPS")
+
+	_, err = runner.PrepareWorkspace(ctx, "run-dash-base", bareRepo, "-main", "factory/ok", "")
+	assertLeadingDashErr(t, err, "baseBranch")
+
+	_, err = runner.PrepareWorkspace(ctx, "run-dash-branch", bareRepo, "main", "--orphan", "")
+	assertLeadingDashErr(t, err, "branch")
+
+	wsDir, err := runner.PrepareWorkspace(ctx, "run-dash-valid", bareRepo, "main", "factory/valid", "")
+	if err != nil {
+		t.Fatalf("PrepareWorkspace valid failed: %v", err)
+	}
+	_, _, _, err = runner.DiffStats(ctx, wsDir, "--output=/tmp/pwn")
+	assertLeadingDashErr(t, err, "DiffStats baseBranch")
+
+	err = runner.PushBranch(ctx, wsDir, "--delete", "")
+	assertLeadingDashErr(t, err, "PushBranch branch")
 }
 
 func TestGit_TransientHTTPAuthHeaderAndEmbeddedCredRejection(t *testing.T) {

@@ -32,6 +32,7 @@ const (
 	OAuthHomeDir = "/tmp/factory-home"
 
 	containerRemoveTimeout = 15 * time.Second
+	containerLogsTimeout   = 5 * time.Second
 )
 
 // DockerAPI defines the minimal Docker Engine container lifecycle surface used by Runner.
@@ -93,6 +94,7 @@ type ExecRequest struct {
 	ExtraBinds   []string
 	Timeout      time.Duration
 	Labels       map[string]string
+	DisableOAuth bool
 }
 
 // ExecResult captures the outcome and streams of a sandboxed container step.
@@ -148,7 +150,7 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 	}
 
 	oauthPath := strings.TrimSpace(r.cfg.OAuthMountPath)
-	oauthEnabled := oauthPath != ""
+	oauthEnabled := oauthPath != "" && !req.DisableOAuth
 
 	binds := []string{fmt.Sprintf("%s:%s", req.WorkspaceDir, workDir)}
 	if oauthEnabled {
@@ -211,6 +213,12 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 			BlkioWeight: blkioWeight,
 		},
 	}
+	if oauthEnabled {
+		hostCfg.Tmpfs = map[string]string{
+			OAuthWritableDir: "rw,noexec,nosuid,nodev",
+			OAuthHomeDir:     "rw,nosuid,nodev",
+		}
+	}
 
 	created, err := r.docker.ContainerCreate(stepCtx, ctrCfg, hostCfg, nil, nil, "")
 	if err != nil {
@@ -233,43 +241,63 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 	}
 
 	statusCh, errCh := r.docker.ContainerWait(stepCtx, created.ID, container.WaitConditionNotRunning)
-	select {
-	case waitErr := <-errCh:
-		if waitErr != nil {
-			if errors.Is(stepCtx.Err(), context.DeadlineExceeded) || errors.Is(waitErr, context.DeadlineExceeded) {
+	var waitErr error
+	for statusCh != nil {
+		select {
+		case errVal, ok := <-errCh:
+			if !ok {
+				errCh = nil
+				continue
+			}
+			if errVal != nil {
+				if errors.Is(stepCtx.Err(), context.DeadlineExceeded) || errors.Is(errVal, context.DeadlineExceeded) {
+					res.TimedOut = true
+				}
+				waitErr = fmt.Errorf("wait for sandbox container %s: %w", created.ID, errVal)
+				statusCh = nil
+			}
+		case <-stepCtx.Done():
+			if errors.Is(stepCtx.Err(), context.DeadlineExceeded) {
 				res.TimedOut = true
 			}
-			return res, fmt.Errorf("wait for sandbox container %s: %w", created.ID, waitErr)
+			waitErr = fmt.Errorf("sandbox container %s stopped: %w", created.ID, stepCtx.Err())
+			statusCh = nil
+		case status, ok := <-statusCh:
+			if !ok {
+				waitErr = fmt.Errorf("sandbox container %s wait channel closed without status", created.ID)
+			} else if status.Error != nil && status.Error.Message != "" {
+				waitErr = fmt.Errorf("sandbox container %s wait error: %s", created.ID, status.Error.Message)
+			} else {
+				res.ExitCode = int(status.StatusCode)
+			}
+			statusCh = nil
 		}
-	case <-stepCtx.Done():
-		if errors.Is(stepCtx.Err(), context.DeadlineExceeded) {
-			res.TimedOut = true
-		}
-		return res, fmt.Errorf("sandbox container %s stopped: %w", created.ID, stepCtx.Err())
-	case status := <-statusCh:
-		if status.Error != nil && status.Error.Message != "" {
-			return res, fmt.Errorf("sandbox container %s wait error: %s", created.ID, status.Error.Message)
-		}
-		res.ExitCode = int(status.StatusCode)
 	}
 
-	logCtx, logCancel := context.WithTimeout(context.Background(), containerRemoveTimeout)
+	// Always attempt bounded log collection (including on timeout) before deferred removal.
+	logCtx, logCancel := context.WithTimeout(context.Background(), containerLogsTimeout)
 	defer logCancel()
 	logReader, logErr := r.docker.ContainerLogs(logCtx, created.ID, container.LogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
 	})
-	if logErr != nil {
+	if logErr == nil {
+		var stdoutBuf, stderrBuf bytes.Buffer
+		_, copyErr := stdcopy.StdCopy(&stdoutBuf, &stderrBuf, logReader)
+		_ = logReader.Close()
+		if copyErr == nil {
+			res.Stdout = stdoutBuf.String()
+			res.Stderr = stderrBuf.String()
+		} else if waitErr == nil {
+			return res, fmt.Errorf("demultiplex logs for sandbox container %s: %w", created.ID, copyErr)
+		}
+	} else if waitErr == nil {
 		return res, fmt.Errorf("read logs for sandbox container %s: %w", created.ID, logErr)
 	}
-	defer logReader.Close()
 
-	var stdoutBuf, stderrBuf bytes.Buffer
-	if _, copyErr := stdcopy.StdCopy(&stdoutBuf, &stderrBuf, logReader); copyErr != nil {
-		return res, fmt.Errorf("demultiplex logs for sandbox container %s: %w", created.ID, copyErr)
+	if waitErr != nil {
+		return res, waitErr
 	}
-	res.Stdout = stdoutBuf.String()
-	res.Stderr = stderrBuf.String()
 
 	return res, nil
 }
