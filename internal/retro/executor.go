@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/harness"
@@ -373,10 +374,13 @@ func (e *Executor) RunRetro(ctx context.Context, triggerActor string, mode strin
 		return finishWithError(errors.New("retro: classifier is not configured"))
 	}
 
+	projectRepo := strings.TrimSpace(e.cfg.Project.Repo)
+	coreRepo := cleanRepoSlug(e.cfg.Retro.CoreRepo)
+
 	proposals, err := e.classifier.Classify(ctx, ClassifyRequest{
 		RunID:           runID,
-		ProjectRepo:     strings.TrimSpace(e.cfg.Project.Repo),
-		CoreRepo:        strings.TrimSpace(e.cfg.Retro.CoreRepo),
+		ProjectRepo:     projectRepo,
+		CoreRepo:        coreRepo,
 		VerifySummary:   formatVerifyConfigSummary(e.cfg.Verify),
 		MaxPRsRemaining: summary.WeeklyPRsRemaining,
 		Clusters:        clusters,
@@ -384,9 +388,6 @@ func (e *Executor) RunRetro(ctx context.Context, triggerActor string, mode strin
 	if err != nil {
 		return finishWithError(fmt.Errorf("retro: classify clusters: %w", err))
 	}
-
-	projectRepo := strings.TrimSpace(e.cfg.Project.Repo)
-	coreRepo := strings.TrimSpace(e.cfg.Retro.CoreRepo)
 
 	// Normalize core_repo guardrails in proposals preview as well.
 	normalizedProposals := make([]pluginhost.RetroProposal, 0, len(proposals))
@@ -760,10 +761,7 @@ func (e *Executor) executeProjectPR(
 	if baseBranch == "" {
 		baseBranch = "main"
 	}
-	branchPrefix := strings.TrimSpace(e.cfg.Project.BranchPrefix)
-	if branchPrefix == "" {
-		branchPrefix = "factory/"
-	}
+	branchPrefix := sanitizeBranchPrefix(e.cfg.Project.BranchPrefix)
 	branch := fmt.Sprintf("%sretro-%s", branchPrefix, shortHash(patternHash))
 	wsRunID := fmt.Sprintf("%s-p%d", retroRunID, idx)
 
@@ -781,7 +779,7 @@ func (e *Executor) executeProjectPR(
 		}
 	}()
 
-	if err := applyProposalChanges(wsDir, prop); err != nil {
+	if err := applyProposalChanges(ctx, wsDir, prop); err != nil {
 		e.appendEvent(ctx, "retro_pr_apply_failed", actorType, actorID, map[string]any{
 			"retro_run_id": retroRunID,
 			"pattern_hash": patternHash,
@@ -934,19 +932,59 @@ func (e *Executor) appendEvent(ctx context.Context, eventType, actorType, actorI
 	}
 }
 
+func cleanRepoSlug(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{
+		"https://github.com/",
+		"http://github.com/",
+		"ssh://git@github.com/",
+		"git@github.com:",
+		"github.com/",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			s = s[len(prefix):]
+			break
+		}
+	}
+	s = strings.Trim(s, "/")
+	if strings.HasSuffix(strings.ToLower(s), ".git") {
+		s = s[:len(s)-4]
+	}
+	return strings.Trim(s, "/")
+}
+
+func normalizeRepoSlug(s string) string {
+	return strings.ToLower(cleanRepoSlug(s))
+}
+
 func isCoreTargetedProposal(prop pluginhost.RetroProposal, coreRepo string) bool {
 	if strings.EqualFold(strings.TrimSpace(prop.ActionType), store.RetroActionCoreIssue) {
 		return true
 	}
-	core := strings.TrimSpace(coreRepo)
-	target := strings.TrimSpace(prop.TargetRepo)
-	return core != "" && target != "" && strings.EqualFold(target, core)
+	core := normalizeRepoSlug(coreRepo)
+	target := normalizeRepoSlug(prop.TargetRepo)
+	return core != "" && target != "" && target == core
 }
 
-func applyProposalChanges(wsDir string, prop pluginhost.RetroProposal) error {
+func applyProposalChanges(ctx context.Context, wsDir string, prop pluginhost.RetroProposal) error {
 	baseAbs, err := filepath.Abs(wsDir)
 	if err != nil {
 		return fmt.Errorf("resolve workspace dir: %w", err)
+	}
+	baseReal, err := filepath.EvalSymlinks(baseAbs)
+	if err != nil {
+		return fmt.Errorf("resolve workspace symlinks: %w", err)
+	}
+
+	patchText := strings.TrimSpace(prop.Patch)
+	if patchText != "" {
+		if err := validatePatchContent(patchText, baseAbs, baseReal); err != nil {
+			return err
+		}
 	}
 
 	for _, fc := range prop.Files {
@@ -954,10 +992,9 @@ func applyProposalChanges(wsDir string, prop pluginhost.RetroProposal) error {
 		if err != nil {
 			return err
 		}
-		fullPath := filepath.Join(baseAbs, filepath.FromSlash(relPath))
-		relCheck, err := filepath.Rel(baseAbs, fullPath)
-		if err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
-			return fmt.Errorf("file path %q escapes workspace", fc.Path)
+		fullPath, err := validateWorkspaceFileTarget(baseAbs, baseReal, relPath, fc.Path)
+		if err != nil {
+			return err
 		}
 
 		if fc.Delete {
@@ -975,8 +1012,8 @@ func applyProposalChanges(wsDir string, prop pluginhost.RetroProposal) error {
 		}
 	}
 
-	if patchText := strings.TrimSpace(prop.Patch); patchText != "" {
-		cmd := exec.Command("git", "-C", baseAbs, "apply", "--whitespace=nowarn", "-")
+	if patchText != "" {
+		cmd := exec.CommandContext(ctx, "git", "-C", baseAbs, "apply", "--whitespace=nowarn", "-")
 		cmd.Stdin = strings.NewReader(patchText + "\n")
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
@@ -986,6 +1023,290 @@ func applyProposalChanges(wsDir string, prop pluginhost.RetroProposal) error {
 	}
 
 	return nil
+}
+
+func isWithinBase(baseReal, targetReal string) bool {
+	rel, err := filepath.Rel(baseReal, targetReal)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
+}
+
+func validateWorkspaceFileTarget(baseAbs, baseReal, relPath, rawPath string) (string, error) {
+	fullPath := filepath.Join(baseAbs, filepath.FromSlash(relPath))
+	relCheck, err := filepath.Rel(baseAbs, fullPath)
+	if err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("file path %q escapes workspace", rawPath)
+	}
+
+	if info, lstatErr := os.Lstat(fullPath); lstatErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing to modify symlink target %q", rawPath)
+		}
+		resolvedFull, evalErr := filepath.EvalSymlinks(fullPath)
+		if evalErr != nil {
+			return "", fmt.Errorf("resolve symlinks for %q: %w", rawPath, evalErr)
+		}
+		if !isWithinBase(baseReal, resolvedFull) || resolvedFull == baseReal {
+			return "", fmt.Errorf("file path %q escapes workspace", rawPath)
+		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return "", fmt.Errorf("stat %q: %w", rawPath, lstatErr)
+	}
+
+	cur := filepath.Dir(fullPath)
+	for {
+		if info, statErr := os.Lstat(cur); statErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				resolvedAncestor, evalErr := filepath.EvalSymlinks(cur)
+				if evalErr != nil || !isWithinBase(baseReal, resolvedAncestor) {
+					return "", fmt.Errorf("file path %q traverses symlink outside workspace", rawPath)
+				}
+			}
+			resolvedAncestor, evalErr := filepath.EvalSymlinks(cur)
+			if evalErr != nil {
+				return "", fmt.Errorf("resolve ancestor symlinks for %q: %w", rawPath, evalErr)
+			}
+			if !isWithinBase(baseReal, resolvedAncestor) {
+				return "", fmt.Errorf("file path %q escapes workspace via symlink", rawPath)
+			}
+			break
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return "", fmt.Errorf("stat ancestor for %q: %w", rawPath, statErr)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("file path %q has no valid workspace ancestor", rawPath)
+		}
+		cur = parent
+	}
+
+	return fullPath, nil
+}
+
+func validatePatchContent(patchText, baseAbs, baseReal string) error {
+	lines := strings.Split(strings.ReplaceAll(patchText, "\r\n", "\n"), "\n")
+	inHunk := false
+	oldRem, newRem := 0, 0
+
+	for _, line := range lines {
+		if strings.HasPrefix(line, "diff --git ") {
+			inHunk = false
+			oldRem, newRem = 0, 0
+			paths, err := parseDiffGitPaths(strings.TrimPrefix(line, "diff --git "))
+			if err != nil {
+				return err
+			}
+			for _, p := range paths {
+				if err := validatePatchPath(p, baseAbs, baseReal); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+
+		if inHunk {
+			switch {
+			case strings.HasPrefix(line, " "):
+				oldRem--
+				newRem--
+			case strings.HasPrefix(line, "-"):
+				oldRem--
+			case strings.HasPrefix(line, "+"):
+				newRem--
+			case strings.HasPrefix(line, `\`):
+				// "\ No newline at end of file"
+			default:
+				// Treat unexpected non-hunk line as leaving hunk so header checks still apply.
+				inHunk = false
+				oldRem, newRem = 0, 0
+			}
+			if oldRem <= 0 && newRem <= 0 {
+				inHunk = false
+			}
+			if inHunk {
+				continue
+			}
+		}
+
+		if strings.HasPrefix(line, "@@ ") {
+			if o, n, ok := parseUnifiedHunkHeader(line); ok {
+				oldRem, newRem = o, n
+				inHunk = oldRem > 0 || newRem > 0
+			}
+			continue
+		}
+
+		for _, modePrefix := range []string{"new file mode ", "deleted file mode ", "old mode ", "new mode "} {
+			if strings.HasPrefix(line, modePrefix) {
+				mode := strings.TrimSpace(strings.TrimPrefix(line, modePrefix))
+				if mode == "120000" {
+					return errors.New("symlink file mode 120000 is not allowed in retro patch")
+				}
+			}
+		}
+		if strings.HasPrefix(line, "index ") {
+			fields := strings.Fields(line)
+			if len(fields) >= 3 && fields[len(fields)-1] == "120000" {
+				return errors.New("symlink file mode 120000 is not allowed in retro patch")
+			}
+		}
+
+		switch {
+		case strings.HasPrefix(line, "--- "):
+			if err := validatePatchHeaderPath(strings.TrimPrefix(line, "--- "), true, baseAbs, baseReal); err != nil {
+				return err
+			}
+		case strings.HasPrefix(line, "+++ "):
+			if err := validatePatchHeaderPath(strings.TrimPrefix(line, "+++ "), true, baseAbs, baseReal); err != nil {
+				return err
+			}
+		case strings.HasPrefix(line, "rename from "):
+			if err := validatePatchHeaderPath(strings.TrimPrefix(line, "rename from "), false, baseAbs, baseReal); err != nil {
+				return err
+			}
+		case strings.HasPrefix(line, "rename to "):
+			if err := validatePatchHeaderPath(strings.TrimPrefix(line, "rename to "), false, baseAbs, baseReal); err != nil {
+				return err
+			}
+		case strings.HasPrefix(line, "copy from "):
+			if err := validatePatchHeaderPath(strings.TrimPrefix(line, "copy from "), false, baseAbs, baseReal); err != nil {
+				return err
+			}
+		case strings.HasPrefix(line, "copy to "):
+			if err := validatePatchHeaderPath(strings.TrimPrefix(line, "copy to "), false, baseAbs, baseReal); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+func parseUnifiedHunkHeader(line string) (oldCount, newCount int, ok bool) {
+	if !strings.HasPrefix(line, "@@ ") {
+		return 0, 0, false
+	}
+	end := strings.Index(line[3:], " @@")
+	if end < 0 {
+		return 0, 0, false
+	}
+	ranges := strings.Fields(line[3 : 3+end])
+	if len(ranges) != 2 || !strings.HasPrefix(ranges[0], "-") || !strings.HasPrefix(ranges[1], "+") {
+		return 0, 0, false
+	}
+	parseCount := func(spec string) (int, bool) {
+		idx := strings.IndexByte(spec, ',')
+		if idx < 0 {
+			return 1, true
+		}
+		v, err := strconv.Atoi(spec[idx+1:])
+		if err != nil || v < 0 {
+			return 0, false
+		}
+		return v, true
+	}
+	o, ok1 := parseCount(ranges[0][1:])
+	n, ok2 := parseCount(ranges[1][1:])
+	if !ok1 || !ok2 {
+		return 0, 0, false
+	}
+	return o, n, true
+}
+
+func parseDiffGitPaths(rest string) ([]string, error) {
+	trimmed := strings.TrimSpace(rest)
+	if trimmed == "" {
+		return nil, errors.New("empty diff --git header in retro patch")
+	}
+	if strings.HasPrefix(trimmed, `"`) {
+		p1, rem, ok := splitQuotedToken(trimmed)
+		if !ok {
+			return nil, fmt.Errorf("malformed quoted diff --git header %q", rest)
+		}
+		rem = strings.TrimSpace(rem)
+		if strings.HasPrefix(rem, `"`) {
+			p2, _, ok2 := splitQuotedToken(rem)
+			if !ok2 {
+				return nil, fmt.Errorf("malformed quoted diff --git header %q", rest)
+			}
+			return []string{p1, p2}, nil
+		}
+		if rem == "" {
+			return nil, fmt.Errorf("malformed diff --git header %q", rest)
+		}
+		return []string{p1, rem}, nil
+	}
+	if strings.HasPrefix(trimmed, "a/") {
+		if idx := strings.Index(trimmed, " b/"); idx >= 0 {
+			return []string{trimmed[:idx], trimmed[idx+1:]}, nil
+		}
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) < 2 {
+		return nil, fmt.Errorf("malformed diff --git header %q", rest)
+	}
+	return fields, nil
+}
+
+func splitQuotedToken(s string) (unquoted, remainder string, ok bool) {
+	if !strings.HasPrefix(s, `"`) {
+		return "", "", false
+	}
+	escaped := false
+	for i := 1; i < len(s); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if s[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if s[i] == '"' {
+			val, err := strconv.Unquote(s[:i+1])
+			if err != nil {
+				return "", "", false
+			}
+			return val, s[i+1:], true
+		}
+	}
+	return "", "", false
+}
+
+func validatePatchHeaderPath(raw string, allowTimestamp bool, baseAbs, baseReal string) error {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, `"`) {
+		unquoted, _, ok := splitQuotedToken(trimmed)
+		if !ok {
+			return fmt.Errorf("malformed quoted patch path %q", raw)
+		}
+		trimmed = unquoted
+	} else if allowTimestamp {
+		if tabIdx := strings.IndexByte(trimmed, '\t'); tabIdx >= 0 {
+			trimmed = trimmed[:tabIdx]
+		}
+	}
+	return validatePatchPath(trimmed, baseAbs, baseReal)
+}
+
+func validatePatchPath(rawPath, baseAbs, baseReal string) error {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "/dev/null" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "a/") {
+		trimmed = trimmed[2:]
+	} else if strings.HasPrefix(trimmed, "b/") {
+		trimmed = trimmed[2:]
+	}
+	relPath, err := sanitizeWorkspaceRelPath(trimmed)
+	if err != nil {
+		return err
+	}
+	_, err = validateWorkspaceFileTarget(baseAbs, baseReal, relPath, rawPath)
+	return err
 }
 
 func sanitizeWorkspaceRelPath(p string) (string, error) {
@@ -1218,9 +1539,17 @@ func (c *pluginRetroClassifier) Classify(ctx context.Context, req ClassifyReques
 		return nil, fmt.Errorf("run retro in sandbox: %w", err)
 	}
 
-	hRes, err := adapter.ParseOutput([]byte(execRes.Stdout), []byte(execRes.Stderr))
-	if err != nil {
-		return nil, fmt.Errorf("parse retro harness output: %w", err)
+	hRes, parseErr := adapter.ParseOutput([]byte(execRes.Stdout), []byte(execRes.Stderr))
+	if parseErr != nil || strings.TrimSpace(execRes.Stdout) == "" || strings.TrimSpace(hRes.Output) == "" {
+		if execRes.TimedOut {
+			return nil, fmt.Errorf("retro harness timed out (exit_code=%d, parse_err=%v): %s", execRes.ExitCode, parseErr, strings.TrimSpace(execRes.Stderr))
+		}
+		if execRes.ExitCode != 0 {
+			return nil, fmt.Errorf("retro harness failed (exit_code=%d, parse_err=%v): %s", execRes.ExitCode, parseErr, strings.TrimSpace(execRes.Stderr))
+		}
+		if parseErr != nil {
+			return nil, fmt.Errorf("parse retro harness output: %w", parseErr)
+		}
 	}
 
 	usage := pluginhost.UsageFromHarness(hRes)
@@ -1388,14 +1717,79 @@ func fallbackTitle(title, fallback string) string {
 }
 
 func shortHash(h string) string {
-	h = strings.TrimSpace(h)
-	if len(h) > retroBranchMaxSuffix {
-		return h[:retroBranchMaxSuffix]
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.TrimSpace(h) {
+		isSafe := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-'
+		if isSafe {
+			b.WriteRune(r)
+			prevDash = (r == '-')
+		} else if b.Len() > 0 && !prevDash {
+			b.WriteByte('-')
+			prevDash = true
+		}
 	}
-	if h == "" {
+	cleaned := strings.Trim(b.String(), "-_")
+	if len(cleaned) > retroBranchMaxSuffix {
+		cleaned = strings.TrimRight(cleaned[:retroBranchMaxSuffix], "-_")
+	}
+	if cleaned == "" {
 		return "fix"
 	}
-	return h
+	return cleaned
+}
+
+func sanitizeBranchPrefix(prefix string) string {
+	trimmed := strings.TrimSpace(prefix)
+	if trimmed == "" {
+		return "factory/"
+	}
+	hadTrailingSlash := strings.HasSuffix(trimmed, "/")
+
+	s := trimmed
+	for strings.Contains(s, "@{") {
+		s = strings.ReplaceAll(s, "@{", "-")
+	}
+
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			continue
+		}
+		if strings.ContainsRune(":~^?*[\\{}", r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	s = b.String()
+	for strings.Contains(s, "..") {
+		s = strings.ReplaceAll(s, "..", ".")
+	}
+
+	parts := strings.Split(s, "/")
+	cleanParts := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		seg = strings.TrimLeft(seg, ".-")
+		seg = strings.TrimRight(seg, ".")
+		for strings.HasSuffix(seg, ".lock") {
+			seg = strings.TrimSuffix(seg, ".lock")
+			seg = strings.TrimRight(seg, ".")
+		}
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		cleanParts = append(cleanParts, seg)
+	}
+
+	out := strings.Join(cleanParts, "/")
+	out = strings.TrimLeft(out, "/-")
+	if out == "" {
+		return "factory/"
+	}
+	if hadTrailingSlash {
+		return out + "/"
+	}
+	return out
 }
 
 func newRetroID(prefix string) string {

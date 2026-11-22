@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -83,6 +84,7 @@ type mockWorkspaceManager struct {
 	prepCalls   []string
 	pushCalls   []string
 	cleanupRuns []string
+	setupHook   func(runID, dir string) error
 }
 
 func (m *mockWorkspaceManager) PrepareWorkspace(_ context.Context, runID, _, _, branch, _ string) (string, error) {
@@ -90,6 +92,11 @@ func (m *mockWorkspaceManager) PrepareWorkspace(_ context.Context, runID, _, _, 
 	dir := filepath.Join(m.rootDir, runID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
+	}
+	if m.setupHook != nil {
+		if err := m.setupHook(runID, dir); err != nil {
+			return "", err
+		}
 	}
 	return dir, nil
 }
@@ -771,6 +778,529 @@ func TestExecutor_EdgeCasesAndGuardrails(t *testing.T) {
 		}
 		if summary.PRsOpened != 0 || verify.calls != 0 || len(ws.pushCalls) != 0 || len(repo.openPRCalls) != 0 {
 			t.Fatalf("path traversal must abort before verify/push/PR: %+v", summary)
+		}
+	})
+}
+
+func TestExecutor_CoreRepoSlugNormalization(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+
+	variants := []struct {
+		name           string
+		configuredCore string
+		proposedTarget string
+		wantIssueRepo  string
+	}{
+		{
+			name:           "https URL and ssh git@ mismatch in raw string",
+			configuredCore: "https://github.com/Ali4mini/software-factory/",
+			proposedTarget: "git@github.com:ali4mini/software-factory.git",
+			wantIssueRepo:  "Ali4mini/software-factory",
+		},
+		{
+			name:           "http URL with .git suffix and ssh URL target",
+			configuredCore: "http://github.com/Ali4mini/software-factory.git",
+			proposedTarget: "ssh://git@github.com/Ali4mini/software-factory/",
+			wantIssueRepo:  "Ali4mini/software-factory",
+		},
+		{
+			name:           "bare host prefix and trailing slash",
+			configuredCore: "github.com/Ali4mini/software-factory.git/",
+			proposedTarget: "https://github.com/ALI4MINI/software-factory",
+			wantIssueRepo:  "Ali4mini/software-factory",
+		},
+	}
+
+	for _, tc := range variants {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			st := openRetroTestStore(t)
+			patternHash := seedRecurringFailureCluster(t, st, "norm", 300, "sandbox runtime panic", 3, now.Add(-2*time.Hour))
+
+			cfg := testRetroConfig()
+			cfg.Retro.CoreRepo = tc.configuredCore
+
+			classifier := &mockClassifier{
+				proposals: []pluginhost.RetroProposal{
+					{
+						PatternHash: patternHash,
+						ActionType:  "project_pr", // Erroneously emitted PR against core repo variant.
+						Title:       "Fix core panic",
+						Body:        "Should be normalized to core_issue only.",
+						TargetRepo:  tc.proposedTarget,
+						Files:       []pluginhost.RetroFileChange{{Path: "internal/sandbox/runner.go", Content: "bad"}},
+					},
+				},
+			}
+			repo := &mockRepoActions{}
+			verify := &mockVerifyRunner{report: sandbox.VerifyReport{Passed: true}}
+			ws := &mockWorkspaceManager{rootDir: t.TempDir()}
+
+			executor := retro.NewExecutor(retro.ExecutorDeps{
+				Store:      st,
+				Config:     cfg,
+				Classifier: classifier,
+				Repo:       repo,
+				Verify:     verify,
+				Workspace:  ws,
+				Now:        func() time.Time { return now },
+			})
+
+			summary, err := executor.RunRetro(ctx, "alireza", "apply")
+			if err != nil {
+				t.Fatalf("RunRetro() error = %v", err)
+			}
+			if summary.CoreIssuesFiled != 1 || summary.PRsOpened != 0 {
+				t.Fatalf("expected 1 core issue and 0 PRs, got %+v", summary)
+			}
+			if len(repo.openPRCalls) != 0 || len(ws.prepCalls) != 0 || len(ws.pushCalls) != 0 {
+				t.Fatalf("expected zero PR/workspace/push calls, got openPR=%d prep=%d push=%d", len(repo.openPRCalls), len(ws.prepCalls), len(ws.pushCalls))
+			}
+			if len(repo.createIssueCalls) != 1 {
+				t.Fatalf("expected 1 CreateIssue call, got %d", len(repo.createIssueCalls))
+			}
+			if repo.createIssueCalls[0].Repo != tc.wantIssueRepo {
+				t.Fatalf("CreateIssue repo = %q, want %q", repo.createIssueCalls[0].Repo, tc.wantIssueRepo)
+			}
+		})
+	}
+}
+
+func TestExecutor_BranchNameSanitization(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name         string
+		branchPrefix string
+		patternHash  string
+		wantSuffix   string
+	}{
+		{
+			name:         "unsafe pattern_hash characters stripped/replaced",
+			branchPrefix: "factory/",
+			patternHash:  "../../evil branch~1^2:ref?*[\\@{foo}",
+			wantSuffix:   "evil-branch",
+		},
+		{
+			name:         "unsafe branchPrefix sanitized and all-symbol pattern_hash falls back to fix",
+			branchPrefix: "/--team..sub @{bad}:~^*?[\\//",
+			patternHash:  "///...~~~***",
+			wantSuffix:   "fix",
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			st := openRetroTestStore(t)
+			seedRecurringFailureCluster(t, st, "branch", 400, "branch test failure", 3, now.Add(-2*time.Hour))
+
+			cfg := testRetroConfig()
+			cfg.Project.BranchPrefix = tc.branchPrefix
+
+			classifier := &mockClassifier{
+				proposals: []pluginhost.RetroProposal{
+					{
+						PatternHash: tc.patternHash,
+						ActionType:  "project_pr",
+						Title:       "Safe branch check",
+						Body:        "Verifies git ref sanitization.",
+						TargetRepo:  "Ali4mini/pilot-app",
+						Files:       []pluginhost.RetroFileChange{{Path: "README.md", Content: "ok\n"}},
+					},
+				},
+			}
+			repo := &mockRepoActions{}
+			verify := &mockVerifyRunner{report: sandbox.VerifyReport{Passed: true}}
+			ws := &mockWorkspaceManager{rootDir: t.TempDir()}
+
+			executor := retro.NewExecutor(retro.ExecutorDeps{
+				Store:      st,
+				Config:     cfg,
+				Classifier: classifier,
+				Repo:       repo,
+				Verify:     verify,
+				Workspace:  ws,
+				Now:        func() time.Time { return now },
+			})
+
+			summary, err := executor.RunRetro(ctx, "alireza", "apply")
+			if err != nil {
+				t.Fatalf("RunRetro() error = %v", err)
+			}
+			if summary.PRsOpened != 1 || len(ws.pushCalls) != 1 || len(repo.openPRCalls) != 1 {
+				t.Fatalf("expected 1 PR opened, got summary=%+v push=%v", summary, ws.pushCalls)
+			}
+
+			branch := repo.openPRCalls[0].Head
+			if strings.HasPrefix(branch, "/") || strings.HasPrefix(branch, "-") {
+				t.Fatalf("branch %q must not start with / or -", branch)
+			}
+			for _, bad := range []string{"..", " ", "\t", "@{", ":", "~", "^", "?", "*", "[", "\\", "//"} {
+				if strings.Contains(branch, bad) {
+					t.Fatalf("branch %q contains forbidden sequence %q", branch, bad)
+				}
+			}
+			if !strings.HasSuffix(branch, "retro-"+tc.wantSuffix) {
+				t.Fatalf("branch %q expected suffix %q", branch, "retro-"+tc.wantSuffix)
+			}
+
+			// Verify with git check-ref-format --branch when git is installed.
+			if gitPath, err := exec.LookPath("git"); err == nil {
+				if out, err := exec.Command(gitPath, "check-ref-format", "--branch", branch).CombinedOutput(); err != nil {
+					t.Fatalf("git check-ref-format rejected %q: %v (%s)", branch, err, strings.TrimSpace(string(out)))
+				}
+			}
+		})
+	}
+}
+
+func TestExecutor_PatchAndSymlinkHardening(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+
+	t.Run("rejects symlink mode 120000 in patch", func(t *testing.T) {
+		t.Parallel()
+		st := openRetroTestStore(t)
+		patternHash := seedRecurringFailureCluster(t, st, "sympatch", 500, "symlink patch attack", 3, now.Add(-2*time.Hour))
+
+		symlinkPatch := strings.Join([]string{
+			"diff --git a/evil_link b/evil_link",
+			"new file mode 120000",
+			"index 0000000..1234567",
+			"--- /dev/null",
+			"+++ b/evil_link",
+			"@@ -0,0 +1 @@",
+			"+/etc/passwd",
+		}, "\n")
+
+		classifier := &mockClassifier{
+			proposals: []pluginhost.RetroProposal{
+				{
+					PatternHash: patternHash,
+					ActionType:  "project_pr",
+					Title:       "Evil symlink patch",
+					TargetRepo:  "Ali4mini/pilot-app",
+					Patch:       symlinkPatch,
+				},
+			},
+		}
+		repo := &mockRepoActions{}
+		verify := &mockVerifyRunner{report: sandbox.VerifyReport{Passed: true}}
+		ws := &mockWorkspaceManager{rootDir: t.TempDir()}
+
+		executor := retro.NewExecutor(retro.ExecutorDeps{
+			Store:      st,
+			Config:     testRetroConfig(),
+			Classifier: classifier,
+			Repo:       repo,
+			Verify:     verify,
+			Workspace:  ws,
+		})
+
+		summary, err := executor.RunRetro(ctx, "alireza", "apply")
+		if err != nil {
+			t.Fatalf("RunRetro() error = %v", err)
+		}
+		if summary.PRsOpened != 0 || verify.calls != 0 || len(ws.pushCalls) != 0 || len(repo.openPRCalls) != 0 {
+			t.Fatalf("symlink mode 120000 patch must abort before verify/push/PR: %+v", summary)
+		}
+		if len(summary.Results) != 1 || summary.Results[0].Outcome != "error" || !strings.Contains(summary.Results[0].Error, "120000") {
+			t.Fatalf("expected symlink mode error outcome, got %+v", summary.Results)
+		}
+	})
+
+	t.Run("rejects path traversal in patch headers", func(t *testing.T) {
+		t.Parallel()
+		st := openRetroTestStore(t)
+		patternHash := seedRecurringFailureCluster(t, st, "travpatch", 520, "traversal patch attack", 3, now.Add(-2*time.Hour))
+
+		traversalPatch := strings.Join([]string{
+			"diff --git a/ok.txt b/../escape.txt",
+			"--- a/ok.txt",
+			"+++ b/../escape.txt",
+			"@@ -1 +1 @@",
+			"-old",
+			"+new",
+		}, "\n")
+
+		classifier := &mockClassifier{
+			proposals: []pluginhost.RetroProposal{
+				{
+					PatternHash: patternHash,
+					ActionType:  "project_pr",
+					Title:       "Evil traversal patch",
+					TargetRepo:  "Ali4mini/pilot-app",
+					Patch:       traversalPatch,
+				},
+			},
+		}
+		repo := &mockRepoActions{}
+		verify := &mockVerifyRunner{report: sandbox.VerifyReport{Passed: true}}
+		ws := &mockWorkspaceManager{rootDir: t.TempDir()}
+
+		executor := retro.NewExecutor(retro.ExecutorDeps{
+			Store:      st,
+			Config:     testRetroConfig(),
+			Classifier: classifier,
+			Repo:       repo,
+			Verify:     verify,
+			Workspace:  ws,
+		})
+
+		summary, err := executor.RunRetro(ctx, "alireza", "apply")
+		if err != nil {
+			t.Fatalf("RunRetro() error = %v", err)
+		}
+		if summary.PRsOpened != 0 || verify.calls != 0 || len(ws.pushCalls) != 0 || len(repo.openPRCalls) != 0 {
+			t.Fatalf("traversal patch must abort before verify/push/PR: %+v", summary)
+		}
+		if len(summary.Results) != 1 || summary.Results[0].Outcome != "error" || !strings.Contains(summary.Results[0].Error, "invalid relative path") {
+			t.Fatalf("expected pre-scan invalid relative path error, got %+v", summary.Results)
+		}
+	})
+
+	t.Run("rejects path traversal in rename/copy patch headers", func(t *testing.T) {
+		t.Parallel()
+		st := openRetroTestStore(t)
+		patternHash := seedRecurringFailureCluster(t, st, "renpatch", 530, "rename traversal attack", 3, now.Add(-2*time.Hour))
+
+		renamePatch := strings.Join([]string{
+			"diff --git a/ok.txt b/ok.txt",
+			"similarity index 100%",
+			"rename from ok.txt",
+			"rename to ../escape.txt",
+		}, "\n")
+
+		classifier := &mockClassifier{
+			proposals: []pluginhost.RetroProposal{
+				{
+					PatternHash: patternHash,
+					ActionType:  "project_pr",
+					Title:       "Evil rename traversal patch",
+					TargetRepo:  "Ali4mini/pilot-app",
+					Patch:       renamePatch,
+				},
+			},
+		}
+		repo := &mockRepoActions{}
+		verify := &mockVerifyRunner{report: sandbox.VerifyReport{Passed: true}}
+		ws := &mockWorkspaceManager{rootDir: t.TempDir()}
+
+		executor := retro.NewExecutor(retro.ExecutorDeps{
+			Store:      st,
+			Config:     testRetroConfig(),
+			Classifier: classifier,
+			Repo:       repo,
+			Verify:     verify,
+			Workspace:  ws,
+		})
+
+		summary, err := executor.RunRetro(ctx, "alireza", "apply")
+		if err != nil {
+			t.Fatalf("RunRetro() error = %v", err)
+		}
+		if summary.PRsOpened != 0 || verify.calls != 0 || len(ws.pushCalls) != 0 || len(repo.openPRCalls) != 0 {
+			t.Fatalf("rename traversal patch must abort before verify/push/PR: %+v", summary)
+		}
+		if len(summary.Results) != 1 || summary.Results[0].Outcome != "error" || !strings.Contains(summary.Results[0].Error, "invalid relative path") {
+			t.Fatalf("expected pre-scan invalid relative path error, got %+v", summary.Results)
+		}
+	})
+
+	t.Run("rejects symlink directory escape in prop.Files", func(t *testing.T) {
+		t.Parallel()
+		st := openRetroTestStore(t)
+		patternHash := seedRecurringFailureCluster(t, st, "symdir", 540, "symlink dir escape", 3, now.Add(-2*time.Hour))
+
+		outsideDir := t.TempDir()
+		classifier := &mockClassifier{
+			proposals: []pluginhost.RetroProposal{
+				{
+					PatternHash: patternHash,
+					ActionType:  "project_pr",
+					Title:       "Write through symlinked directory",
+					TargetRepo:  "Ali4mini/pilot-app",
+					Files:       []pluginhost.RetroFileChange{{Path: "escape/pwn.txt", Content: "owned"}},
+				},
+			},
+		}
+		repo := &mockRepoActions{}
+		verify := &mockVerifyRunner{report: sandbox.VerifyReport{Passed: true}}
+		ws := &mockWorkspaceManager{
+			rootDir: t.TempDir(),
+			setupHook: func(_, dir string) error {
+				return os.Symlink(outsideDir, filepath.Join(dir, "escape"))
+			},
+		}
+
+		executor := retro.NewExecutor(retro.ExecutorDeps{
+			Store:      st,
+			Config:     testRetroConfig(),
+			Classifier: classifier,
+			Repo:       repo,
+			Verify:     verify,
+			Workspace:  ws,
+		})
+
+		summary, err := executor.RunRetro(ctx, "alireza", "apply")
+		if err != nil {
+			t.Fatalf("RunRetro() error = %v", err)
+		}
+		if summary.PRsOpened != 0 || verify.calls != 0 || len(ws.pushCalls) != 0 || len(repo.openPRCalls) != 0 {
+			t.Fatalf("symlink directory escape must abort before verify/push/PR: %+v", summary)
+		}
+		if _, statErr := os.Stat(filepath.Join(outsideDir, "pwn.txt")); !os.IsNotExist(statErr) {
+			t.Fatalf("outside file must not be created through symlink (statErr=%v)", statErr)
+		}
+	})
+
+	t.Run("rejects direct symlink target in prop.Files", func(t *testing.T) {
+		t.Parallel()
+		st := openRetroTestStore(t)
+		patternHash := seedRecurringFailureCluster(t, st, "symfile", 560, "symlink file target", 3, now.Add(-2*time.Hour))
+
+		outsideFile := filepath.Join(t.TempDir(), "target.txt")
+		if err := os.WriteFile(outsideFile, []byte("original"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		classifier := &mockClassifier{
+			proposals: []pluginhost.RetroProposal{
+				{
+					PatternHash: patternHash,
+					ActionType:  "project_pr",
+					Title:       "Write through symlinked file",
+					TargetRepo:  "Ali4mini/pilot-app",
+					Files:       []pluginhost.RetroFileChange{{Path: "linked.txt", Content: "overwritten"}},
+				},
+			},
+		}
+		repo := &mockRepoActions{}
+		verify := &mockVerifyRunner{report: sandbox.VerifyReport{Passed: true}}
+		ws := &mockWorkspaceManager{
+			rootDir: t.TempDir(),
+			setupHook: func(_, dir string) error {
+				return os.Symlink(outsideFile, filepath.Join(dir, "linked.txt"))
+			},
+		}
+
+		executor := retro.NewExecutor(retro.ExecutorDeps{
+			Store:      st,
+			Config:     testRetroConfig(),
+			Classifier: classifier,
+			Repo:       repo,
+			Verify:     verify,
+			Workspace:  ws,
+		})
+
+		summary, err := executor.RunRetro(ctx, "alireza", "apply")
+		if err != nil {
+			t.Fatalf("RunRetro() error = %v", err)
+		}
+		if summary.PRsOpened != 0 || verify.calls != 0 || len(ws.pushCalls) != 0 || len(repo.openPRCalls) != 0 {
+			t.Fatalf("symlink file target must abort before verify/push/PR: %+v", summary)
+		}
+		data, err := os.ReadFile(outsideFile)
+		if err != nil || string(data) != "original" {
+			t.Fatalf("outside file was modified through symlink: content=%q err=%v", string(data), err)
+		}
+	})
+}
+
+type mockPluginCaller struct {
+	preparePrompt string
+}
+
+func (m *mockPluginCaller) Call(_ context.Context, _, method string, params, out any) error {
+	if method == pluginhost.MethodAgentRun {
+		if res, ok := out.(*pluginhost.AgentRunResult); ok {
+			*res = pluginhost.AgentRunResult{
+				Status: "ok",
+				Prompt: m.preparePrompt,
+			}
+		}
+	}
+	return nil
+}
+
+type mockSandboxBackend struct {
+	rootDir string
+	execRes sandbox.ExecResult
+}
+
+func (m *mockSandboxBackend) PrepareWorkspace(_ context.Context, runID, _, _, _, _ string) (string, error) {
+	dir := filepath.Join(m.rootDir, runID)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+func (m *mockSandboxBackend) RunInSandbox(_ context.Context, _ sandbox.ExecRequest) (sandbox.ExecResult, error) {
+	return m.execRes, nil
+}
+
+func (m *mockSandboxBackend) RunVerify(_ context.Context, _, _ string, _ config.VerifyConfig) (sandbox.VerifyReport, error) {
+	return sandbox.VerifyReport{Passed: true}, nil
+}
+
+func (m *mockSandboxBackend) PushBranch(_ context.Context, _, _, _ string) error { return nil }
+func (m *mockSandboxBackend) CleanupRun(_ context.Context, _ string) error        { return nil }
+
+func TestExecutor_PluginClassifierSurfacesTimeoutAndNonZeroExit(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+
+	t.Run("surfaces TimedOut when stdout is empty", func(t *testing.T) {
+		t.Parallel()
+		st := openRetroTestStore(t)
+		seedRecurringFailureCluster(t, st, "timeout", 600, "timed out failure", 3, now.Add(-2*time.Hour))
+
+		executor := retro.NewExecutor(retro.ExecutorDeps{
+			Store:  st,
+			Config: testRetroConfig(),
+			Host:   &mockPluginCaller{preparePrompt: "analyze"},
+			Sandbox: &mockSandboxBackend{
+				rootDir: t.TempDir(),
+				execRes: sandbox.ExecResult{ExitCode: 137, TimedOut: true, Stdout: "", Stderr: "deadline exceeded"},
+			},
+			Repo: &mockRepoActions{},
+		})
+
+		_, err := executor.RunRetro(ctx, "alireza", "scan")
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("expected timed out diagnostic error, got %v", err)
+		}
+	})
+
+	t.Run("surfaces ExitCode != 0 when stdout is empty", func(t *testing.T) {
+		t.Parallel()
+		st := openRetroTestStore(t)
+		seedRecurringFailureCluster(t, st, "exitcode", 620, "exit code failure", 3, now.Add(-2*time.Hour))
+
+		executor := retro.NewExecutor(retro.ExecutorDeps{
+			Store:  st,
+			Config: testRetroConfig(),
+			Host:   &mockPluginCaller{preparePrompt: "analyze"},
+			Sandbox: &mockSandboxBackend{
+				rootDir: t.TempDir(),
+				execRes: sandbox.ExecResult{ExitCode: 42, TimedOut: false, Stdout: "", Stderr: "auth token missing"},
+			},
+			Repo: &mockRepoActions{},
+		})
+
+		_, err := executor.RunRetro(ctx, "alireza", "scan")
+		if err == nil || !strings.Contains(err.Error(), "exit_code=42") {
+			t.Fatalf("expected exit_code=42 diagnostic error, got %v", err)
 		}
 	})
 }
