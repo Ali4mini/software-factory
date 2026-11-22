@@ -104,6 +104,13 @@ func (s *Scheduler) SetConcurrency(n int) {
 	s.signal()
 }
 
+// Concurrency returns the currently configured maximum number of concurrently executing runs.
+func (s *Scheduler) Concurrency() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.concurrency
+}
+
 // Enqueue ensures runID is marked queued in SQLite and wakes up the admission loop.
 func (s *Scheduler) Enqueue(ctx context.Context, runID string) error {
 	if s.store == nil {

@@ -140,8 +140,8 @@ func runServe(args []string, stderr io.Writer) error {
 		return fmt.Errorf("load config: %w", err)
 	}
 
-	operators, err := api.ParseOperatorsJSON(os.Getenv("FACTORY_OPERATORS_JSON"))
-	if err != nil {
+	rawOperatorsJSON := os.Getenv("FACTORY_OPERATORS_JSON")
+	if _, err := api.ParseOperatorsJSON(rawOperatorsJSON); err != nil {
 		return fmt.Errorf("parse FACTORY_OPERATORS_JSON: %w", err)
 	}
 
@@ -243,6 +243,11 @@ func runServe(args []string, stderr io.Writer) error {
 	if err := scheduler.RecoverOnStartup(recoverCtx); err != nil {
 		logger.Warn("startup recovery encountered errors", "error", err)
 	}
+	if knob, kErr := st.GetKnob(recoverCtx, api.KnobConcurrency); kErr == nil {
+		if n, vErr := api.ValidateKnob(api.KnobConcurrency, json.Number(strings.TrimSpace(knob.Value))); vErr == nil {
+			scheduler.SetConcurrency(n)
+		}
+	}
 	recoverCancel()
 
 	retroExec := retro.NewExecutor(retro.ExecutorDeps{
@@ -267,16 +272,17 @@ func runServe(args []string, stderr io.Writer) error {
 	}
 
 	apiSrv := api.NewServer(api.ServerDeps{
-		Config:       cfg,
-		Store:        st,
-		Scheduler:    scheduler,
-		Preemption:   preemptMonitor,
-		Plugins:      host,
-		RetroRunner:  retroExec,
-		GitHubPlugin: "github",
-		Operators:    operators,
-		Version:      Version,
-		Logger:       logger,
+		Config:             cfg,
+		Store:              st,
+		Scheduler:          scheduler,
+		Preemption:         preemptMonitor,
+		Plugins:            host,
+		RetroRunner:        retroExec,
+		GitHubPlugin:       "github",
+		OperatorsJSON:      rawOperatorsJSON,
+		DefaultConcurrency: *concurrency,
+		Version:            Version,
+		Logger:             logger,
 	})
 
 	poller := &githubPoller{

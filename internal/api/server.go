@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -75,15 +74,16 @@ type Operator struct {
 
 type operatorContextKey struct{}
 
-// OperatorFromContext retrieves the authenticated Operator stored by RequireAuth.
+// OperatorFromContext retrieves the authenticated Operator stored by RequireAuth,
+// falling back to Principal attached by AuthMiddleware if needed.
 func OperatorFromContext(ctx context.Context) (Operator, bool) {
-	op, ok := ctx.Value(operatorContextKey{}).(Operator)
-	return op, ok
-}
-
-type tokenEntry struct {
-	token []byte
-	op    Operator
+	if op, ok := ctx.Value(operatorContextKey{}).(Operator); ok && strings.TrimSpace(op.ActorID) != "" {
+		return op, true
+	}
+	if p, ok := ctx.Value(principalContextKey{}).(Principal); ok && strings.TrimSpace(p.ActorID) != "" {
+		return Operator{ActorID: p.ActorID, Role: p.Role}, true
+	}
+	return Operator{}, false
 }
 
 // ServerDeps configures the dependencies for the core HTTP API Server.
@@ -96,8 +96,12 @@ type ServerDeps struct {
 	RetroRunner          RetroRunner
 	RetroConfig          *config.RetroConfig
 	GitHubPlugin         string
+	Auth                 *AuthConfig
 	Operators            map[string]Operator
 	OperatorsJSON        string
+	GitHubOAuth          *GitHubOAuthConfig
+	DefaultConcurrency   int
+	OnKnobUpdated        func(key string, value int)
 	Version              string
 	Logger               *slog.Logger
 	SSEPollInterval      time.Duration
@@ -118,7 +122,9 @@ type Server struct {
 	githubPlugin         string
 	version              string
 	logger               *slog.Logger
-	tokens               []tokenEntry
+	auth                 *compiledAuth
+	knobs                *KnobRegistry
+	onKnobUpdated        func(key string, value int)
 	mux                  *http.ServeMux
 	ssePollInterval      time.Duration
 	sseHeartbeatInterval time.Duration
@@ -248,43 +254,44 @@ func NewServer(deps ServerDeps) *Server {
 		ghPlugin = defaultGitHubPlugin
 	}
 
-	var ops map[string]Operator
-	switch {
-	case deps.Operators != nil:
-		ops = deps.Operators
-	case strings.TrimSpace(deps.OperatorsJSON) != "":
-		parsed, err := ParseOperatorsJSON(deps.OperatorsJSON)
-		if err != nil {
-			logger.Error("invalid OperatorsJSON provided to api.NewServer", "error", err)
-		} else {
-			ops = parsed
+	authCfg := AuthConfig{
+		Operators:     deps.Operators,
+		OperatorsJSON: deps.OperatorsJSON,
+		GitHubOAuth:   deps.GitHubOAuth,
+		Logger:        logger,
+	}
+	if deps.Auth != nil {
+		authCfg = *deps.Auth
+		if authCfg.Logger == nil {
+			authCfg.Logger = logger
 		}
-	case strings.TrimSpace(os.Getenv("FACTORY_OPERATORS_JSON")) != "":
-		parsed, err := ParseOperatorsJSON(os.Getenv("FACTORY_OPERATORS_JSON"))
-		if err != nil {
-			logger.Error("invalid FACTORY_OPERATORS_JSON environment variable", "error", err)
-		} else {
-			ops = parsed
+		if authCfg.Operators == nil && deps.Operators != nil {
+			authCfg.Operators = deps.Operators
+		}
+		if strings.TrimSpace(authCfg.OperatorsJSON) == "" && strings.TrimSpace(deps.OperatorsJSON) != "" {
+			authCfg.OperatorsJSON = deps.OperatorsJSON
+		}
+		if authCfg.GitHubOAuth == nil && deps.GitHubOAuth != nil {
+			authCfg.GitHubOAuth = deps.GitHubOAuth
 		}
 	}
+	if authCfg.Operators == nil && strings.TrimSpace(authCfg.OperatorsJSON) == "" {
+		if envJSON := strings.TrimSpace(os.Getenv("FACTORY_OPERATORS_JSON")); envJSON != "" {
+			authCfg.OperatorsJSON = envJSON
+		}
+	}
+	if authCfg.GitHubOAuth == nil {
+		authCfg.GitHubOAuth = loadGitHubOAuthFromEnv()
+	}
+	compiledAuth := compileAuthConfig(authCfg)
 
-	tokens := make([]tokenEntry, 0, len(ops))
-	for tok, op := range ops {
-		if tok == "" || strings.TrimSpace(op.ActorID) == "" {
-			continue
+	initialConcurrency := deps.DefaultConcurrency
+	if initialConcurrency <= 0 {
+		if cp, ok := deps.Scheduler.(interface{ Concurrency() int }); ok && cp != nil {
+			initialConcurrency = cp.Concurrency()
 		}
-		role := strings.TrimSpace(op.Role)
-		if role == "" {
-			role = defaultOperatorRole
-		}
-		tokens = append(tokens, tokenEntry{
-			token: []byte(tok),
-			op: Operator{
-				ActorID: strings.TrimSpace(op.ActorID),
-				Role:    role,
-			},
-		})
 	}
+	knobReg := NewDefaultKnobRegistry(deps.Config, initialConcurrency)
 
 	ssePoll := deps.SSEPollInterval
 	if ssePoll <= 0 {
@@ -306,7 +313,9 @@ func NewServer(deps ServerDeps) *Server {
 		githubPlugin:         ghPlugin,
 		version:              strings.TrimSpace(deps.Version),
 		logger:               logger,
-		tokens:               tokens,
+		auth:                 compiledAuth,
+		knobs:                knobReg,
+		onKnobUpdated:        deps.OnKnobUpdated,
 		mux:                  http.NewServeMux(),
 		ssePollInterval:      ssePoll,
 		sseHeartbeatInterval: sseHeartbeat,
@@ -314,25 +323,37 @@ func NewServer(deps ServerDeps) *Server {
 	s.registerPhase0Routes()
 	s.registerPhase1Routes()
 	s.registerPhase3Routes()
+	s.registerPhase4Routes()
 	return s
 }
 
 func (s *Server) registerPhase0Routes() {
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	s.mux.Handle("POST /api/v1/submit", s.RequireAuth(http.HandlerFunc(s.handleSubmit)))
-	s.mux.HandleFunc("GET /api/v1/runs", s.handleListRuns)
-	s.mux.HandleFunc("GET /api/v1/runs/{id}", s.handleGetRun)
-	s.mux.HandleFunc("GET /api/v1/runs/{id}/events", s.handleListRunEvents)
+	s.mux.Handle("GET /api/v1/runs", s.requireAuthIfConfigured(http.HandlerFunc(s.handleListRuns)))
+	s.mux.Handle("GET /api/v1/runs/{id}", s.requireAuthIfConfigured(http.HandlerFunc(s.handleGetRun)))
+	s.mux.Handle("GET /api/v1/runs/{id}/events", s.requireAuthIfConfigured(http.HandlerFunc(s.handleListRunEvents)))
 }
 
 func (s *Server) registerPhase1Routes() {
-	s.mux.HandleFunc("GET /api/v1/events/stream", s.handleEventsStream)
-	s.mux.HandleFunc("GET /api/v1/capacity", s.handleCapacity)
+	s.mux.Handle("GET /api/v1/events/stream", s.requireAuthIfConfigured(http.HandlerFunc(s.handleEventsStream)))
+	s.mux.Handle("GET /api/v1/capacity", s.requireAuthIfConfigured(http.HandlerFunc(s.handleCapacity)))
 }
 
 func (s *Server) registerPhase3Routes() {
 	s.mux.Handle("GET /api/v1/retro", s.RequireAuth(http.HandlerFunc(s.handleGetRetro)))
-	s.mux.Handle("POST /api/v1/retro/run", s.RequireAuth(http.HandlerFunc(s.handlePostRetroRun)))
+	s.mux.Handle("POST /api/v1/retro/run", s.RequireAuth(RequireRole(RoleOperator)(http.HandlerFunc(s.handlePostRetroRun))))
+}
+
+func (s *Server) registerPhase4Routes() {
+	s.mux.Handle("GET /api/v1/me", s.RequireAuth(http.HandlerFunc(s.handleMe)))
+	s.mux.Handle("GET /api/v1/knobs", s.RequireAuth(http.HandlerFunc(s.handleListKnobs)))
+	s.mux.Handle("PATCH /api/v1/knobs/{key}", s.RequireAuth(RequireRole(RoleOperator)(http.HandlerFunc(s.handlePatchKnob))))
+	if s.auth != nil && s.auth.githubOAuthEnabled() {
+		s.mux.HandleFunc("GET /api/v1/auth/github/login", s.handleGitHubLogin)
+		s.mux.HandleFunc("GET /api/v1/auth/github/callback", s.handleGitHubCallback)
+		s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
+	}
 }
 
 // Handle registers an additional route on the server mux (extension hook for Phases 1–4).
@@ -350,39 +371,20 @@ func (s *Server) Handler() http.Handler {
 	return s.mux
 }
 
-// RequireAuth enforces Bearer token authentication using constant-time token comparison,
-// rejecting missing or invalid tokens with 401 Unauthorized.
+// RequireAuth enforces Bearer token or GitHub OAuth session cookie authentication,
+// rejecting missing or invalid credentials with 401 Unauthorized.
 func (s *Server) RequireAuth(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token, ok := extractBearerToken(r.Header.Get("Authorization"))
-		if !ok {
-			writeUnauthorized(w)
-			return
-		}
-		op, valid := s.authenticate(token)
-		if !valid {
-			writeUnauthorized(w)
-			return
-		}
-		ctx := context.WithValue(r.Context(), operatorContextKey{}, op)
-		next.ServeHTTP(w, r.WithContext(ctx))
-	})
+	if s.auth == nil {
+		return AuthMiddleware(AuthConfig{Logger: s.logger})(next)
+	}
+	return s.auth.middleware()(next)
 }
 
-func (s *Server) authenticate(candidate string) (Operator, bool) {
-	if candidate == "" || len(s.tokens) == 0 {
-		return Operator{}, false
+func (s *Server) requireAuthIfConfigured(next http.Handler) http.Handler {
+	if s.auth != nil && s.auth.isConfigured() {
+		return s.RequireAuth(next)
 	}
-	candBytes := []byte(candidate)
-	var matched Operator
-	found := false
-	for _, entry := range s.tokens {
-		if subtle.ConstantTimeCompare(candBytes, entry.token) == 1 {
-			matched = entry.op
-			found = true
-		}
-	}
-	return matched, found
+	return next
 }
 
 func extractBearerToken(header string) (string, bool) {
@@ -532,6 +534,10 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	actorType := ActorTypeHuman
+	if p, hasP := ActorFromContext(r.Context()); hasP && p.ActorType != "" {
+		actorType = p.ActorType
+	}
 	submittedPayload := mustJSON(map[string]any{
 		"issue_number": created.IssueNumber,
 		"issue_title":  title,
@@ -543,7 +549,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.store.AppendEvent(r.Context(), store.Event{
 		RunID:       runID,
 		EventType:   "run_submitted",
-		ActorType:   "human",
+		ActorType:   actorType,
 		ActorID:     op.ActorID,
 		PayloadJSON: submittedPayload,
 		CreatedAt:   now,
@@ -555,7 +561,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.store.AppendEvent(r.Context(), store.Event{
 		RunID:       runID,
 		EventType:   "issue_triggered",
-		ActorType:   "human",
+		ActorType:   actorType,
 		ActorID:     op.ActorID,
 		PayloadJSON: mustJSON(map[string]any{"source": "api", "issue_body": req.Body, "issue_labels": labels}),
 		CreatedAt:   now,
