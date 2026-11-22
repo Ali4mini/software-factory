@@ -60,6 +60,7 @@ as plugins instead of rebuilding their plumbing. Full reasoning in
 | [08 — Decisions](docs/08-decisions.md) | Decision log with dates and reasons |
 | [09 — Research notes](docs/09-research-notes.md) | What the public factories and tools actually are, with caveats |
 | [10 — Roadmap](docs/10-roadmap.md) | Phased build plan, pilot first |
+| [11 — Technical contracts](docs/11-technical-contracts.md) | Go layout, `factory.yaml`/`factory.lock`, SQLite schema, JSON-RPC `api: ^1`, HTTP API, Compose contract |
 
 ## Status
 
