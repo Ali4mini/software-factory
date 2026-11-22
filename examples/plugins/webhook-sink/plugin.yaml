@@ -1,0 +1,28 @@
+name: webhook-sink
+version: 1.0.0
+api: "^1"
+provides:
+  - kind: sink
+runtime:
+  type: container
+  image: ghcr.io/agency/factory-plugin-webhook-sink:1.0.0
+  protocol: http
+permissions:
+  network:
+    - api.telegram.org
+    - hooks.slack.com
+  secrets:
+    - WEBHOOK_URL
+  filesystem: none
+config:
+  format:
+    type: string
+    enum: [generic, slack, telegram]
+    default: generic
+  timeout:
+    type: string
+    default: 5s
+hooks:
+  - on_pr_opened
+  - on_human_needed
+  - on_run_finished

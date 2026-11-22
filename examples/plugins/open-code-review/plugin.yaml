@@ -1,0 +1,26 @@
+name: open-code-review
+version: 1.0.0
+api: "^1"
+provides:
+  - kind: agent
+    role: reviewer
+runtime:
+  type: container
+  image: ghcr.io/agency/factory-plugin-open-code-review:1.0.0
+  protocol: jsonrpc-stdio
+  command: ["./entrypoint.sh"]
+permissions:
+  network:
+    - api.github.com
+  secrets:
+    - REVIEW_API_KEY
+  filesystem: run-workspace-ro
+config:
+  mode:
+    type: string
+    enum: [delegation, api]
+    default: delegation
+  max_comments:
+    type: int
+    default: 20
+hooks: []
