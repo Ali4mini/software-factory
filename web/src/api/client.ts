@@ -40,6 +40,9 @@ export interface Run {
   risk_level: string;
   risk_reasons: string[];
   parent_run_id?: string;
+  tokens_in?: number;
+  tokens_out?: number;
+  estimated_cost_usd?: number;
   created_at: string;
   updated_at: string;
   finished_at?: string | null;

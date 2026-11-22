@@ -1,0 +1,722 @@
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { RunsPage } from "../pages/RunsPage";
+import { RunDetailPage } from "../pages/RunDetailPage";
+import { CrewConfigPage } from "../pages/CrewConfigPage";
+import { PluginsPage } from "../pages/PluginsPage";
+import { RetroPage } from "../pages/RetroPage";
+import { CapacityPage } from "../pages/CapacityPage";
+import { Principal, setOperatorToken } from "../api/client";
+
+const OPERATOR_PRINCIPAL: Principal = {
+  actor_type: "human",
+  actor_id: "alireza",
+  role: "operator",
+};
+
+const HERMES_PRINCIPAL: Principal = {
+  actor_type: "agent",
+  actor_id: "hermes:demo-app",
+  role: "hermes",
+};
+
+function okJSON(payload: unknown): Response {
+  return new Response(JSON.stringify(payload), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function makeSSEStream(chunks: string[], keepOpen = true): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(encoder.encode(chunk));
+      }
+      if (!keepOpen) {
+        controller.close();
+      }
+    },
+  });
+}
+
+describe("Phase 4 Control-Plane Dashboard Pages", () => {
+  beforeEach(() => {
+    setOperatorToken("op-alireza-token");
+    window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("RunsPage renders risk badges, auto-merge status, and subscription-safe usage stats", async () => {
+    const runs = [
+      {
+        id: "run-low-1",
+        issue_number: 101,
+        issue_title: "Add health check metric",
+        issue_url: "https://github.com/acme/demo/issues/101",
+        branch: "factory/issue-101",
+        pr_number: 201,
+        pr_url: "https://github.com/acme/demo/pull/201",
+        status: "merged",
+        current_step: "release",
+        current_tier: 0,
+        attempt_count: 1,
+        risk_level: "low",
+        risk_reasons: [],
+        tokens_in: 12000,
+        tokens_out: 3400,
+        estimated_cost_usd: 0,
+        created_at: "2026-11-22T10:00:00Z",
+        updated_at: "2026-11-22T10:05:00Z",
+        finished_at: "2026-11-22T10:05:00Z",
+      },
+      {
+        id: "run-high-2",
+        issue_number: 102,
+        issue_title: "Update auth middleware permissions",
+        issue_url: "https://github.com/acme/demo/issues/102",
+        branch: "factory/issue-102",
+        pr_number: 202,
+        pr_url: "https://github.com/acme/demo/pull/202",
+        status: "held_for_human",
+        current_step: "release",
+        current_tier: 1,
+        attempt_count: 2,
+        risk_level: "high",
+        risk_reasons: ["protected path: internal/auth/**", "agent risk flag"],
+        tokens_in: 8000,
+        tokens_out: 2100,
+        estimated_cost_usd: 0,
+        created_at: "2026-11-22T11:00:00Z",
+        updated_at: "2026-11-22T11:08:00Z",
+        finished_at: "2026-11-22T11:08:00Z",
+      },
+      {
+        id: "run-badurl-3",
+        issue_number: 103,
+        issue_title: "Sanitize external URLs",
+        issue_url: "javascript:alert(1)",
+        branch: "factory/issue-103",
+        status: "running",
+        current_step: "build",
+        current_tier: 0,
+        attempt_count: 1,
+        risk_level: "low",
+        risk_reasons: [],
+        created_at: "2026-11-22T11:30:00Z",
+        updated_at: "2026-11-22T11:31:00Z",
+      },
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.startsWith("/api/v1/widgets")) {
+        return Promise.resolve(
+          okJSON({
+            widgets: [
+              {
+                plugin: "dora-metrics",
+                title: "Delivery Metrics",
+                kind: "stat-cards",
+                data: {
+                  lead_time_hours: 1.4,
+                  auto_merge_rate: "78%",
+                },
+              },
+              {
+                plugin: "broken-widget",
+                error: "upstream timeout",
+              },
+            ],
+          })
+        );
+      }
+      if (url.startsWith("/api/v1/runs")) {
+        return Promise.resolve(okJSON({ runs }));
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    const onSelectRun = vi.fn();
+    render(<RunsPage runs={runs} onSelectRun={onSelectRun} />);
+
+    // Verify risk badges & reasons
+    expect(await screen.findByText("Add health check metric")).toBeInTheDocument();
+    expect(screen.getByText("Update auth middleware permissions")).toBeInTheDocument();
+    expect(screen.getAllByText(/low/i).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/high/i).length).toBeGreaterThan(0);
+    expect(screen.getByText(/protected path: internal\/auth\/\*\*/i)).toBeInTheDocument();
+
+    // Verify auto-merge vs held for human review indicators
+    expect(screen.getByText("Auto-merged")).toBeInTheDocument();
+    expect(screen.getByText("Held for human review")).toBeInTheDocument();
+    expect(screen.getByText("Auto-merge eligible")).toBeInTheDocument();
+
+    // Verify Review Focus #5: cost=0 renders "Subscription / N/A", never "$0.00"
+    expect(screen.getAllByText("Subscription / N/A").length).toBeGreaterThan(0);
+    expect(screen.queryByText("$0.00")).not.toBeInTheDocument();
+    expect(screen.getByText(/25,500/)).toBeInTheDocument();
+
+    // Verify validated external links (https allowed, javascript: rejected)
+    const prLink = screen.getByRole("link", { name: /PR #202/i });
+    expect(prLink).toHaveAttribute("href", "https://github.com/acme/demo/pull/202");
+    expect(screen.queryByRole("link", { name: /#103/i })).not.toBeInTheDocument();
+
+    // Verify declarative plugin widgets rendered safely
+    expect(await screen.findByText("Delivery Metrics")).toBeInTheDocument();
+    expect(screen.getByText("78%")).toBeInTheDocument();
+    expect(screen.getByText(/upstream timeout/i)).toBeInTheDocument();
+
+    // Verify filters work
+    fireEvent.change(screen.getByLabelText(/Risk filter/i), {
+      target: { value: "high" },
+    });
+    expect(screen.queryByText("Add health check metric")).not.toBeInTheDocument();
+    expect(screen.getByText("Update auth middleware permissions")).toBeInTheDocument();
+
+    // Clicking run opens RunDetailPage
+    fireEvent.click(screen.getByText("Update auth middleware permissions"));
+    expect(onSelectRun).toHaveBeenCalledWith("run-high-2");
+  });
+
+  it("RunDetailPage displays step timeline, verify/review outputs, GitHub PR link, and waiting-human answer form", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/runs/run-wait-1") {
+        return Promise.resolve(
+          okJSON({
+            run: {
+              id: "run-wait-1",
+              issue_number: 42,
+              issue_title: "Add Redis rate limiter",
+              issue_url: "https://github.com/acme/demo/issues/42",
+              branch: "factory/issue-42",
+              pr_number: 88,
+              pr_url: "https://github.com/acme/demo/pull/88",
+              status: "waiting_human",
+              current_step: "spec",
+              current_tier: 0,
+              attempt_count: 1,
+              risk_level: "high",
+              risk_reasons: ["touches auth rate limits"],
+              created_at: "2026-11-22T10:00:00Z",
+              updated_at: "2026-11-22T10:02:00Z",
+            },
+            steps: [
+              {
+                id: "step-1",
+                run_id: "run-wait-1",
+                step_name: "spec",
+                tier_index: 0,
+                round: 1,
+                status: "waiting_human",
+                harness: "claude-code",
+                model: "claude-sonnet-4-6",
+                tokens_in: 4500,
+                tokens_out: 900,
+                estimated_cost_usd: 0,
+                started_at: "2026-11-22T10:00:00Z",
+                finished_at: "2026-11-22T10:01:15Z",
+                summary_json: "{}",
+              },
+              {
+                id: "step-2",
+                run_id: "run-wait-1",
+                step_name: "verify",
+                tier_index: 0,
+                round: 1,
+                status: "completed",
+                harness: "sandbox",
+                model: "deterministic",
+                tokens_in: 0,
+                tokens_out: 0,
+                estimated_cost_usd: 0,
+                started_at: "2026-11-22T10:01:16Z",
+                finished_at: "2026-11-22T10:01:40Z",
+                summary_json: "{}",
+              },
+            ],
+            artifacts: [
+              {
+                id: "art-verify",
+                run_id: "run-wait-1",
+                kind: "verify_log",
+                content_path: "run-wait-1/verify.log",
+                sha256: "abc123",
+                metadata_json: "{}",
+                created_at: "2026-11-22T10:01:40Z",
+              },
+              {
+                id: "art-review",
+                run_id: "run-wait-1",
+                kind: "review_report",
+                content_path: "run-wait-1/review.md",
+                sha256: "def456",
+                metadata_json: "{}",
+                created_at: "2026-11-22T10:01:50Z",
+              },
+            ],
+          })
+        );
+      }
+      if (url === "/api/v1/runs/run-wait-1/events") {
+        return Promise.resolve(
+          okJSON({
+            run_id: "run-wait-1",
+            events: [
+              {
+                id: 10,
+                run_id: "run-wait-1",
+                event_type: "planner_waiting_human",
+                actor_type: "agent",
+                actor_id: "planner",
+                payload_json: '{"question":"Use sliding window or token bucket?"}',
+                created_at: "2026-11-22T10:01:15Z",
+              },
+            ],
+          })
+        );
+      }
+      if (url === "/api/v1/runs/run-wait-1/artifacts/art-verify") {
+        return Promise.resolve(new Response("PASS: go test ./... (14 passed)", { status: 200 }));
+      }
+      if (url === "/api/v1/runs/run-wait-1/artifacts/art-review") {
+        return Promise.resolve(new Response("Review OK: clean diff, 0 blockers", { status: 200 }));
+      }
+      if (url === "/api/v1/runs/run-wait-1/answer" && init?.method === "POST") {
+        return Promise.resolve(
+          okJSON({
+            id: "run-wait-1",
+            status: "queued",
+          })
+        );
+      }
+      if (url.startsWith("/api/v1/events/stream")) {
+        return Promise.resolve(
+          new Response(makeSSEStream([": keepalive\n\n"], true), {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          })
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    const { rerender } = render(
+      <RunDetailPage
+        runId="run-wait-1"
+        principal={OPERATOR_PRINCIPAL}
+        onBack={vi.fn()}
+      />
+    );
+
+    expect(await screen.findByText(/Add Redis rate limiter/i)).toBeInTheDocument();
+    expect(screen.getByText(/touches auth rate limits/i)).toBeInTheDocument();
+
+    // Direct GitHub Issue & PR links
+    expect(screen.getByRole("link", { name: /Issue #42/i })).toHaveAttribute(
+      "href",
+      "https://github.com/acme/demo/issues/42"
+    );
+    expect(screen.getByRole("link", { name: /PR #88/i })).toHaveAttribute(
+      "href",
+      "https://github.com/acme/demo/pull/88"
+    );
+
+    // Step timeline & subscription-safe cost
+    expect(screen.getByText("claude-code")).toBeInTheDocument();
+    expect(screen.getByText("claude-sonnet-4-6")).toBeInTheDocument();
+    expect(screen.getAllByText("Subscription / N/A").length).toBeGreaterThan(0);
+
+    // Artifacts viewer loads verify_log and allows switching to review_report
+    expect(await screen.findByText(/PASS: go test \.\/\.\.\. \(14 passed\)/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /review_report/i }));
+    expect(await screen.findByText(/Review OK: clean diff, 0 blockers/i)).toBeInTheDocument();
+
+    // Live event log shows planner_waiting_human
+    expect(screen.getByText("planner_waiting_human")).toBeInTheDocument();
+
+    // Waiting-human clarification answer form calls answerGate
+    const input = screen.getByLabelText(/Clarification Answer/i);
+    fireEvent.change(input, { target: { value: "Use token bucket per IP" } });
+    fireEvent.click(screen.getByRole("button", { name: /Submit Answer/i }));
+
+    await waitFor(() => {
+      const answerCall = fetchSpy.mock.calls.find(
+        ([u, i]) => u === "/api/v1/runs/run-wait-1/answer" && i?.method === "POST"
+      );
+      expect(answerCall).toBeDefined();
+      expect(JSON.parse(String(answerCall?.[1]?.body))).toEqual({
+        answer: "Use token bucket per IP",
+      });
+    });
+    expect(
+      await screen.findByText(/Clarification answer submitted and run requeued/i)
+    ).toBeInTheDocument();
+
+    // Verify non-operator (hermes) cannot mutate
+    rerender(
+      <RunDetailPage
+        runId="run-wait-1"
+        principal={HERMES_PRINCIPAL}
+        onBack={vi.fn()}
+      />
+    );
+    expect(
+      await screen.findByRole("button", { name: /Submit Answer/i })
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: /Cancel Run/i })
+    ).toBeDisabled();
+  });
+
+  it("CrewConfigPage renders active factory.yaml read-only with zero edit/write buttons", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      okJSON({
+        read_only: true,
+        config: {
+          api_version: "v1",
+          project: {
+            name: "demo-app",
+            repo: "acme/demo-app",
+            default_branch: "main",
+            branch_prefix: "factory/",
+            trigger_label: "factory",
+            waiting_label: "waiting-human",
+            risky_label: "risky",
+          },
+          sandbox: {
+            devcontainer_dir: ".devcontainer",
+            cpu_limit: "2.0",
+            memory_limit: "4g",
+            io_weight: 100,
+            work_dir: "/workspace",
+            step_timeout: "15m",
+          },
+          verify: {
+            build: "go build ./...",
+            test: "go test ./...",
+            lint: "golangci-lint run",
+            custom: [{ name: "vet", command: "go vet ./..." }],
+          },
+          crew: {
+            max_rounds_per_tier: 2,
+            planner: { plugin: "builtin/planner", harness: "claude-code", tiers: [{ model: "claude-sonnet-4-6" }] },
+            coder: {
+              plugin: "builtin/coder",
+              harness: "claude-code",
+              tiers: [{ model: "claude-sonnet-4-6" }, { model: "claude-opus-4-6" }],
+            },
+            reviewer: { plugin: "builtin/reviewer", harness: "claude-code", tiers: [{ model: "claude-sonnet-4-6" }] },
+            release: { plugin: "builtin/release", auto_merge: true, merge_method: "squash" },
+          },
+          risk_policy: {
+            paths: ["internal/auth/**", ".github/workflows/**"],
+            labels: ["security"],
+            max_files_changed: 15,
+            max_lines_changed: 500,
+            honor_agent_risk_flag: true,
+          },
+          retro: {
+            enabled: true,
+            plugin: "builtin/retro",
+            harness: "claude-code",
+            model: "claude-sonnet-4-6",
+            scan_cron: "0 2 * * *",
+            pr_cron: "0 3 * * 1",
+            max_prs_per_week: 3,
+            min_occurrences: 2,
+            core_repo: "Ali4mini/software-factory",
+          },
+          preemption: {
+            enabled: true,
+            poll_interval: "10s",
+            max_load_avg_ratio: 0.8,
+            min_free_mem_mb: 1024,
+            ci_process_patterns: ["act_runner"],
+            ci_lock_files: ["/var/run/ci.lock"],
+          },
+          plugins: [{ name: "github", source: "builtin://github" }],
+        },
+        lock: {
+          api_version: "v1",
+          core_version: "0.4.0",
+          plugins: [],
+        },
+      })
+    );
+
+    const { container } = render(<CrewConfigPage />);
+
+    expect(await screen.findByText(/Read-only — change via PR to project repo/i)).toBeInTheDocument();
+    expect(screen.getByText("acme/demo-app")).toBeInTheDocument();
+    expect(screen.getByText("claude-opus-4-6")).toBeInTheDocument();
+    expect(screen.getByText("internal/auth/**")).toBeInTheDocument();
+    expect(screen.getByText("go test ./...")).toBeInTheDocument();
+    expect(screen.getByText("0.4.0")).toBeInTheDocument();
+
+    // Strictly zero edit/save/write buttons or mutable form controls
+    expect(screen.queryByRole("button", { name: /edit|save|write|apply|update/i })).not.toBeInTheDocument();
+    expect(container.querySelectorAll("input, textarea, select")).toHaveLength(0);
+  });
+
+  it("PluginsPage renders plugin capabilities, permissions, and health read-only", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      okJSON({
+        plugins: [
+          {
+            name: "github",
+            builtin: true,
+            started: true,
+            version: "0.4.0",
+            api: "^1",
+            source: "builtin://github",
+            provides: [{ kind: "source" }, { kind: "sink" }],
+            hooks: ["on_run_finished"],
+            permissions: {
+              network: ["api.github.com"],
+              secrets: ["FACTORY_GITHUB_TOKEN"],
+              filesystem: "none",
+            },
+            health: { ok: true, detail: "authenticated" },
+          },
+          {
+            name: "metrics-widget",
+            builtin: false,
+            started: true,
+            version: "1.2.0",
+            api: "^1",
+            source: "https://github.com/acme/metrics-widget",
+            manifest_sha256: "sha256:deadbeef",
+            provides: [{ kind: "widget" }],
+            hooks: [],
+            permissions: {
+              network: ["metrics.internal"],
+              secrets: ["WIDGET_API_KEY"],
+              filesystem: "readonly",
+            },
+            health: { ok: false, error: "timeout" },
+          },
+        ],
+      })
+    );
+
+    render(<PluginsPage />);
+
+    expect(await screen.findByText("github")).toBeInTheDocument();
+    expect(screen.getByText("metrics-widget")).toBeInTheDocument();
+    expect(screen.getByText("OK")).toBeInTheDocument();
+    expect(screen.getByText("Degraded")).toBeInTheDocument();
+    expect(screen.getByText("FACTORY_GITHUB_TOKEN")).toBeInTheDocument();
+    expect(screen.getByText("api.github.com")).toBeInTheDocument();
+    expect(screen.getByText("sha256:deadbeef")).toBeInTheDocument();
+  });
+
+  it("CapacityPage allows pausing queue and updating bounded runtime knobs", async () => {
+    let paused = false;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/capacity") {
+        return Promise.resolve(
+          okJSON({
+            project: "demo-app",
+            tenant_caps: { cpu_limit: "2.0", memory_limit: "4g", io_weight: 100 },
+            active_runs: 1,
+            active_run_ids: ["run-active-9"],
+            queue_paused: paused,
+            preemption: {
+              admitting: !paused,
+              preempted: false,
+              load_avg_ratio: 0.32,
+              free_mem_mb: 3500,
+              active_ci_process: "",
+              healthy_streak: 4,
+              checked_at: "2026-11-22T12:00:00Z",
+            },
+          })
+        );
+      }
+      if (url === "/api/v1/knobs") {
+        return Promise.resolve(
+          okJSON({
+            knobs: [
+              {
+                key: "concurrency",
+                value: 1,
+                default: 1,
+                min: 1,
+                max: 4,
+                description: "Max concurrent run sandboxes",
+                updated_by: "system",
+                updated_at: "2026-11-22T10:00:00Z",
+              },
+              {
+                key: "retro_max_prs_per_week",
+                value: 3,
+                default: 2,
+                min: 0,
+                max: 10,
+                description: "Weekly retro PR cap",
+                updated_by: "alireza",
+                updated_at: "2026-11-22T10:00:00Z",
+              },
+            ],
+          })
+        );
+      }
+      if (url === "/api/v1/queue/pause" && init?.method === "POST") {
+        paused = true;
+        return Promise.resolve(okJSON({ paused: true }));
+      }
+      if (url === "/api/v1/knobs/concurrency" && init?.method === "PATCH") {
+        return Promise.resolve(
+          okJSON({
+            key: "concurrency",
+            value: 3,
+            default: 1,
+            min: 1,
+            max: 4,
+            description: "Max concurrent run sandboxes",
+            updated_by: "alireza",
+            updated_at: "2026-11-22T12:05:00Z",
+          })
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    const onCapacityChanged = vi.fn();
+    render(
+      <CapacityPage
+        principal={OPERATOR_PRINCIPAL}
+        onCapacityChanged={onCapacityChanged}
+      />
+    );
+
+    expect(await screen.findByText("run-active-9")).toBeInTheDocument();
+    expect(screen.getByText("3500 MB")).toBeInTheDocument();
+    expect(screen.getByText("Admitting")).toBeInTheDocument();
+
+    // Pause queue
+    fireEvent.click(screen.getByRole("button", { name: /Pause Queue/i }));
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(
+        "/api/v1/queue/pause",
+        expect.objectContaining({ method: "POST" })
+      );
+    });
+
+    // Out-of-bounds knob value is rejected in UI before hitting API
+    const concurrencyCard = screen.getByTestId("knob-card-concurrency");
+    const knobInput = within(concurrencyCard).getByRole("spinbutton");
+    const applyBtn = within(concurrencyCard).getByRole("button", { name: /Apply/i });
+
+    fireEvent.change(knobInput, { target: { value: "99" } });
+    fireEvent.click(applyBtn);
+    expect(await within(concurrencyCard).findByText(/must be between 1 and 4/i)).toBeInTheDocument();
+    expect(
+      fetchSpy.mock.calls.some(([u]) => u === "/api/v1/knobs/concurrency")
+    ).toBe(false);
+
+    // Valid knob update calls PATCH /api/v1/knobs/concurrency
+    fireEvent.change(knobInput, { target: { value: "3" } });
+    fireEvent.click(applyBtn);
+
+    await waitFor(() => {
+      const patchCall = fetchSpy.mock.calls.find(
+        ([u, i]) => u === "/api/v1/knobs/concurrency" && i?.method === "PATCH"
+      );
+      expect(patchCall).toBeDefined();
+      expect(JSON.parse(String(patchCall?.[1]?.body))).toEqual({ value: 3 });
+    });
+
+    // Zero host shell / container management controls
+    expect(screen.queryByRole("button", { name: /shell|restart container|deploy/i })).not.toBeInTheDocument();
+  });
+
+  it("RetroPage displays findings, weekly PR cap, and manual trigger button", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/retro") {
+        return Promise.resolve(
+          okJSON({
+            enabled: true,
+            scan_cron: "0 2 * * *",
+            pr_cron: "0 3 * * 1",
+            core_repo: "Ali4mini/software-factory",
+            max_prs_per_week: 3,
+            prs_used_last_7d: 1,
+            cap_remaining: 2,
+            running: false,
+            actions: [
+              {
+                id: "act-1",
+                pattern_hash: "sha256:aaa111",
+                occurrences: 4,
+                action_type: "project_pr",
+                target_url: "https://github.com/acme/demo/pull/55",
+                created_at: "2026-11-22T03:00:00Z",
+              },
+              {
+                id: "act-2",
+                pattern_hash: "sha256:bbb222",
+                occurrences: 3,
+                action_type: "core_issue",
+                target_url: "https://github.com/Ali4mini/software-factory/issues/19",
+                created_at: "2026-11-21T03:00:00Z",
+              },
+            ],
+          })
+        );
+      }
+      if (url === "/api/v1/retro/run" && init?.method === "POST") {
+        return Promise.resolve(
+          okJSON({
+            run_id: "retro-manual-1",
+            mode: "apply",
+            trigger_actor: "alireza",
+            clusters_found: 2,
+            weekly_pr_cap: 3,
+            weekly_prs_used: 1,
+            weekly_prs_remaining: 2,
+            prs_opened: 1,
+            project_issues_filed: 0,
+            core_issues_filed: 0,
+            downgraded_to_issue: 0,
+            verify_failures: 0,
+            skipped_duplicates: 0,
+          })
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(<RetroPage principal={OPERATOR_PRINCIPAL} />);
+
+    expect(await screen.findByText("Ali4mini/software-factory")).toBeInTheDocument();
+    expect(screen.getByText(/1 \/ 3/)).toBeInTheDocument();
+    expect(screen.getByText(/2 remaining/i)).toBeInTheDocument();
+    expect(screen.getByText("project_pr")).toBeInTheDocument();
+    expect(screen.getByText("core_issue")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /pull\/55/i })).toHaveAttribute(
+      "href",
+      "https://github.com/acme/demo/pull/55"
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Trigger Retro \(Apply\)/i }));
+
+    await waitFor(() => {
+      const runCall = fetchSpy.mock.calls.find(
+        ([u, i]) => u === "/api/v1/retro/run" && i?.method === "POST"
+      );
+      expect(runCall).toBeDefined();
+      expect(JSON.parse(String(runCall?.[1]?.body))).toEqual({ mode: "apply" });
+    });
+
+    expect(await screen.findByText(/retro-manual-1/i)).toBeInTheDocument();
+  });
+});

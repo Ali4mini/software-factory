@@ -2,7 +2,6 @@ import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   Bot,
-  CheckCircle2,
   Cpu,
   History,
   KeyRound,
@@ -32,6 +31,12 @@ import {
   setOperatorToken,
 } from "./api/client";
 import { EventStreamStatus, useEventStream } from "./hooks/useEventStream";
+import { CapacityPage } from "./pages/CapacityPage";
+import { CrewConfigPage } from "./pages/CrewConfigPage";
+import { PluginsPage } from "./pages/PluginsPage";
+import { RetroPage } from "./pages/RetroPage";
+import { RunDetailPage } from "./pages/RunDetailPage";
+import { RunsPage } from "./pages/RunsPage";
 
 export type NavSection =
   | "runs"
@@ -163,6 +168,8 @@ function ssePillStyle(status: EventStreamStatus): {
 
 export function App() {
   const [activeSection, setActiveSection] = useState<NavSection>("runs");
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [runsRefreshTick, setRunsRefreshTick] = useState(0);
   const [principal, setPrincipal] = useState<Principal | null>(null);
   const [authRequired, setAuthRequired] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -228,6 +235,7 @@ export function App() {
         ev.event_type.startsWith("step_") ||
         ev.event_type === "human_answered"
       ) {
+        setRunsRefreshTick((n) => n + 1);
         void refreshSnapshot();
       }
     },
@@ -330,7 +338,10 @@ export function App() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveSection(item.id)}
+                onClick={() => {
+                  setActiveSection(item.id);
+                  setSelectedRunId(null);
+                }}
                 aria-current={active ? "page" : undefined}
                 className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left transition-colors ${
                   active
@@ -452,7 +463,7 @@ export function App() {
 
           <section
             aria-label={activeNav.label}
-            className="rounded-xl border border-slate-800/90 bg-slate-900/50 p-6"
+            className="space-y-6 rounded-xl border border-slate-800/90 bg-slate-900/50 p-6"
           >
             <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-800/80 pb-4">
               <div>
@@ -465,7 +476,10 @@ export function App() {
               </div>
               <button
                 type="button"
-                onClick={() => void refreshSnapshot()}
+                onClick={() => {
+                  setRunsRefreshTick((n) => n + 1);
+                  void refreshSnapshot();
+                }}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/70 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
@@ -473,43 +487,37 @@ export function App() {
               </button>
             </div>
 
-            <div className="mt-5 grid gap-4 sm:grid-cols-3">
-              <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-4">
-                <div className="text-xs uppercase tracking-wider text-slate-400">
-                  Tracked Runs
-                </div>
-                <div className="mt-1.5 font-mono text-2xl font-semibold text-slate-100">
-                  {runs.length}
-                </div>
-              </div>
-              <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-4">
-                <div className="text-xs uppercase tracking-wider text-slate-400">
-                  Active Sandboxes
-                </div>
-                <div className="mt-1.5 font-mono text-2xl font-semibold text-cyan-300">
-                  {capacity?.active_runs ?? 0}
-                </div>
-              </div>
-              <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-4">
-                <div className="text-xs uppercase tracking-wider text-slate-400">
-                  Live Stream Events
-                </div>
-                <div className="mt-1.5 font-mono text-2xl font-semibold text-emerald-300">
-                  {stream.events.length}
-                </div>
-              </div>
-            </div>
+            {activeSection === "runs" &&
+              (selectedRunId ? (
+                <RunDetailPage
+                  runId={selectedRunId}
+                  principal={principal}
+                  onBack={() => setSelectedRunId(null)}
+                  onRunUpdated={() => {
+                    setRunsRefreshTick((n) => n + 1);
+                    void refreshSnapshot();
+                  }}
+                />
+              ) : (
+                <RunsPage
+                  runs={runs}
+                  onSelectRun={(runId) => setSelectedRunId(runId)}
+                  refreshTrigger={runsRefreshTick}
+                />
+              ))}
 
-            <div className="mt-5 rounded-lg border border-dashed border-slate-800 bg-slate-950/40 p-4 text-sm text-slate-400">
-              Control-plane shell active for{" "}
-              <span className="font-mono text-slate-200">{activeNav.id}</span>.
-              {principal && (
-                <span className="ml-2 inline-flex items-center gap-1 text-emerald-300">
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  Authenticated as {principal.actor_id}
-                </span>
-              )}
-            </div>
+            {activeSection === "crew-config" && <CrewConfigPage />}
+
+            {activeSection === "plugins" && <PluginsPage />}
+
+            {activeSection === "retro" && <RetroPage principal={principal} />}
+
+            {activeSection === "capacity" && (
+              <CapacityPage
+                principal={principal}
+                onCapacityChanged={() => void refreshSnapshot()}
+              />
+            )}
           </section>
         </main>
       </div>

@@ -42,3 +42,21 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+
+  dashboard:
+    image: ${FACTORY_DASHBOARD_IMAGE:-software-factory-dashboard:latest}
+    container_name: factory-{{.ProjectName}}-dashboard
+    restart: unless-stopped
+    depends_on:
+      - core
+    ports:
+      - "${FACTORY_VPN_BIND_ADDR:-127.0.0.1}:${FACTORY_DASHBOARD_PORT:-8081}:80"
+    labels:
+      factory.project: "{{.ProjectName}}"
+      factory.role: "dashboard"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
