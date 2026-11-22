@@ -64,6 +64,9 @@ func (a *CodexAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) {
 	if promptFile := strings.TrimSpace(inv.PromptFile); promptFile != "" {
 		args = append(args, "-")
 		cmd = wrapCommandWithPromptStdin(promptFile, args)
+	} else if prompt := strings.TrimSpace(inv.Prompt); prompt != "" {
+		args = append(args, prompt)
+		cmd = args
 	}
 	return CommandSpec{
 		Command: cmd,

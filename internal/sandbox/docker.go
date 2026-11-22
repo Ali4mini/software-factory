@@ -507,12 +507,19 @@ func (r *Runner) SweepOrphans(ctx context.Context, project string) ([]string, er
 }
 
 func wrapCommandWithOAuthCopy(command []string) []string {
-	// Copy only regular auth/config files (skipping bulky session/log/history subdirs)
-	// into the ephemeral tmpfs HOME (.codex and .claude) and OAuthWritableDir.
+	// Copy only lightweight regular auth/config files (skipping bulky session/log/sqlite/history
+	// files and subdirs that can be hundreds of MB in ~/.codex or ~/.claude) into the ephemeral
+	// tmpfs HOME (.codex and .claude) and OAuthWritableDir.
 	script := fmt.Sprintf(
 		`set -e; mkdir -p %[1]s %[1]s/.codex %[1]s/.claude %[2]s; `+
-			`for f in %[3]s/* %[3]s/.[!.]*; do if [ -f "$f" ]; then cp "$f" %[2]s/; cp "$f" %[1]s/.codex/; cp "$f" %[1]s/.claude/; fi; done; `+
-			`for d in .codex .claude; do if [ -d "%[3]s/$d" ]; then for f in "%[3]s/$d"/* "%[3]s/$d"/.[!.]*; do if [ -f "$f" ]; then cp "$f" "%[1]s/$d/"; fi; done; fi; done; `+
+			`for f in %[3]s/* %[3]s/.[!.]*; do `+
+			`if [ -f "$f" ]; then case "${f##*/}" in *.sqlite|*.sqlite-*|*.db|*.db-*|*.jsonl|*.log|*.lock|*.bak*) ;; *) cp "$f" %[2]s/; cp "$f" %[1]s/.codex/; cp "$f" %[1]s/.claude/ ;; esac; fi; `+
+			`done; `+
+			`for d in .codex .claude; do `+
+			`if [ -d "%[3]s/$d" ]; then for f in "%[3]s/$d"/* "%[3]s/$d"/.[!.]*; do `+
+			`if [ -f "$f" ]; then case "${f##*/}" in *.sqlite|*.sqlite-*|*.db|*.db-*|*.jsonl|*.log|*.lock|*.bak*) ;; *) cp "$f" "%[1]s/$d/" ;; esac; fi; `+
+			`done; fi; `+
+			`done; `+
 			`export HOME=%[1]s CODEX_HOME=%[1]s/.codex CLAUDE_CONFIG_DIR=%[1]s/.claude; exec "$@"`,
 		OAuthHomeDir,
 		OAuthWritableDir,
