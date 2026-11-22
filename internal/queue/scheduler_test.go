@@ -319,3 +319,106 @@ func TestScheduler_PreemptActiveDistinguishesPreemptionFromCancel(t *testing.T) 
 	schedCancel()
 	<-doneCh
 }
+
+func TestScheduler_GracefulShutdownPreemptsInFlightRuns(t *testing.T) {
+	st := openQueueTestStore(t)
+	ctx := context.Background()
+
+	if err := st.CreateRun(ctx, store.Run{
+		ID:          "run-shutdown-1",
+		IssueNumber: 92,
+		IssueTitle:  "In-flight during graceful shutdown",
+		IssueURL:    "https://example/92",
+		Branch:      "factory/92",
+		Status:      "queued",
+		CurrentStep: "spec",
+	}); err != nil {
+		t.Fatalf("CreateRun error = %v", err)
+	}
+
+	started := make(chan struct{})
+	causeCh := make(chan error, 1)
+
+	exec := &fakeExecutor{
+		fn: func(runCtx context.Context, runID string) error {
+			r, err := st.GetRun(context.Background(), runID)
+			if err != nil {
+				return err
+			}
+			r.Status = "running"
+			_ = st.UpdateRun(context.Background(), *r)
+			close(started)
+
+			<-runCtx.Done()
+			cause := context.Cause(runCtx)
+			causeCh <- cause
+
+			// Mirror statemachine.Engine.handleInterrupted behavior.
+			r, err = st.GetRun(context.Background(), runID)
+			if err == nil {
+				if errors.Is(cause, statemachine.ErrPreempted) {
+					r.Status = "preempted"
+					r.FinishedAt = nil
+				} else {
+					now := time.Now().UTC()
+					r.Status = "cancelled"
+					r.FinishedAt = &now
+				}
+				_ = st.UpdateRun(context.Background(), *r)
+			}
+			return cause
+		},
+	}
+
+	sched := NewScheduler(st, exec, Config{
+		Concurrency:  1,
+		PollInterval: 15 * time.Millisecond,
+	})
+
+	schedCtx, schedCancel := context.WithCancel(context.Background())
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- sched.Start(schedCtx)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for run-shutdown-1 to start")
+	}
+
+	// Trigger graceful daemon shutdown via Start's context cancellation.
+	schedCancel()
+
+	select {
+	case err := <-doneCh:
+		if err != nil {
+			t.Fatalf("Scheduler.Start returned unexpected error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Scheduler.Start to drain and exit")
+	}
+
+	select {
+	case cause := <-causeCh:
+		if !errors.Is(cause, statemachine.ErrPreempted) {
+			t.Fatalf("shutdown cancel cause = %v, want ErrPreempted", cause)
+		}
+		if errors.Is(cause, statemachine.ErrCancelled) {
+			t.Fatal("shutdown must preempt, not permanently cancel")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for run-shutdown-1 cancel cause")
+	}
+
+	got, err := st.GetRun(context.Background(), "run-shutdown-1")
+	if err != nil {
+		t.Fatalf("GetRun error = %v", err)
+	}
+	if got.Status != "preempted" {
+		t.Fatalf("run status after graceful shutdown = %q, want preempted", got.Status)
+	}
+	if got.FinishedAt != nil {
+		t.Fatal("preempted run must have nil FinishedAt so it resumes on restart")
+	}
+}

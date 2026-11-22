@@ -241,8 +241,9 @@ func (s *Scheduler) CancelRun(ctx context.Context, runID, actorID string) error 
 	return nil
 }
 
-// Start runs the scheduler polling and admission loop until ctx is cancelled, then
-// waits for all active workers to finish cleanup cleanly before returning nil.
+// Start runs the scheduler polling and admission loop until ctx is cancelled,
+// preempting any in-flight runs so they checkpoint cleanly for restart and
+// waiting for all active workers to finish cleanup before returning nil.
 func (s *Scheduler) Start(ctx context.Context) error {
 	if s.store == nil {
 		return errors.New("queue: store is nil")
@@ -259,6 +260,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			s.PreemptActive("scheduler shutdown")
 			s.wg.Wait()
 			return nil
 		case <-s.notifyCh:
@@ -312,7 +314,9 @@ func (s *Scheduler) admit(ctx context.Context) {
 			s.mu.Unlock()
 			continue
 		}
-		runCtx, cancelCause := context.WithCancelCause(ctx)
+		// Derive runCtx from Background so graceful daemon shutdown can cancel in-flight
+		// runs with ErrPreempted (resumable on restart) instead of permanent cancellation.
+		runCtx, cancelCause := context.WithCancelCause(context.Background())
 		s.active[run.ID] = cancelCause
 		s.wg.Add(1)
 		s.mu.Unlock()

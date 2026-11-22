@@ -203,6 +203,7 @@ func NewEngine(deps EngineDeps) *Engine {
 
 type stepSummary struct {
 	Summary          string   `json:"summary,omitempty"`
+	FailureReason    string   `json:"failure_reason,omitempty"`
 	RiskFlag         bool     `json:"risk_flag,omitempty"`
 	RiskReason       string   `json:"risk_reason,omitempty"`
 	Questions        []string `json:"questions,omitempty"`
@@ -287,6 +288,17 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 
 	run, err := e.store.GetRun(ctx, runID)
 	if err != nil {
+		if ctx.Err() != nil {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if bgRun, bgErr := e.store.GetRun(bgCtx, runID); bgErr == nil && !isTerminalStatus(bgRun.Status) {
+				return e.handleInterrupted(ctx, bgRun, nil, func() {
+					cleanupCtx, cCancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cCancel()
+					_ = e.sandbox.CleanupRun(cleanupCtx, bgRun.ID)
+				})
+			}
+		}
 		return fmt.Errorf("statemachine: get run %s: %w", runID, err)
 	}
 	if isTerminalStatus(run.Status) {
@@ -314,6 +326,9 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 
 	rctx, err := e.loadRunContext(ctx, run.ID)
 	if err != nil {
+		if ctx.Err() != nil {
+			return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+		}
 		return fmt.Errorf("statemachine: load run context %s: %w", run.ID, err)
 	}
 
@@ -333,8 +348,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 	}
 	run.AttemptCount++
 	run.Status = "running"
-	if err := e.store.UpdateRun(ctx, *run); err != nil {
-		return fmt.Errorf("statemachine: mark run %s running: %w", run.ID, err)
+	if err := e.persistRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("mark run %s running", run.ID)); err != nil {
+		return err
 	}
 	e.appendEvent(ctx, run.ID, "", "run_started", "system", "engine", map[string]any{
 		"attempt": run.AttemptCount,
@@ -379,8 +394,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
 		}
 		run.CurrentStep = "spec"
-		if err := e.store.UpdateRun(ctx, *run); err != nil {
-			return fmt.Errorf("statemachine: update run current_step=spec: %w", err)
+		if err := e.persistRun(ctx, run, activeStep, cleanupOnce, "update run current_step=spec"); err != nil {
+			return err
 		}
 
 		plannerPlugin := resolvePluginName(e.cfg.Crew.Planner.Plugin, "planner")
@@ -397,8 +412,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			StartedAt: time.Now().UTC(),
 		}
 		activeStep = &specStep
-		if err := e.store.SaveStep(ctx, specStep); err != nil {
-			return fmt.Errorf("statemachine: save running spec step: %w", err)
+		if err := e.persistStep(ctx, run, specStep, activeStep, cleanupOnce, "save running spec step"); err != nil {
+			return err
 		}
 
 		planRes, err := e.runAgentStep(ctx, run, &specStep, workspaceDir, plannerPlugin, pluginhost.AgentRunParams{
@@ -445,14 +460,16 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 				Summary:   planRes.Summary,
 				Questions: planRes.Questions,
 			})
-			_ = e.store.SaveStep(ctx, specStep)
+			if err := e.persistStep(ctx, run, specStep, activeStep, cleanupOnce, "save waiting_human spec step"); err != nil {
+				return err
+			}
 			activeStep = nil
 
 			cleanupOnce()
 
 			run.Status = "waiting_human"
-			if err := e.store.UpdateRun(ctx, *run); err != nil {
-				return fmt.Errorf("statemachine: mark run waiting_human: %w", err)
+			if err := e.persistRun(ctx, run, activeStep, cleanupOnce, "mark run waiting_human"); err != nil {
+				return err
 			}
 			e.appendEvent(ctx, run.ID, specStep.ID, "waiting_human", "agent", plannerPlugin, map[string]any{
 				"questions": planRes.Questions,
@@ -500,7 +517,9 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 				Summary:     planRes.Summary,
 				ChildIssues: createdNums,
 			})
-			_ = e.store.SaveStep(ctx, specStep)
+			if err := e.persistStep(ctx, run, specStep, activeStep, cleanupOnce, "save split spec step"); err != nil {
+				return err
+			}
 			activeStep = nil
 
 			cleanupOnce()
@@ -508,8 +527,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			doneAt := time.Now().UTC()
 			run.Status = "done"
 			run.FinishedAt = &doneAt
-			if err := e.store.UpdateRun(ctx, *run); err != nil {
-				return fmt.Errorf("statemachine: mark split parent run done: %w", err)
+			if err := e.persistRun(ctx, run, activeStep, cleanupOnce, "mark split parent run done"); err != nil {
+				return err
 			}
 			e.appendEvent(ctx, run.ID, specStep.ID, "issue_split", "agent", plannerPlugin, map[string]any{
 				"child_issues": createdNums,
@@ -534,7 +553,9 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		if planRes.Status == "failed" || planRes.Status == "needs_human" {
 			specStep.Status = "failed"
 			specStep.SummaryJSON = mustJSON(stepSummary{Summary: planRes.Summary})
-			_ = e.store.SaveStep(ctx, specStep)
+			if err := e.persistStep(ctx, run, specStep, activeStep, cleanupOnce, "save failed spec step"); err != nil {
+				return err
+			}
 			e.emitHook(ctx, HookStepFinished, map[string]any{
 				"run_id":  run.ID,
 				"step":    "spec",
@@ -553,6 +574,9 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		if _, err := e.saveArtifact(ctx, run.ID, specStep.ID, "spec", "md", []byte(specMarkdown), map[string]any{
 			"summary": planRes.Summary,
 		}); err != nil {
+			if ctx.Err() != nil {
+				return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+			}
 			return fmt.Errorf("statemachine: save spec artifact: %w", err)
 		}
 
@@ -562,8 +586,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			RiskFlag:   planRes.RiskFlag,
 			RiskReason: planRes.RiskReason,
 		})
-		if err := e.store.SaveStep(ctx, specStep); err != nil {
-			return fmt.Errorf("statemachine: save completed spec step: %w", err)
+		if err := e.persistStep(ctx, run, specStep, activeStep, cleanupOnce, "save completed spec step"); err != nil {
+			return err
 		}
 		activeStep = nil
 		e.appendEvent(ctx, run.ID, specStep.ID, "step_finished", "agent", plannerPlugin, map[string]any{
@@ -615,12 +639,12 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			startTier = 0
 		}
 
-		var priorFailure string
+		priorFailure := ""
 		for tierIndex := startTier; tierIndex < len(tiers); tierIndex++ {
 			if tierIndex != run.CurrentTier {
 				run.CurrentTier = tierIndex
-				if err := e.store.UpdateRun(ctx, *run); err != nil {
-					return fmt.Errorf("statemachine: persist tier escalation %d: %w", tierIndex, err)
+				if err := e.persistRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("persist tier escalation %d", tierIndex)); err != nil {
+					return err
 				}
 				e.appendEvent(ctx, run.ID, "", "tier_escalated", "system", "engine", map[string]any{
 					"tier_index": tierIndex,
@@ -631,7 +655,16 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			coderHarness, coderModel := resolveRoleTier(e.cfg.Crew.Coder, tierIndex)
 			revHarness, revModel := resolveRoleTier(e.cfg.Crew.Reviewer, tierIndex)
 
-			for round := 1; round <= maxRounds; round++ {
+			startRound := 1
+			if tierIndex == startTier {
+				var restoredFailure string
+				startRound, restoredFailure = resumeRoundState(rctx.steps, tierIndex, maxRounds)
+				if priorFailure == "" && restoredFailure != "" {
+					priorFailure = restoredFailure
+				}
+			}
+
+			for round := startRound; round <= maxRounds; round++ {
 				if ctx.Err() != nil {
 					return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
 				}
@@ -642,8 +675,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 				// 2a. build (Coder)
 				if !skipBuild && !skipVerify {
 					run.CurrentStep = "build"
-					if err := e.store.UpdateRun(ctx, *run); err != nil {
-						return fmt.Errorf("statemachine: update run current_step=build: %w", err)
+					if err := e.persistRun(ctx, run, activeStep, cleanupOnce, "update run current_step=build"); err != nil {
+						return err
 					}
 
 					buildStep := store.Step{
@@ -658,8 +691,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						StartedAt: time.Now().UTC(),
 					}
 					activeStep = &buildStep
-					if err := e.store.SaveStep(ctx, buildStep); err != nil {
-						return fmt.Errorf("statemachine: save running build step: %w", err)
+					if err := e.persistStep(ctx, run, buildStep, activeStep, cleanupOnce, "save running build step"); err != nil {
+						return err
 					}
 
 					codeRes, err := e.runAgentStep(ctx, run, &buildStep, workspaceDir, coderPlugin, pluginhost.AgentRunParams{
@@ -681,11 +714,17 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						if ctx.Err() != nil {
 							return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
 						}
+						priorFailure = fmt.Sprintf("coder error (tier %d round %d): %v", tierIndex, round, err)
 						now := time.Now().UTC()
 						buildStep.Status = "failed"
 						buildStep.FinishedAt = &now
-						buildStep.SummaryJSON = mustJSON(stepSummary{Summary: err.Error()})
-						_ = e.store.SaveStep(ctx, buildStep)
+						buildStep.SummaryJSON = mustJSON(stepSummary{
+							Summary:       err.Error(),
+							FailureReason: priorFailure,
+						})
+						if pErr := e.persistStep(ctx, run, buildStep, activeStep, cleanupOnce, "save failed build step"); pErr != nil {
+							return pErr
+						}
 						activeStep = nil
 						e.emitHook(ctx, HookStepFinished, map[string]any{
 							"run_id":  run.ID,
@@ -695,7 +734,6 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 							"tier":    tierIndex,
 							"round":   round,
 						})
-						priorFailure = fmt.Sprintf("coder error (tier %d round %d): %v", tierIndex, round, err)
 						continue
 					}
 
@@ -711,13 +749,17 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 					}
 
 					if codeRes.Status == "failed" || codeRes.Status == "needs_human" {
+						priorFailure = fmt.Sprintf("coder failed: %s", codeRes.Summary)
 						buildStep.Status = "failed"
 						buildStep.SummaryJSON = mustJSON(stepSummary{
-							Summary:    codeRes.Summary,
-							RiskFlag:   codeRes.RiskFlag,
-							RiskReason: codeRes.RiskReason,
+							Summary:       codeRes.Summary,
+							FailureReason: priorFailure,
+							RiskFlag:      codeRes.RiskFlag,
+							RiskReason:    codeRes.RiskReason,
 						})
-						_ = e.store.SaveStep(ctx, buildStep)
+						if pErr := e.persistStep(ctx, run, buildStep, activeStep, cleanupOnce, "save failed build step"); pErr != nil {
+							return pErr
+						}
 						activeStep = nil
 						e.appendEvent(ctx, run.ID, buildStep.ID, "step_finished", "agent", coderPlugin, map[string]any{
 							"step":    "build",
@@ -734,7 +776,6 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 							"tier":    tierIndex,
 							"round":   round,
 						})
-						priorFailure = fmt.Sprintf("coder failed: %s", codeRes.Summary)
 						continue
 					}
 
@@ -744,8 +785,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						RiskFlag:   codeRes.RiskFlag,
 						RiskReason: codeRes.RiskReason,
 					})
-					if err := e.store.SaveStep(ctx, buildStep); err != nil {
-						return fmt.Errorf("statemachine: save completed build step: %w", err)
+					if err := e.persistStep(ctx, run, buildStep, activeStep, cleanupOnce, "save completed build step"); err != nil {
+						return err
 					}
 					activeStep = nil
 					e.appendEvent(ctx, run.ID, buildStep.ID, "step_finished", "agent", coderPlugin, map[string]any{
@@ -771,8 +812,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
 					}
 					run.CurrentStep = "verify"
-					if err := e.store.UpdateRun(ctx, *run); err != nil {
-						return fmt.Errorf("statemachine: update run current_step=verify: %w", err)
+					if err := e.persistRun(ctx, run, activeStep, cleanupOnce, "update run current_step=verify"); err != nil {
+						return err
 					}
 
 					verifyStep := store.Step{
@@ -785,8 +826,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						StartedAt: time.Now().UTC(),
 					}
 					activeStep = &verifyStep
-					if err := e.store.SaveStep(ctx, verifyStep); err != nil {
-						return fmt.Errorf("statemachine: save running verify step: %w", err)
+					if err := e.persistStep(ctx, run, verifyStep, activeStep, cleanupOnce, "save running verify step"); err != nil {
+						return err
 					}
 
 					verifyReport, verifyErr := e.sandbox.RunVerify(ctx, run.ID, workspaceDir, e.cfg.Verify)
@@ -807,12 +848,16 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 					verifyStep.FinishedAt = &now
 
 					if verifyErr != nil || !verifyReport.Passed {
+						priorFailure = formatVerifyFailure(verifyReport, verifyErr)
 						verifyStep.Status = "failed"
 						verifyStep.SummaryJSON = mustJSON(stepSummary{
 							Summary:       verifySummary,
+							FailureReason: priorFailure,
 							VerifySummary: verifySummary,
 						})
-						_ = e.store.SaveStep(ctx, verifyStep)
+						if pErr := e.persistStep(ctx, run, verifyStep, activeStep, cleanupOnce, "save failed verify step"); pErr != nil {
+							return pErr
+						}
 						activeStep = nil
 						e.appendEvent(ctx, run.ID, verifyStep.ID, "step_finished", "system", "verify", map[string]any{
 							"step":         "verify",
@@ -829,7 +874,6 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 							"tier":    tierIndex,
 							"round":   round,
 						})
-						priorFailure = formatVerifyFailure(verifyReport, verifyErr)
 						continue
 					}
 
@@ -838,8 +882,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						Summary:       verifySummary,
 						VerifySummary: verifySummary,
 					})
-					if err := e.store.SaveStep(ctx, verifyStep); err != nil {
-						return fmt.Errorf("statemachine: save completed verify step: %w", err)
+					if err := e.persistStep(ctx, run, verifyStep, activeStep, cleanupOnce, "save completed verify step"); err != nil {
+						return err
 					}
 					activeStep = nil
 					e.appendEvent(ctx, run.ID, verifyStep.ID, "step_finished", "system", "verify", map[string]any{
@@ -871,8 +915,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 				}
 
 				run.CurrentStep = "review"
-				if err := e.store.UpdateRun(ctx, *run); err != nil {
-					return fmt.Errorf("statemachine: update run current_step=review: %w", err)
+				if err := e.persistRun(ctx, run, activeStep, cleanupOnce, "update run current_step=review"); err != nil {
+					return err
 				}
 
 				reviewStep := store.Step{
@@ -887,8 +931,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 					StartedAt: time.Now().UTC(),
 				}
 				activeStep = &reviewStep
-				if err := e.store.SaveStep(ctx, reviewStep); err != nil {
-					return fmt.Errorf("statemachine: save running review step: %w", err)
+				if err := e.persistStep(ctx, run, reviewStep, activeStep, cleanupOnce, "save running review step"); err != nil {
+					return err
 				}
 
 				_, _ = e.saveArtifact(ctx, run.ID, reviewStep.ID, "diff", "patch", []byte(diffPatch), map[string]any{
@@ -918,11 +962,17 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 					if ctx.Err() != nil {
 						return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
 					}
+					priorFailure = fmt.Sprintf("reviewer error: %v", err)
 					now := time.Now().UTC()
 					reviewStep.Status = "failed"
 					reviewStep.FinishedAt = &now
-					reviewStep.SummaryJSON = mustJSON(stepSummary{Summary: err.Error()})
-					_ = e.store.SaveStep(ctx, reviewStep)
+					reviewStep.SummaryJSON = mustJSON(stepSummary{
+						Summary:       err.Error(),
+						FailureReason: priorFailure,
+					})
+					if pErr := e.persistStep(ctx, run, reviewStep, activeStep, cleanupOnce, "save failed review step"); pErr != nil {
+						return pErr
+					}
 					activeStep = nil
 					e.emitHook(ctx, HookStepFinished, map[string]any{
 						"run_id":  run.ID,
@@ -932,7 +982,6 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						"tier":    tierIndex,
 						"round":   round,
 					})
-					priorFailure = fmt.Sprintf("reviewer error: %v", err)
 					continue
 				}
 
@@ -951,15 +1000,19 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 				reviewStep.FinishedAt = &now
 
 				if len(revRes.BlockingFindings) > 0 || revRes.Status == "failed" || revRes.Status == "needs_human" {
+					priorFailure = formatReviewFailure(revRes)
 					reviewStep.Status = "failed"
 					reviewStep.SummaryJSON = mustJSON(stepSummary{
 						Summary:          revRes.Summary,
+						FailureReason:    priorFailure,
 						ReviewSummary:    revRes.Summary,
 						BlockingFindings: revRes.BlockingFindings,
 						RiskFlag:         revRes.RiskFlag,
 						RiskReason:       revRes.RiskReason,
 					})
-					_ = e.store.SaveStep(ctx, reviewStep)
+					if pErr := e.persistStep(ctx, run, reviewStep, activeStep, cleanupOnce, "save failed review step"); pErr != nil {
+						return pErr
+					}
 					activeStep = nil
 					e.appendEvent(ctx, run.ID, reviewStep.ID, "step_finished", "agent", reviewerPlugin, map[string]any{
 						"step":              "review",
@@ -976,7 +1029,6 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						"tier":    tierIndex,
 						"round":   round,
 					})
-					priorFailure = formatReviewFailure(revRes)
 					continue
 				}
 
@@ -991,8 +1043,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 					RiskFlag:      revRes.RiskFlag,
 					RiskReason:    revRes.RiskReason,
 				})
-				if err := e.store.SaveStep(ctx, reviewStep); err != nil {
-					return fmt.Errorf("statemachine: save completed review step: %w", err)
+				if err := e.persistStep(ctx, run, reviewStep, activeStep, cleanupOnce, "save completed review step"); err != nil {
+					return err
 				}
 				activeStep = nil
 				e.appendEvent(ctx, run.ID, reviewStep.ID, "step_finished", "agent", reviewerPlugin, map[string]any{
@@ -1033,8 +1085,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
 	}
 	run.CurrentStep = "release"
-	if err := e.store.UpdateRun(ctx, *run); err != nil {
-		return fmt.Errorf("statemachine: update run current_step=release: %w", err)
+	if err := e.persistRun(ctx, run, activeStep, cleanupOnce, "update run current_step=release"); err != nil {
+		return err
 	}
 
 	if len(changedFiles) == 0 && diffPatch == "" {
@@ -1069,19 +1121,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		StartedAt: time.Now().UTC(),
 	}
 	activeStep = &releaseStep
-	if err := e.store.SaveStep(ctx, releaseStep); err != nil {
-		return fmt.Errorf("statemachine: save running release step: %w", err)
-	}
-
-	riskJSON, _ := json.MarshalIndent(riskResult, "", "  ")
-	_, _ = e.saveArtifact(ctx, run.ID, releaseStep.ID, "risk_report", "json", riskJSON, map[string]any{
-		"level": riskResult.Level,
-	})
-
-	run.RiskLevel = riskResult.Level
-	run.RiskReasons = riskResult.Reasons
-	if err := e.store.UpdateRun(ctx, *run); err != nil {
-		return fmt.Errorf("statemachine: update run risk fields: %w", err)
+	if err := e.persistStep(ctx, run, releaseStep, activeStep, cleanupOnce, "save running release step"); err != nil {
+		return err
 	}
 
 	var releaseRes pluginhost.AgentRunResult
@@ -1109,6 +1150,35 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
 		}
 		return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("release plugin failed: %v", err))
+	}
+
+	// Honor release plugin failure/needs_human status before pushing or opening PR.
+	if relStatus := strings.ToLower(strings.TrimSpace(releaseRes.Status)); relStatus == "failed" || relStatus == "needs_human" {
+		return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("release plugin returned %s: %s", relStatus, releaseRes.Summary))
+	}
+
+	// Re-evaluate deterministic risk policy if the release plugin flagged additional risk.
+	if releaseRes.RiskFlag {
+		agentRiskFlag = true
+		agentRiskReason = combineReasons(agentRiskReason, releaseRes.RiskReason)
+		riskResult = risk.Evaluate(e.cfg.RiskPolicy, risk.EvalInput{
+			ChangedFiles:    changedFiles,
+			IssueLabels:     rctx.issueLabels,
+			LinesChanged:    linesChanged,
+			AgentRiskFlag:   agentRiskFlag,
+			AgentRiskReason: agentRiskReason,
+		})
+	}
+
+	riskJSON, _ := json.MarshalIndent(riskResult, "", "  ")
+	_, _ = e.saveArtifact(ctx, run.ID, releaseStep.ID, "risk_report", "json", riskJSON, map[string]any{
+		"level": riskResult.Level,
+	})
+
+	run.RiskLevel = riskResult.Level
+	run.RiskReasons = riskResult.Reasons
+	if err := e.persistRun(ctx, run, activeStep, cleanupOnce, "update run risk fields"); err != nil {
+		return err
 	}
 
 	prTitle := strings.TrimSpace(releaseRes.PRTitle)
@@ -1147,8 +1217,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 
 	run.PRNumber = prRes.PRNumber
 	run.PRURL = prRes.URL
-	if err := e.store.UpdateRun(ctx, *run); err != nil {
-		return fmt.Errorf("statemachine: persist opened PR info: %w", err)
+	if err := e.persistRun(ctx, run, activeStep, cleanupOnce, "persist opened PR info"); err != nil {
+		return err
 	}
 	e.appendEvent(ctx, run.ID, releaseStep.ID, "pr_opened", "plugin", e.githubPlugin, map[string]any{
 		"pr_number":  prRes.PRNumber,
@@ -1178,8 +1248,26 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			}
 			return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("merge PR #%d failed: %v", prRes.PRNumber, err))
 		}
-		run.Status = "merged"
-		run.FinishedAt = &finishedAt
+		if mergeRes.Merged {
+			run.Status = "merged"
+			run.FinishedAt = &finishedAt
+		} else {
+			if riskyLabel := strings.TrimSpace(e.cfg.Project.RiskyLabel); riskyLabel != "" {
+				if err := e.addLabels(ctx, prRes.PRNumber, []string{riskyLabel}); err != nil {
+					e.logger.Warn("failed to add risky label after unmerged PR", "run_id", run.ID, "pr_number", prRes.PRNumber, "error", err)
+				}
+			}
+			holdMsg := fmt.Sprintf("Factory attempted to auto-merge PR #%d, but GitHub reported `merged=false`; holding for human review and merge.", prRes.PRNumber)
+			if err := e.postComment(ctx, prRes.PRNumber, holdMsg); err != nil {
+				e.logger.Warn("failed to post unmerged hold comment", "run_id", run.ID, "pr_number", prRes.PRNumber, "error", err)
+			}
+			e.appendEvent(ctx, run.ID, releaseStep.ID, "auto_merge_incomplete", "plugin", e.githubPlugin, map[string]any{
+				"pr_number": prRes.PRNumber,
+				"merged":    false,
+			})
+			run.Status = "held_for_human"
+			run.FinishedAt = &finishedAt
+		}
 	} else {
 		if riskyLabel := strings.TrimSpace(e.cfg.Project.RiskyLabel); riskyLabel != "" {
 			if err := e.addLabels(ctx, prRes.PRNumber, []string{riskyLabel}); err != nil {
@@ -1194,6 +1282,9 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		run.FinishedAt = &finishedAt
 	}
 
+	finalizeCtx, finalizeCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer finalizeCancel()
+
 	releaseStep.Status = "completed"
 	releaseStep.FinishedAt = &finishedAt
 	releaseStep.SummaryJSON = mustJSON(stepSummary{
@@ -1201,34 +1292,34 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		PRNumber: prRes.PRNumber,
 		PRURL:    prRes.URL,
 	})
-	if err := e.store.SaveStep(ctx, releaseStep); err != nil {
+	if err := e.store.SaveStep(finalizeCtx, releaseStep); err != nil {
 		return fmt.Errorf("statemachine: save completed release step: %w", err)
 	}
 	activeStep = nil
 
-	if err := e.store.UpdateRun(ctx, *run); err != nil {
+	if err := e.store.UpdateRun(finalizeCtx, *run); err != nil {
 		return fmt.Errorf("statemachine: finalize run %s: %w", run.ID, err)
 	}
 
 	cleanupOnce()
 
-	e.appendEvent(ctx, run.ID, releaseStep.ID, "step_finished", "agent", releasePlugin, map[string]any{
+	e.appendEvent(finalizeCtx, run.ID, releaseStep.ID, "step_finished", "agent", releasePlugin, map[string]any{
 		"step":   "release",
 		"status": "completed",
 	})
-	e.appendEvent(ctx, run.ID, "", "run_finished", "system", "engine", map[string]any{
+	e.appendEvent(finalizeCtx, run.ID, "", "run_finished", "system", "engine", map[string]any{
 		"status":     run.Status,
 		"risk_level": run.RiskLevel,
 		"pr_number":  run.PRNumber,
 		"pr_url":     run.PRURL,
 	})
-	e.emitHook(ctx, HookStepFinished, map[string]any{
+	e.emitHook(finalizeCtx, HookStepFinished, map[string]any{
 		"run_id":  run.ID,
 		"step":    "release",
 		"step_id": releaseStep.ID,
 		"status":  "completed",
 	})
-	e.emitHook(ctx, HookRunFinished, map[string]any{
+	e.emitHook(finalizeCtx, HookRunFinished, map[string]any{
 		"run_id":       run.ID,
 		"issue_number": run.IssueNumber,
 		"status":       run.Status,
@@ -1599,6 +1690,26 @@ func resolveRoleTier(role config.RoleConfig, tierIndex int) (harnessName, model 
 	return harnessName, model
 }
 
+func (e *Engine) persistRun(ctx context.Context, run *store.Run, activeStep *store.Step, cleanupOnce func(), op string) error {
+	if err := e.store.UpdateRun(ctx, *run); err != nil {
+		if ctx.Err() != nil {
+			return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+		}
+		return fmt.Errorf("statemachine: %s: %w", op, err)
+	}
+	return nil
+}
+
+func (e *Engine) persistStep(ctx context.Context, run *store.Run, step store.Step, activeStep *store.Step, cleanupOnce func(), op string) error {
+	if err := e.store.SaveStep(ctx, step); err != nil {
+		if ctx.Err() != nil {
+			return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+		}
+		return fmt.Errorf("statemachine: %s: %w", op, err)
+	}
+	return nil
+}
+
 func hasUnresolvedCompletedStep(steps []store.Step, targetStep string, tierIndex, round int, laterSteps ...string) bool {
 	completed := false
 	for _, st := range steps {
@@ -1608,13 +1719,53 @@ func hasUnresolvedCompletedStep(steps []store.Step, targetStep string, tierIndex
 		if st.StepName == targetStep && st.Status == "completed" {
 			completed = true
 		}
-		for _, later := range laterSteps {
-			if st.StepName == later {
-				return false
+		// Only a failed later step invalidates a completed earlier step in the same (tier, round).
+		// A preempted later step leaves earlier completed checkpoints intact so resume skips them.
+		if st.Status == "failed" {
+			for _, later := range laterSteps {
+				if st.StepName == later {
+					return false
+				}
 			}
 		}
 	}
 	return completed
+}
+
+func resumeRoundState(steps []store.Step, tierIndex, maxRounds int) (startRound int, priorFailure string) {
+	failedRounds := make(map[int]bool)
+	for _, st := range steps {
+		if st.Status != "failed" {
+			continue
+		}
+		if st.StepName != "build" && st.StepName != "verify" && st.StepName != "review" {
+			continue
+		}
+		var sum stepSummary
+		_ = json.Unmarshal([]byte(st.SummaryJSON), &sum)
+		reason := strings.TrimSpace(sum.FailureReason)
+		if reason == "" && len(sum.BlockingFindings) > 0 {
+			reason = formatReviewFailure(pluginhost.AgentRunResult{
+				Summary:          sum.Summary,
+				BlockingFindings: sum.BlockingFindings,
+			})
+		}
+		if reason == "" {
+			reason = strings.TrimSpace(sum.Summary)
+		}
+		if st.TierIndex <= tierIndex && reason != "" {
+			priorFailure = reason
+		}
+		if st.TierIndex == tierIndex && st.Round >= 1 {
+			failedRounds[st.Round] = true
+		}
+	}
+
+	startRound = 1
+	for startRound <= maxRounds && failedRounds[startRound] {
+		startRound++
+	}
+	return startRound, priorFailure
 }
 
 func isTerminalStatus(status string) bool {

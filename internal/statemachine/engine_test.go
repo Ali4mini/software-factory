@@ -1192,3 +1192,486 @@ func TestEngine_AgentRiskFlagHoldsForHuman(t *testing.T) {
 		t.Fatal("merge_pr must NOT be called when reviewer flags risk")
 	}
 }
+
+func TestEngine_PreemptionDuringVerifyResumesAtVerifySkippingBuild(t *testing.T) {
+	st := openTestStore(t)
+	cfg := testConfig()
+	artDir := t.TempDir()
+
+	runCtx1, cancel1 := context.WithCancelCause(context.Background())
+	verifyAttempt := 0
+
+	sb := &fakeSandboxRunner{
+		wsBase: t.TempDir(),
+		onRunVerify: func(ctx context.Context, _, _ string, verify config.VerifyConfig, _ int) (sandbox.VerifyReport, error) {
+			verifyAttempt++
+			if verifyAttempt == 1 {
+				cancel1(fmt.Errorf("%w: host load spike during verify", ErrPreempted))
+				return sandbox.VerifyReport{}, ctx.Err()
+			}
+			return sandbox.VerifyReport{
+				Passed: true,
+				Checks: []sandbox.CheckResult{{Name: "test", Command: verify.Test, Passed: true}},
+			}, nil
+		},
+	}
+
+	plannerCalls := 0
+	coderCalls := 0
+	plugins := &fakePluginCaller{
+		handler: func(pluginName, method string, params map[string]any) (any, error) {
+			switch pluginName {
+			case "planner":
+				if params["mode"] == "prepare" {
+					plannerCalls++
+					return pluginhost.AgentRunResult{Status: "done", Prompt: "plan"}, nil
+				}
+				return pluginhost.AgentRunResult{Status: "done", Summary: "spec ready", SpecMarkdown: "# Spec"}, nil
+			case "coder":
+				if params["mode"] == "prepare" {
+					coderCalls++
+					return pluginhost.AgentRunResult{Status: "done", Prompt: "code"}, nil
+				}
+				return pluginhost.AgentRunResult{Status: "done", Summary: "coded"}, nil
+			case "reviewer":
+				if params["mode"] == "prepare" {
+					return pluginhost.AgentRunResult{Status: "done", Prompt: "review"}, nil
+				}
+				return pluginhost.AgentRunResult{Status: "done", Summary: "approved"}, nil
+			case "release":
+				return pluginhost.AgentRunResult{
+					Status:          "done",
+					PRTitle:         "Resume at verify (#81)",
+					PRBody:          "Closes #81",
+					ShouldAutoMerge: true,
+				}, nil
+			case "github":
+				switch method {
+				case MethodGitHubOpenPR:
+					return OpenPRResult{PRNumber: 811, URL: "https://github.com/acme/demo/pull/811"}, nil
+				case MethodGitHubMergePR:
+					return MergePRResult{Merged: true, SHA: "v123"}, nil
+				}
+			}
+			return nil, fmt.Errorf("unexpected call %s.%s", pluginName, method)
+		},
+	}
+
+	seedRun(t, st, store.Run{
+		ID:          "run-preempt-verify",
+		IssueNumber: 81,
+		IssueTitle:  "Resume at verify",
+		IssueURL:    "https://github.com/acme/demo/issues/81",
+		Branch:      "factory/issue-81",
+		Status:      "queued",
+		CurrentStep: "spec",
+	})
+
+	eng := NewEngine(EngineDeps{
+		Config:      cfg,
+		Store:       st,
+		Sandbox:     sb,
+		Plugins:     plugins,
+		Harnesses:   harness.NewDefaultRegistry(),
+		ArtifactDir: artDir,
+	})
+
+	// First execution: spec completes, build completes, verify is preempted.
+	err := eng.ExecuteRun(runCtx1, "run-preempt-verify")
+	if err == nil || !strings.Contains(err.Error(), ErrPreempted.Error()) {
+		t.Fatalf("first ExecuteRun error = %v, want ErrPreempted", err)
+	}
+	if plannerCalls != 1 || coderCalls != 1 {
+		t.Fatalf("after first run: plannerCalls=%d coderCalls=%d, want 1, 1", plannerCalls, coderCalls)
+	}
+
+	// Second execution: must skip BOTH completed spec AND completed build, resuming directly at verify.
+	if err := eng.ExecuteRun(context.Background(), "run-preempt-verify"); err != nil {
+		t.Fatalf("resumed ExecuteRun error = %v", err)
+	}
+	if plannerCalls != 1 {
+		t.Fatalf("plannerCalls after resume = %d, want 1 (spec must be skipped)", plannerCalls)
+	}
+	if coderCalls != 1 {
+		t.Fatalf("coderCalls after resume = %d, want 1 (completed build must be skipped despite preempted verify)", coderCalls)
+	}
+	got, err := st.GetRun(context.Background(), "run-preempt-verify")
+	if err != nil {
+		t.Fatalf("GetRun error = %v", err)
+	}
+	if got.Status != "merged" {
+		t.Fatalf("final status = %q, want merged", got.Status)
+	}
+}
+
+func TestEngine_PreemptionDuringRound2SkipsFailedRound1AndEnforcesBudget(t *testing.T) {
+	st := openTestStore(t)
+	cfg := testConfig()
+	cfg.Crew.MaxRoundsPerTier = 2
+	artDir := t.TempDir()
+
+	runCtx1, cancel1 := context.WithCancelCause(context.Background())
+
+	type coderAttempt struct {
+		model        string
+		round        int
+		priorFailure string
+	}
+	var attempts []coderAttempt
+	preemptedOnce := false
+
+	sb := &fakeSandboxRunner{
+		wsBase: t.TempDir(),
+		onRunInSandbox: func(ctx context.Context, _ sandbox.ExecRequest, callIndex int) (sandbox.ExecResult, error) {
+			// Call 1 = spec, Call 2 = tier0 round1 build, Call 3 = tier0 round2 build (preempt here!).
+			if !preemptedOnce && callIndex == 3 {
+				preemptedOnce = true
+				cancel1(fmt.Errorf("%w: CI job started during round 2", ErrPreempted))
+				return sandbox.ExecResult{}, ctx.Err()
+			}
+			return sandbox.ExecResult{
+				ExitCode: 0,
+				Stdout:   `{"result":"ok","usage":{"input_tokens":50,"output_tokens":20}}`,
+			}, nil
+		},
+		onRunVerify: func(_ context.Context, _, _ string, verify config.VerifyConfig, callIndex int) (sandbox.VerifyReport, error) {
+			return sandbox.VerifyReport{
+				Passed:      false,
+				FailedCheck: "test",
+				Checks: []sandbox.CheckResult{
+					{Name: "test", Command: verify.Test, Passed: false, ExitCode: 1, Output: fmt.Sprintf("FAIL: round %d broken", callIndex)},
+				},
+			}, nil
+		},
+	}
+
+	plugins := &fakePluginCaller{
+		handler: func(pluginName, method string, params map[string]any) (any, error) {
+			switch pluginName {
+			case "planner":
+				if params["mode"] == "prepare" {
+					return pluginhost.AgentRunResult{Status: "done", Prompt: "plan"}, nil
+				}
+				return pluginhost.AgentRunResult{Status: "done", Summary: "spec", SpecMarkdown: "# Spec"}, nil
+			case "coder":
+				if params["mode"] == "prepare" {
+					model, _ := params["model"].(string)
+					roundF, _ := params["round"].(float64)
+					pf, _ := params["prior_failure"].(string)
+					attempts = append(attempts, coderAttempt{
+						model:        model,
+						round:        int(roundF),
+						priorFailure: pf,
+					})
+					return pluginhost.AgentRunResult{Status: "done", Prompt: "code"}, nil
+				}
+				return pluginhost.AgentRunResult{Status: "done", Summary: "attempted fix"}, nil
+			case "github":
+				if method == pluginhost.MethodSinkPostComment {
+					return PostCommentResult{CommentID: 44}, nil
+				}
+			}
+			return nil, fmt.Errorf("unexpected call %s.%s", pluginName, method)
+		},
+	}
+
+	seedRun(t, st, store.Run{
+		ID:          "run-preempt-r2",
+		IssueNumber: 82,
+		IssueTitle:  "Round 2 preemption budget check",
+		IssueURL:    "https://github.com/acme/demo/issues/82",
+		Branch:      "factory/issue-82",
+		Status:      "queued",
+		CurrentStep: "spec",
+	})
+
+	eng := NewEngine(EngineDeps{
+		Config:      cfg,
+		Store:       st,
+		Sandbox:     sb,
+		Plugins:     plugins,
+		Harnesses:   harness.NewDefaultRegistry(),
+		ArtifactDir: artDir,
+	})
+
+	// Run 1: tier 0 round 1 fails verify; tier 0 round 2 build gets preempted.
+	if err := eng.ExecuteRun(runCtx1, "run-preempt-r2"); err == nil || !strings.Contains(err.Error(), ErrPreempted.Error()) {
+		t.Fatalf("first ExecuteRun error = %v, want ErrPreempted", err)
+	}
+	if len(attempts) != 2 || attempts[0].round != 1 || attempts[1].round != 2 {
+		t.Fatalf("attempts before resume = %+v, want rounds [1, 2]", attempts)
+	}
+
+	// Run 2 (resume): MUST skip already-failed round 1, resume at round 2 with round 1's priorFailure,
+	// fail round 2, then escalate to tier 1 (rounds 1 & 2) and stop cleanly with status="failed".
+	if err := eng.ExecuteRun(context.Background(), "run-preempt-r2"); err != nil {
+		t.Fatalf("resumed ExecuteRun error = %v", err)
+	}
+
+	// Resumed attempts should be: tier0 round 2 (retrying preempted round 2), tier1 round 1, tier1 round 2.
+	resumed := attempts[2:]
+	if len(resumed) != 3 {
+		t.Fatalf("resumed attempts = %+v, want 3 (tier0 r2, tier1 r1, tier1 r2)", resumed)
+	}
+	if resumed[0].model != "claude-sonnet-4-6" || resumed[0].round != 2 {
+		t.Fatalf("first resumed attempt = %+v, want tier0 round 2", resumed[0])
+	}
+	if !strings.Contains(resumed[0].priorFailure, "FAIL: round 1 broken") {
+		t.Fatalf("resumed round 2 priorFailure = %q, want round 1 verify failure restored", resumed[0].priorFailure)
+	}
+	if resumed[1].model != "claude-opus-4-6" || resumed[1].round != 1 || resumed[2].model != "claude-opus-4-6" || resumed[2].round != 2 {
+		t.Fatalf("tier 1 attempts = %+v, want opus rounds 1 and 2", resumed[1:])
+	}
+
+	got, err := st.GetRun(context.Background(), "run-preempt-r2")
+	if err != nil {
+		t.Fatalf("GetRun error = %v", err)
+	}
+	if got.Status != "failed" || got.CurrentTier != 1 {
+		t.Fatalf("final run = (status=%q, tier=%d), want (failed, 1)", got.Status, got.CurrentTier)
+	}
+}
+
+func TestEngine_ReleasePluginStatusAndRiskFlagHonored(t *testing.T) {
+	t.Run("release failed stops before push and PR", func(t *testing.T) {
+		ctx := context.Background()
+		st := openTestStore(t)
+		cfg := testConfig()
+		sb := &fakeSandboxRunner{wsBase: t.TempDir()}
+
+		plugins := &fakePluginCaller{
+			handler: func(pluginName, method string, params map[string]any) (any, error) {
+				switch pluginName {
+				case "planner":
+					if params["mode"] == "prepare" {
+						return pluginhost.AgentRunResult{Status: "done", Prompt: "plan"}, nil
+					}
+					return pluginhost.AgentRunResult{Status: "done", SpecMarkdown: "# Spec"}, nil
+				case "coder":
+					if params["mode"] == "prepare" {
+						return pluginhost.AgentRunResult{Status: "done", Prompt: "code"}, nil
+					}
+					return pluginhost.AgentRunResult{Status: "done", Summary: "coded"}, nil
+				case "reviewer":
+					if params["mode"] == "prepare" {
+						return pluginhost.AgentRunResult{Status: "done", Prompt: "review"}, nil
+					}
+					return pluginhost.AgentRunResult{Status: "done", Summary: "ok"}, nil
+				case "release":
+					return pluginhost.AgentRunResult{
+						Status:  "failed",
+						Summary: "missing required changelog entry",
+					}, nil
+				case "github":
+					if method == pluginhost.MethodSinkPostComment {
+						return PostCommentResult{CommentID: 1}, nil
+					}
+				}
+				return nil, fmt.Errorf("unexpected call %s.%s", pluginName, method)
+			},
+		}
+
+		seedRun(t, st, store.Run{
+			ID: "run-rel-fail", IssueNumber: 83, IssueTitle: "Release fail",
+			IssueURL: "https://github.com/acme/demo/issues/83", Branch: "factory/issue-83",
+			Status: "queued", CurrentStep: "spec",
+		})
+		eng := NewEngine(EngineDeps{Config: cfg, Store: st, Sandbox: sb, Plugins: plugins, ArtifactDir: t.TempDir()})
+		if err := eng.ExecuteRun(ctx, "run-rel-fail"); err != nil {
+			t.Fatalf("ExecuteRun error = %v", err)
+		}
+		got, _ := st.GetRun(ctx, "run-rel-fail")
+		if got.Status != "failed" {
+			t.Fatalf("status = %q, want failed", got.Status)
+		}
+		if len(sb.pushCalls) != 0 {
+			t.Fatalf("PushBranch must NOT be called on release failure, got %v", sb.pushCalls)
+		}
+		if len(plugins.callsFor("github", MethodGitHubOpenPR)) != 0 || len(plugins.callsFor("github", MethodGitHubMergePR)) != 0 {
+			t.Fatal("open_pr/merge_pr must NOT be called when release fails")
+		}
+	})
+
+	t.Run("release risk_flag escalates to high and holds for human", func(t *testing.T) {
+		ctx := context.Background()
+		st := openTestStore(t)
+		cfg := testConfig()
+		sb := &fakeSandboxRunner{wsBase: t.TempDir()}
+
+		plugins := &fakePluginCaller{
+			handler: func(pluginName, method string, params map[string]any) (any, error) {
+				switch pluginName {
+				case "planner":
+					if params["mode"] == "prepare" {
+						return pluginhost.AgentRunResult{Status: "done", Prompt: "plan"}, nil
+					}
+					return pluginhost.AgentRunResult{Status: "done", SpecMarkdown: "# Spec"}, nil
+				case "coder":
+					if params["mode"] == "prepare" {
+						return pluginhost.AgentRunResult{Status: "done", Prompt: "code"}, nil
+					}
+					return pluginhost.AgentRunResult{Status: "done", Summary: "coded"}, nil
+				case "reviewer":
+					if params["mode"] == "prepare" {
+						return pluginhost.AgentRunResult{Status: "done", Prompt: "review"}, nil
+					}
+					return pluginhost.AgentRunResult{Status: "done", Summary: "ok"}, nil
+				case "release":
+					return pluginhost.AgentRunResult{
+						Status:     "done",
+						PRTitle:    "Flagged by release (#84)",
+						PRBody:     "Closes #84",
+						RiskFlag:   true,
+						RiskReason: "release gate flagged external API contract change",
+					}, nil
+				case "github":
+					switch method {
+					case MethodGitHubOpenPR:
+						return OpenPRResult{PRNumber: 840, URL: "https://github.com/acme/demo/pull/840"}, nil
+					case MethodGitHubAddLabel:
+						return AddLabelResult{OK: true}, nil
+					case pluginhost.MethodSinkPostComment:
+						return PostCommentResult{CommentID: 2}, nil
+					case MethodGitHubMergePR:
+						return nil, fmt.Errorf("merge_pr must NOT be called when release flags risk")
+					}
+				}
+				return nil, fmt.Errorf("unexpected call %s.%s", pluginName, method)
+			},
+		}
+
+		seedRun(t, st, store.Run{
+			ID: "run-rel-risk", IssueNumber: 84, IssueTitle: "Release risk flag",
+			IssueURL: "https://github.com/acme/demo/issues/84", Branch: "factory/issue-84",
+			Status: "queued", CurrentStep: "spec",
+		})
+		eng := NewEngine(EngineDeps{Config: cfg, Store: st, Sandbox: sb, Plugins: plugins, ArtifactDir: t.TempDir()})
+		if err := eng.ExecuteRun(ctx, "run-rel-risk"); err != nil {
+			t.Fatalf("ExecuteRun error = %v", err)
+		}
+		got, _ := st.GetRun(ctx, "run-rel-risk")
+		if got.Status != "held_for_human" || got.RiskLevel != "high" {
+			t.Fatalf("run = (status=%q, risk=%q), want (held_for_human, high)", got.Status, got.RiskLevel)
+		}
+		if len(plugins.callsFor("github", MethodGitHubMergePR)) != 0 {
+			t.Fatal("merge_pr must NOT be called when release flags risk")
+		}
+	})
+}
+
+func TestEngine_UnmergedPRHoldsForHumanInsteadOfMarkingMerged(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	cfg := testConfig()
+	sb := &fakeSandboxRunner{wsBase: t.TempDir()}
+
+	plugins := &fakePluginCaller{
+		handler: func(pluginName, method string, params map[string]any) (any, error) {
+			switch pluginName {
+			case "planner":
+				if params["mode"] == "prepare" {
+					return pluginhost.AgentRunResult{Status: "done", Prompt: "plan"}, nil
+				}
+				return pluginhost.AgentRunResult{Status: "done", SpecMarkdown: "# Spec"}, nil
+			case "coder":
+				if params["mode"] == "prepare" {
+					return pluginhost.AgentRunResult{Status: "done", Prompt: "code"}, nil
+				}
+				return pluginhost.AgentRunResult{Status: "done", Summary: "coded"}, nil
+			case "reviewer":
+				if params["mode"] == "prepare" {
+					return pluginhost.AgentRunResult{Status: "done", Prompt: "review"}, nil
+				}
+				return pluginhost.AgentRunResult{Status: "done", Summary: "ok"}, nil
+			case "release":
+				return pluginhost.AgentRunResult{
+					Status:          "done",
+					PRTitle:         "Unmerged PR (#85)",
+					PRBody:          "Closes #85",
+					ShouldAutoMerge: true,
+				}, nil
+			case "github":
+				switch method {
+				case MethodGitHubOpenPR:
+					return OpenPRResult{PRNumber: 850, URL: "https://github.com/acme/demo/pull/850"}, nil
+				case MethodGitHubMergePR:
+					return MergePRResult{Merged: false, SHA: ""}, nil
+				case MethodGitHubAddLabel:
+					return AddLabelResult{OK: true}, nil
+				case pluginhost.MethodSinkPostComment:
+					return PostCommentResult{CommentID: 3}, nil
+				}
+			}
+			return nil, fmt.Errorf("unexpected call %s.%s", pluginName, method)
+		},
+	}
+
+	seedRun(t, st, store.Run{
+		ID: "run-unmerged", IssueNumber: 85, IssueTitle: "Unmerged PR",
+		IssueURL: "https://github.com/acme/demo/issues/85", Branch: "factory/issue-85",
+		Status: "queued", CurrentStep: "spec",
+	})
+	eng := NewEngine(EngineDeps{Config: cfg, Store: st, Sandbox: sb, Plugins: plugins, ArtifactDir: t.TempDir()})
+	if err := eng.ExecuteRun(ctx, "run-unmerged"); err != nil {
+		t.Fatalf("ExecuteRun error = %v", err)
+	}
+	got, _ := st.GetRun(ctx, "run-unmerged")
+	if got.Status != "held_for_human" {
+		t.Fatalf("status = %q, want held_for_human when merge_pr returns merged=false", got.Status)
+	}
+	if len(plugins.callsFor("github", MethodGitHubAddLabel)) != 1 {
+		t.Fatalf("expected risky_label added when auto-merge returns merged=false")
+	}
+	if len(plugins.callsFor("github", pluginhost.MethodSinkPostComment)) != 1 {
+		t.Fatalf("expected hold comment posted when auto-merge returns merged=false")
+	}
+}
+
+func TestEngine_ContextCancelDuringStepPersistenceTransitionsCleanly(t *testing.T) {
+	st := openTestStore(t)
+	cfg := testConfig()
+	sb := &fakeSandboxRunner{wsBase: t.TempDir()}
+
+	runCtx, cancelCause := context.WithCancelCause(context.Background())
+
+	plugins := &fakePluginCaller{
+		handler: func(pluginName, method string, params map[string]any) (any, error) {
+			switch pluginName {
+			case "planner":
+				if params["mode"] == "prepare" {
+					return pluginhost.AgentRunResult{Status: "done", Prompt: "plan"}, nil
+				}
+				return pluginhost.AgentRunResult{Status: "done", SpecMarkdown: "# Spec"}, nil
+			case "coder":
+				if params["mode"] == "prepare" {
+					return pluginhost.AgentRunResult{Status: "done", Prompt: "code"}, nil
+				}
+				// Cancel ctx right before Engine persists the completed build step to SQLite!
+				cancelCause(fmt.Errorf("%w: preempted during step save", ErrPreempted))
+				return pluginhost.AgentRunResult{Status: "done", Summary: "coded"}, nil
+			}
+			return nil, fmt.Errorf("unexpected call %s.%s", pluginName, method)
+		},
+	}
+
+	seedRun(t, st, store.Run{
+		ID: "run-persist-cancel", IssueNumber: 86, IssueTitle: "Cancel during SQLite write",
+		IssueURL: "https://github.com/acme/demo/issues/86", Branch: "factory/issue-86",
+		Status: "queued", CurrentStep: "spec",
+	})
+	eng := NewEngine(EngineDeps{Config: cfg, Store: st, Sandbox: sb, Plugins: plugins, ArtifactDir: t.TempDir()})
+	err := eng.ExecuteRun(runCtx, "run-persist-cancel")
+	if err == nil || !strings.Contains(err.Error(), ErrPreempted.Error()) {
+		t.Fatalf("ExecuteRun error = %v, want ErrPreempted (not raw context.Canceled)", err)
+	}
+	got, err := st.GetRun(context.Background(), "run-persist-cancel")
+	if err != nil {
+		t.Fatalf("GetRun error = %v", err)
+	}
+	if got.Status != "preempted" {
+		t.Fatalf("run.Status = %q, want preempted (must not strand in running)", got.Status)
+	}
+	if sb.cleanupCount() != 1 {
+		t.Fatalf("cleanupCount = %d, want 1", sb.cleanupCount())
+	}
+}
