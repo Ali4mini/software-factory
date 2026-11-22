@@ -4,14 +4,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"text/template"
+	"time"
 
 	"github.com/Ali4mini/software-factory/internal/api"
 	"github.com/Ali4mini/software-factory/internal/config"
@@ -397,5 +402,83 @@ func TestDeployComposeTemplateRendersValidYAML(t *testing.T) {
 				t.Fatalf("expected services.core in rendered compose YAML")
 			}
 		})
+	}
+}
+
+func TestServeLifecycle_ReturnsBindErrorDeterministically(t *testing.T) {
+	// Occupy an ephemeral localhost port so httpSrv.ListenAndServe fails with bind error.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen occupied port: %v", err)
+	}
+	defer ln.Close()
+	occupiedAddr := ln.Addr().String()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// Run repeatedly to catch any non-deterministic select race between httpErrCh and runCtx.Done().
+	for i := 0; i < 30; i++ {
+		var schedStopped, pollerStopped atomic.Bool
+		httpSrv := &http.Server{
+			Addr:              occupiedAddr,
+			Handler:           http.NewServeMux(),
+			ReadHeaderTimeout: time.Second,
+		}
+
+		err := serveLifecycle(
+			context.Background(),
+			httpSrv,
+			func(ctx context.Context) error {
+				<-ctx.Done()
+				schedStopped.Store(true)
+				return nil
+			},
+			func(ctx context.Context) {
+				<-ctx.Done()
+				pollerStopped.Store(true)
+			},
+			logger,
+		)
+		if err == nil {
+			t.Fatalf("iteration %d: expected bind error from serveLifecycle, got nil", i)
+		}
+		if !strings.Contains(err.Error(), "http server:") {
+			t.Fatalf("iteration %d: expected wrapped http server error, got %v", i, err)
+		}
+		if !schedStopped.Load() || !pollerStopped.Load() {
+			t.Fatalf("iteration %d: expected scheduler and poller to stop cleanly", i)
+		}
+	}
+}
+
+func TestServeLifecycle_GracefulShutdownReturnsNil(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx, cancel := context.WithCancel(context.Background())
+
+	httpSrv := &http.Server{
+		Addr:              "127.0.0.1:0",
+		Handler:           http.NewServeMux(),
+		ReadHeaderTimeout: time.Second,
+	}
+
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+	}()
+
+	err := serveLifecycle(
+		ctx,
+		httpSrv,
+		func(ctx context.Context) error {
+			<-ctx.Done()
+			return nil
+		},
+		func(ctx context.Context) {
+			<-ctx.Done()
+		},
+		logger,
+	)
+	if err != nil {
+		t.Fatalf("expected nil on graceful shutdown, got %v", err)
 	}
 }

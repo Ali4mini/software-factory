@@ -243,48 +243,64 @@ func runServe(args []string, stderr io.Writer) error {
 	sigCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
 
-	runCtx, cancelRun := context.WithCancel(sigCtx)
+	logger.Info("factory core serving HTTP API",
+		"project", cfg.Project.Name,
+		"repo", cfg.Project.Repo,
+		"bind", *bindAddr,
+		"poll_interval", poller.interval.String(),
+		"version", Version,
+	)
+
+	return serveLifecycle(sigCtx, httpSrv, scheduler.Start, poller.Run, logger)
+}
+
+func serveLifecycle(
+	ctx context.Context,
+	httpSrv *http.Server,
+	startScheduler func(context.Context) error,
+	runPoller func(context.Context),
+	logger *slog.Logger,
+) error {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
 
+	schedErrCh := make(chan error, 1)
 	go func() {
 		defer wg.Done()
-		if err := scheduler.Start(runCtx); err != nil {
+		if err := startScheduler(runCtx); err != nil {
 			logger.Error("scheduler exited with error", "error", err)
+			schedErrCh <- err
 			cancelRun()
 		}
 	}()
 
 	go func() {
 		defer wg.Done()
-		poller.Run(runCtx)
+		runPoller(runCtx)
 	}()
 
 	httpErrCh := make(chan error, 1)
 	go func() {
-		logger.Info("factory core serving HTTP API",
-			"project", cfg.Project.Name,
-			"repo", cfg.Project.Repo,
-			"bind", *bindAddr,
-			"poll_interval", poller.interval.String(),
-			"version", Version,
-		)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			httpErrCh <- err
-			cancelRun()
 		}
 		close(httpErrCh)
 	}()
 
 	var serveErr error
 	select {
-	case <-runCtx.Done():
 	case err := <-httpErrCh:
 		if err != nil {
 			serveErr = fmt.Errorf("http server: %w", err)
 		}
+	case <-runCtx.Done():
 	}
 
 	logger.Info("shutting down factory core")
@@ -294,8 +310,24 @@ func runServe(args []string, stderr io.Writer) error {
 	}
 	shutdownCancel()
 
+	// Wait for ListenAndServe goroutine to exit and ensure any concurrent bind/listen error is never swallowed.
+	if err := <-httpErrCh; err != nil && serveErr == nil {
+		serveErr = fmt.Errorf("http server: %w", err)
+	}
+
 	cancelRun()
 	wg.Wait()
+
+	if serveErr == nil {
+		select {
+		case err := <-schedErrCh:
+			if err != nil {
+				serveErr = fmt.Errorf("scheduler: %w", err)
+			}
+		default:
+		}
+	}
+
 	return serveErr
 }
 
