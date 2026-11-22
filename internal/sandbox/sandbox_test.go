@@ -1,0 +1,681 @@
+package sandbox
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Ali4mini/software-factory/internal/config"
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/pkg/stdcopy"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+)
+
+type fakeContainerCall struct {
+	Config     *container.Config
+	HostConfig *container.HostConfig
+	Name       string
+	ID         string
+}
+
+type fakeDockerAPI struct {
+	mu sync.Mutex
+
+	createCalls []fakeContainerCall
+	startCalls  []string
+	removeCalls []struct {
+		ID      string
+		Options container.RemoveOptions
+	}
+	listCalls []container.ListOptions
+
+	nextID         int
+	startErr       error
+	waitDelay      time.Duration
+	exitCodes      []int64
+	stdoutByCall   []string
+	stderrByCall   []string
+	listContainers []container.Summary
+}
+
+func (f *fakeDockerAPI) ContainerCreate(_ context.Context, cfg *container.Config, hostCfg *container.HostConfig, _ *network.NetworkingConfig, _ *ocispec.Platform, containerName string) (container.CreateResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.nextID++
+	id := "ctr-" + string(rune('0'+f.nextID))
+	f.createCalls = append(f.createCalls, fakeContainerCall{
+		Config:     cfg,
+		HostConfig: hostCfg,
+		Name:       containerName,
+		ID:         id,
+	})
+	return container.CreateResponse{ID: id}, nil
+}
+
+func (f *fakeDockerAPI) ContainerStart(_ context.Context, containerID string, _ container.StartOptions) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.startCalls = append(f.startCalls, containerID)
+	if f.startErr != nil {
+		return f.startErr
+	}
+	return nil
+}
+
+func (f *fakeDockerAPI) ContainerWait(ctx context.Context, _ string, _ container.WaitCondition) (<-chan container.WaitResponse, <-chan error) {
+	statusCh := make(chan container.WaitResponse, 1)
+	errCh := make(chan error, 1)
+
+	f.mu.Lock()
+	idx := len(f.startCalls) - 1
+	delay := f.waitDelay
+	var code int64
+	if idx >= 0 && idx < len(f.exitCodes) {
+		code = f.exitCodes[idx]
+	}
+	f.mu.Unlock()
+
+	go func() {
+		if delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+				errCh <- ctx.Err()
+				return
+			}
+		}
+		statusCh <- container.WaitResponse{StatusCode: code}
+	}()
+	return statusCh, errCh
+}
+
+func (f *fakeDockerAPI) ContainerLogs(_ context.Context, _ string, _ container.LogsOptions) (io.ReadCloser, error) {
+	f.mu.Lock()
+	idx := len(f.startCalls) - 1
+	var outStr, errStr string
+	if idx >= 0 && idx < len(f.stdoutByCall) {
+		outStr = f.stdoutByCall[idx]
+	}
+	if idx >= 0 && idx < len(f.stderrByCall) {
+		errStr = f.stderrByCall[idx]
+	}
+	f.mu.Unlock()
+
+	var buf bytes.Buffer
+	if outStr != "" {
+		w := stdcopy.NewStdWriter(&buf, stdcopy.Stdout)
+		_, _ = io.WriteString(w, outStr)
+	}
+	if errStr != "" {
+		w := stdcopy.NewStdWriter(&buf, stdcopy.Stderr)
+		_, _ = io.WriteString(w, errStr)
+	}
+	return io.NopCloser(&buf), nil
+}
+
+func (f *fakeDockerAPI) ContainerRemove(_ context.Context, containerID string, options container.RemoveOptions) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.removeCalls = append(f.removeCalls, struct {
+		ID      string
+		Options container.RemoveOptions
+	}{ID: containerID, Options: options})
+	return nil
+}
+
+func (f *fakeDockerAPI) ContainerList(_ context.Context, options container.ListOptions) ([]container.Summary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.listCalls = append(f.listCalls, options)
+	return append([]container.Summary(nil), f.listContainers...), nil
+}
+
+func runGitTestCmd(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Test User",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test User",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func setupBareRepo(t *testing.T) string {
+	t.Helper()
+	tmp := t.TempDir()
+	bareDir := filepath.Join(tmp, "remote.git")
+	seedDir := filepath.Join(tmp, "seed")
+
+	runGitTestCmd(t, tmp, "init", "--bare", "--initial-branch=main", bareDir)
+	runGitTestCmd(t, tmp, "clone", bareDir, seedDir)
+	if err := os.WriteFile(filepath.Join(seedDir, "README.md"), []byte("# Demo\ninitial line\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTestCmd(t, seedDir, "add", "README.md")
+	runGitTestCmd(t, seedDir, "commit", "-m", "initial commit")
+	runGitTestCmd(t, seedDir, "push", "-u", "origin", "main")
+	return bareDir
+}
+
+func TestGit_PrepareDiffAndPush_NoTokenInRemoteURL(t *testing.T) {
+	bareRepo := setupBareRepo(t)
+	baseWorkDir := t.TempDir()
+	secretPAT := "ghp_superSecretPAT_9876543210"
+	encodedPAT := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + secretPAT))
+
+	runner := NewRunner(nil, config.SandboxConfig{}, baseWorkDir)
+	ctx := context.Background()
+
+	wsDir, err := runner.PrepareWorkspace(ctx, "run-101", bareRepo, "main", "factory/issue-101", secretPAT)
+	if err != nil {
+		t.Fatalf("PrepareWorkspace failed: %v", err)
+	}
+
+	// Verify active branch is factory/issue-101.
+	branch := runGitTestCmd(t, wsDir, "rev-parse", "--abbrev-ref", "HEAD")
+	if branch != "factory/issue-101" {
+		t.Fatalf("expected branch factory/issue-101, got %q", branch)
+	}
+
+	// Verify .git/config does not contain the PAT, its base64 encoding, or extraheader.
+	gitConfigBytes, err := os.ReadFile(filepath.Join(wsDir, ".git", "config"))
+	if err != nil {
+		t.Fatalf("read .git/config: %v", err)
+	}
+	gitConfig := string(gitConfigBytes)
+	if strings.Contains(gitConfig, secretPAT) || strings.Contains(gitConfig, encodedPAT) || strings.Contains(strings.ToLower(gitConfig), "extraheader") {
+		t.Fatalf("credentials leaked into .git/config:\n%s", gitConfig)
+	}
+
+	// Make changes: update README.md (+2 lines) and create hello.go (+3 lines), then commit.
+	if err := os.WriteFile(filepath.Join(wsDir, "README.md"), []byte("# Demo\ninitial line\nline two\nline three\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "hello.go"), []byte("package main\n\nfunc hello() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTestCmd(t, wsDir, "add", "README.md", "hello.go")
+	runGitTestCmd(t, wsDir, "commit", "-m", "feat: add hello")
+
+	files, lines, patch, err := runner.DiffStats(ctx, wsDir, "main")
+	if err != nil {
+		t.Fatalf("DiffStats failed: %v", err)
+	}
+	if len(files) != 2 || files[0] != "README.md" || files[1] != "hello.go" {
+		t.Fatalf("unexpected changed files: %v", files)
+	}
+	if lines != 5 {
+		t.Fatalf("expected 5 changed lines, got %d", lines)
+	}
+	if !strings.Contains(patch, "func hello()") || !strings.Contains(patch, "+line two") {
+		t.Fatalf("patch missing expected hunks:\n%s", patch)
+	}
+
+	// Push branch using transient token and verify remote ref exists and .git/config remains clean.
+	if err := runner.PushBranch(ctx, wsDir, "factory/issue-101", secretPAT); err != nil {
+		t.Fatalf("PushBranch failed: %v", err)
+	}
+	remoteHead := runGitTestCmd(t, bareRepo, "rev-parse", "refs/heads/factory/issue-101")
+	localHead := runGitTestCmd(t, wsDir, "rev-parse", "HEAD")
+	if remoteHead != localHead {
+		t.Fatalf("remote branch head %q != local head %q", remoteHead, localHead)
+	}
+
+	gitConfigAfterPush, err := os.ReadFile(filepath.Join(wsDir, ".git", "config"))
+	if err != nil {
+		t.Fatalf("read .git/config after push: %v", err)
+	}
+	if strings.Contains(string(gitConfigAfterPush), secretPAT) || strings.Contains(string(gitConfigAfterPush), encodedPAT) {
+		t.Fatalf("credentials leaked into .git/config after push:\n%s", string(gitConfigAfterPush))
+	}
+
+	// Verify secret token is never leaked in git errors.
+	_, err = runner.PrepareWorkspace(ctx, "run-bad", filepath.Join(baseWorkDir, "does-not-exist.git"), "main", "factory/bad", secretPAT)
+	if err == nil {
+		t.Fatal("expected error cloning nonexistent repo")
+	}
+	if strings.Contains(err.Error(), secretPAT) || strings.Contains(err.Error(), encodedPAT) {
+		t.Fatalf("error leaked secret PAT: %v", err)
+	}
+
+	// Verify path traversal runID is rejected.
+	if _, err := runner.PrepareWorkspace(ctx, "../escape", bareRepo, "main", "factory/escape", ""); err == nil {
+		t.Fatal("expected error for path traversal runID")
+	}
+}
+
+func TestDocker_RunInSandbox_EnforcesCapsNoSecretsAndOAuthTmpfsCopy(t *testing.T) {
+	fake := &fakeDockerAPI{
+		exitCodes:    []int64{0},
+		stdoutByCall: []string{"hello stdout\n"},
+		stderrByCall: []string{"warn stderr\n"},
+	}
+
+	cfg := config.SandboxConfig{
+		DevcontainerDir: ".devcontainer",
+		Image:           "ghcr.io/example/dev:latest",
+		CPULimit:        "2.0",
+		MemoryLimit:     "4g",
+		IOWeight:        100,
+		WorkDir:         "/workspace",
+		StepTimeout:     5 * time.Second,
+		OAuthMountPath:  "/host/oauth/claude",
+	}
+
+	baseWorkDir := t.TempDir()
+	wsDir := filepath.Join(baseWorkDir, "run-42")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := NewRunner(fake, cfg, baseWorkDir)
+
+	res, err := runner.RunInSandbox(context.Background(), ExecRequest{
+		RunID:        "run-42",
+		Project:      "my-web-app",
+		WorkspaceDir: wsDir,
+		Command:      []string{"claude", "--print", "hello"},
+		Env: []string{
+			"FACTORY_GITHUB_TOKEN=ghp_secret",
+			"FACTORY_OPERATORS_JSON={}",
+			"GITHUB_TOKEN=ghp_secret2",
+			"GITHUB_REPOSITORY=owner/repo",
+			"APP_ENV=test",
+			"HOME=/root",
+		},
+		ExtraEnv: []string{
+			"FACTORY_GITHUB_TOKEN=evil",
+			"GITHUB_TOKEN=evil2",
+			"LLM_PROXY_URL=http://llmproxy:8081",
+		},
+		ExtraBinds: []string{
+			"/host/mcp-bridge:/run/mcp-bridge:ro",
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunInSandbox failed: %v", err)
+	}
+
+	if res.ExitCode != 0 {
+		t.Fatalf("expected exit code 0, got %d", res.ExitCode)
+	}
+	if res.Stdout != "hello stdout\n" {
+		t.Fatalf("unexpected stdout: %q", res.Stdout)
+	}
+	if res.Stderr != "warn stderr\n" {
+		t.Fatalf("unexpected stderr: %q", res.Stderr)
+	}
+
+	if len(fake.createCalls) != 1 {
+		t.Fatalf("expected 1 ContainerCreate call, got %d", len(fake.createCalls))
+	}
+	call := fake.createCalls[0]
+
+	// Resource caps.
+	if call.HostConfig.NanoCPUs != 2_000_000_000 {
+		t.Fatalf("expected NanoCPUs 2000000000, got %d", call.HostConfig.NanoCPUs)
+	}
+	wantMem := int64(4) * 1024 * 1024 * 1024
+	if call.HostConfig.Memory != wantMem {
+		t.Fatalf("expected Memory %d, got %d", wantMem, call.HostConfig.Memory)
+	}
+	if call.HostConfig.BlkioWeight != 100 {
+		t.Fatalf("expected BlkioWeight 100, got %d", call.HostConfig.BlkioWeight)
+	}
+
+	// Labels.
+	if call.Config.Labels["factory.project"] != "my-web-app" {
+		t.Fatalf("expected label factory.project=my-web-app, got %q", call.Config.Labels["factory.project"])
+	}
+	if call.Config.Labels["factory.run"] != "run-42" {
+		t.Fatalf("expected label factory.run=run-42, got %q", call.Config.Labels["factory.run"])
+	}
+
+	// Env sanitization & HOME override.
+	envMap := make(map[string]string)
+	for _, kv := range call.Config.Env {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			t.Fatalf("malformed env entry %q", kv)
+		}
+		upper := strings.ToUpper(k)
+		if strings.HasPrefix(upper, "FACTORY_") || strings.HasPrefix(upper, "GITHUB_") {
+			t.Fatalf("forbidden secret env leaked into container: %q", kv)
+		}
+		envMap[k] = v
+	}
+	if envMap["APP_ENV"] != "test" {
+		t.Fatalf("expected APP_ENV=test, got %q", envMap["APP_ENV"])
+	}
+	if envMap["LLM_PROXY_URL"] != "http://llmproxy:8081" {
+		t.Fatalf("expected LLM_PROXY_URL in container env, got %q", envMap["LLM_PROXY_URL"])
+	}
+	if envMap["HOME"] != "/tmp/factory-home" {
+		t.Fatalf("expected HOME=/tmp/factory-home, got %q", envMap["HOME"])
+	}
+
+	// Binds: workspace, RO OAuth mount, and ExtraBinds.
+	wantBinds := []string{
+		wsDir + ":/workspace",
+		"/host/oauth/claude:/run/factory-oauth-ro:ro",
+		"/host/mcp-bridge:/run/mcp-bridge:ro",
+	}
+	for _, wb := range wantBinds {
+		found := false
+		for _, b := range call.HostConfig.Binds {
+			if b == wb {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected bind %q in %v", wb, call.HostConfig.Binds)
+		}
+	}
+
+	// OAuth wrapper copies RO mount to writable /tmp/factory-oauth and runs original command.
+	cmdSlice := []string(call.Config.Cmd)
+	if len(cmdSlice) < 4 || cmdSlice[0] != "sh" || cmdSlice[1] != "-c" {
+		t.Fatalf("expected sh -c wrapper for OAuth copy, got %v", cmdSlice)
+	}
+	wrapper := cmdSlice[2]
+	if !strings.Contains(wrapper, "/run/factory-oauth-ro") || !strings.Contains(wrapper, "/tmp/factory-oauth") || !strings.Contains(wrapper, "HOME=/tmp/factory-home") {
+		t.Fatalf("OAuth wrapper missing expected copy/HOME setup: %q", wrapper)
+	}
+	if cmdSlice[len(cmdSlice)-3] != "claude" || cmdSlice[len(cmdSlice)-2] != "--print" || cmdSlice[len(cmdSlice)-1] != "hello" {
+		t.Fatalf("original command args not preserved in wrapper: %v", cmdSlice)
+	}
+
+	// Container unconditionally removed with Force: true.
+	if len(fake.removeCalls) != 1 {
+		t.Fatalf("expected 1 ContainerRemove call, got %d", len(fake.removeCalls))
+	}
+	if fake.removeCalls[0].ID != call.ID || !fake.removeCalls[0].Options.Force {
+		t.Fatalf("expected forceful removal of %q, got %+v", call.ID, fake.removeCalls[0])
+	}
+
+	// Subtest: container removed even on start failure and timeout.
+	t.Run("removes container on start error", func(t *testing.T) {
+		fStartErr := &fakeDockerAPI{startErr: errors.New("boom")}
+		r := NewRunner(fStartErr, cfg, baseWorkDir)
+		_, err := r.RunInSandbox(context.Background(), ExecRequest{
+			RunID:        "run-err",
+			Project:      "my-web-app",
+			WorkspaceDir: wsDir,
+			Command:      []string{"echo", "hi"},
+		})
+		if err == nil {
+			t.Fatal("expected start error")
+		}
+		if len(fStartErr.removeCalls) != 1 || !fStartErr.removeCalls[0].Options.Force {
+			t.Fatalf("expected container force-removed on start error, got %+v", fStartErr.removeCalls)
+		}
+	})
+
+	t.Run("enforces step_timeout and removes container", func(t *testing.T) {
+		fTimeout := &fakeDockerAPI{waitDelay: 500 * time.Millisecond}
+		shortCfg := cfg
+		shortCfg.StepTimeout = 30 * time.Millisecond
+		r := NewRunner(fTimeout, shortCfg, baseWorkDir)
+
+		res, err := r.RunInSandbox(context.Background(), ExecRequest{
+			RunID:        "run-timeout",
+			Project:      "my-web-app",
+			WorkspaceDir: wsDir,
+			Command:      []string{"sleep", "10"},
+		})
+		if err == nil {
+			t.Fatal("expected timeout error")
+		}
+		if !res.TimedOut {
+			t.Fatal("expected res.TimedOut == true")
+		}
+		if len(fTimeout.removeCalls) != 1 || !fTimeout.removeCalls[0].Options.Force {
+			t.Fatalf("expected container force-removed on timeout, got %+v", fTimeout.removeCalls)
+		}
+	})
+
+	t.Run("CleanupRun removes labeled containers and workspace", func(t *testing.T) {
+		fCleanup := &fakeDockerAPI{
+			listContainers: []container.Summary{
+				{ID: "orphan-1"},
+				{ID: "orphan-2"},
+			},
+		}
+		r := NewRunner(fCleanup, cfg, baseWorkDir)
+		if err := r.CleanupRun(context.Background(), "run-42"); err != nil {
+			t.Fatalf("CleanupRun failed: %v", err)
+		}
+		if len(fCleanup.listCalls) != 1 {
+			t.Fatalf("expected 1 ContainerList call, got %d", len(fCleanup.listCalls))
+		}
+		labelVals := fCleanup.listCalls[0].Filters.Get("label")
+		if len(labelVals) != 1 || labelVals[0] != "factory.run=run-42" {
+			t.Fatalf("expected label filter factory.run=run-42, got %v", labelVals)
+		}
+		if len(fCleanup.removeCalls) != 2 {
+			t.Fatalf("expected 2 ContainerRemove calls, got %d", len(fCleanup.removeCalls))
+		}
+		if _, err := os.Stat(wsDir); !os.IsNotExist(err) {
+			t.Fatalf("expected workspace %s to be removed, stat err=%v", wsDir, err)
+		}
+	})
+}
+
+func TestVerify_BuildOptionalAndCustomChecksRunInOrder(t *testing.T) {
+	baseWorkDir := t.TempDir()
+	wsDir := filepath.Join(baseWorkDir, "run-verify")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.SandboxConfig{
+		Image:       "golang:1.24",
+		CPULimit:    "1.0",
+		MemoryLimit: "1g",
+		IOWeight:    100,
+		WorkDir:     "/workspace",
+		StepTimeout: 10 * time.Second,
+	}
+
+	t.Run("empty build skipped and checks run in order", func(t *testing.T) {
+		fake := &fakeDockerAPI{
+			exitCodes:    []int64{0, 0, 0},
+			stdoutByCall: []string{"tests ok", "lint ok", "typecheck ok"},
+		}
+		runner := NewRunner(fake, cfg, baseWorkDir)
+
+		report, err := runner.RunVerify(context.Background(), "run-v1", wsDir, config.VerifyConfig{
+			Build: "",
+			Test:  "go test ./...",
+			Lint:  "golangci-lint run",
+			Custom: []config.VerifyCustomCheck{
+				{Name: "typecheck", Command: "npx tsc --noEmit"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("RunVerify failed: %v", err)
+		}
+		if !report.Passed {
+			t.Fatalf("expected Passed=true, got %+v", report)
+		}
+		if len(report.Checks) != 3 {
+			t.Fatalf("expected 3 checks (build skipped), got %d: %+v", len(report.Checks), report.Checks)
+		}
+		wantOrder := []struct{ name, cmd string }{
+			{"test", "go test ./..."},
+			{"lint", "golangci-lint run"},
+			{"typecheck", "npx tsc --noEmit"},
+		}
+		for i, want := range wantOrder {
+			if report.Checks[i].Name != want.name || !report.Checks[i].Passed {
+				t.Fatalf("check[%d] mismatch: got %+v, want %s", i, report.Checks[i], want.name)
+			}
+			gotCmd := strings.Join(fake.createCalls[i].Config.Cmd, " ")
+			if !strings.Contains(gotCmd, want.cmd) {
+				t.Fatalf("container[%d] command %q did not contain %q", i, gotCmd, want.cmd)
+			}
+		}
+	})
+
+	t.Run("short-circuits on failing check and reports name and output", func(t *testing.T) {
+		fake := &fakeDockerAPI{
+			exitCodes:    []int64{0, 0, 1, 0},
+			stdoutByCall: []string{"build ok", "test ok", "lint failed on line 12", "should not run"},
+			stderrByCall: []string{"", "", "unused variable x", ""},
+		}
+		runner := NewRunner(fake, cfg, baseWorkDir)
+
+		report, err := runner.RunVerify(context.Background(), "run-v2", wsDir, config.VerifyConfig{
+			Build: "npm run build",
+			Test:  "npm test",
+			Lint:  "npm run lint",
+			Custom: []config.VerifyCustomCheck{
+				{Name: "e2e", Command: "npm run e2e"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("RunVerify returned unexpected err: %v", err)
+		}
+		if report.Passed {
+			t.Fatal("expected Passed=false")
+		}
+		if report.FailedCheck != "lint" {
+			t.Fatalf("expected FailedCheck=lint, got %q", report.FailedCheck)
+		}
+		if len(report.Checks) != 3 {
+			t.Fatalf("expected short-circuit after 3rd check, got %d checks", len(report.Checks))
+		}
+		if len(fake.createCalls) != 3 {
+			t.Fatalf("expected only 3 container executions (e2e skipped), got %d", len(fake.createCalls))
+		}
+		failed := report.Checks[2]
+		if failed.Name != "lint" || failed.Passed || failed.ExitCode != 1 {
+			t.Fatalf("unexpected failed check result: %+v", failed)
+		}
+		if !strings.Contains(failed.Output, "lint failed on line 12") || !strings.Contains(failed.Output, "unused variable x") {
+			t.Fatalf("failed check output missing stdout/stderr: %q", failed.Output)
+		}
+	})
+}
+
+func TestGit_TransientHTTPAuthHeaderAndEmbeddedCredRejection(t *testing.T) {
+	baseWorkDir := t.TempDir()
+	runner := NewRunner(nil, config.SandboxConfig{}, baseWorkDir)
+	secretPAT := "ghp_transientAuthHeaderToken_42"
+	wantHeader := "basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+secretPAT))
+
+	var mu sync.Mutex
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotAuth = r.Header.Get("Authorization")
+		mu.Unlock()
+		http.Error(w, "not found", http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	_, err := runner.PrepareWorkspace(context.Background(), "run-http-auth", srv.URL+"/org/repo.git", "main", "factory/http", secretPAT)
+	if err == nil {
+		t.Fatal("expected clone error against 404 server")
+	}
+	if strings.Contains(err.Error(), secretPAT) || strings.Contains(err.Error(), wantHeader) {
+		t.Fatalf("error leaked secret auth header: %v", err)
+	}
+
+	mu.Lock()
+	authHeader := gotAuth
+	mu.Unlock()
+	if authHeader != wantHeader {
+		t.Fatalf("expected transient Authorization header %q, got %q", wantHeader, authHeader)
+	}
+
+	// Reject URLs with embedded credentials.
+	if _, err := runner.PrepareWorkspace(context.Background(), "run-cred", "https://user:secret@github.com/org/repo.git", "main", "factory/cred", ""); err == nil {
+		t.Fatal("expected error when repoHTTPS embeds credentials")
+	}
+}
+
+func TestDocker_DevcontainerImageFallbackAndResourceParsing(t *testing.T) {
+	baseWorkDir := t.TempDir()
+	wsDir := filepath.Join(baseWorkDir, "run-dc")
+	dcDir := filepath.Join(wsDir, ".devcontainer")
+	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dcJSON := `// devcontainer config
+{
+  "name": "demo",
+  "image": "mcr.microsoft.com/devcontainers/go:1.24"
+}
+`
+	if err := os.WriteFile(filepath.Join(dcDir, "devcontainer.json"), []byte(dcJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fake := &fakeDockerAPI{exitCodes: []int64{0}}
+	runner := NewRunner(fake, config.SandboxConfig{
+		DevcontainerDir: ".devcontainer",
+		CPULimit:        "1.5",
+		MemoryLimit:     "512m",
+		IOWeight:        250,
+		WorkDir:         "/workspace",
+		StepTimeout:     5 * time.Second,
+	}, baseWorkDir).WithProject("demo-proj")
+
+	_, err := runner.RunInSandbox(context.Background(), ExecRequest{
+		RunID:        "run-dc",
+		WorkspaceDir: wsDir,
+		Command:      []string{"go", "version"},
+		Env:          []string{"gh_token=nope", "factory_foo=nope", "SAFE=1"},
+	})
+	if err != nil {
+		t.Fatalf("RunInSandbox failed: %v", err)
+	}
+
+	call := fake.createCalls[0]
+	if call.Config.Image != "mcr.microsoft.com/devcontainers/go:1.24" {
+		t.Fatalf("expected devcontainer.json image fallback, got %q", call.Config.Image)
+	}
+	if call.Config.Labels["factory.project"] != "demo-proj" {
+		t.Fatalf("expected default runner project label demo-proj, got %q", call.Config.Labels["factory.project"])
+	}
+	if call.HostConfig.NanoCPUs != 1_500_000_000 {
+		t.Fatalf("expected NanoCPUs 1500000000, got %d", call.HostConfig.NanoCPUs)
+	}
+	if call.HostConfig.Memory != 512*1024*1024 {
+		t.Fatalf("expected Memory 512MiB, got %d", call.HostConfig.Memory)
+	}
+	if call.HostConfig.BlkioWeight != 250 {
+		t.Fatalf("expected BlkioWeight 250, got %d", call.HostConfig.BlkioWeight)
+	}
+	// Without OAuthMountPath, command is passed directly without shell wrapper.
+	if len(call.Config.Cmd) != 2 || call.Config.Cmd[0] != "go" || call.Config.Cmd[1] != "version" {
+		t.Fatalf("expected direct cmd [go version], got %v", call.Config.Cmd)
+	}
+	if len(call.Config.Env) != 1 || call.Config.Env[0] != "SAFE=1" {
+		t.Fatalf("expected only SAFE=1 in env, got %v", call.Config.Env)
+	}
+}

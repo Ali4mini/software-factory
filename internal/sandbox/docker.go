@@ -1,0 +1,496 @@
+package sandbox
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Ali4mini/software-factory/internal/config"
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/filters"
+	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/client"
+	"github.com/docker/docker/pkg/stdcopy"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+)
+
+const (
+	// OAuthReadOnlyMount is the read-only container mount point for host OAuth credentials.
+	OAuthReadOnlyMount = "/run/factory-oauth-ro"
+	// OAuthWritableDir is the ephemeral per-container writable copy of OAuth credentials.
+	OAuthWritableDir = "/tmp/factory-oauth"
+	// OAuthHomeDir is the ephemeral HOME directory used when OAuth credentials are mounted.
+	OAuthHomeDir = "/tmp/factory-home"
+
+	containerRemoveTimeout = 15 * time.Second
+)
+
+// DockerAPI defines the minimal Docker Engine container lifecycle surface used by Runner.
+type DockerAPI interface {
+	ContainerCreate(ctx context.Context, cfg *container.Config, hostCfg *container.HostConfig, networkingCfg *network.NetworkingConfig, platform *ocispec.Platform, containerName string) (container.CreateResponse, error)
+	ContainerStart(ctx context.Context, containerID string, options container.StartOptions) error
+	ContainerWait(ctx context.Context, containerID string, condition container.WaitCondition) (<-chan container.WaitResponse, <-chan error)
+	ContainerLogs(ctx context.Context, containerID string, options container.LogsOptions) (io.ReadCloser, error)
+	ContainerRemove(ctx context.Context, containerID string, options container.RemoveOptions) error
+	ContainerList(ctx context.Context, options container.ListOptions) ([]container.Summary, error)
+}
+
+// NewDockerClient creates a real Docker Engine client configured from the environment
+// (defaulting to /var/run/docker.sock) with API version negotiation enabled.
+func NewDockerClient() (DockerAPI, error) {
+	cli, err := client.NewClientWithOpts(
+		client.FromEnv,
+		client.WithAPIVersionNegotiation(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create docker client: %w", err)
+	}
+	return cli, nil
+}
+
+// Runner coordinates host-side git operations and sibling Docker devcontainer execution.
+type Runner struct {
+	docker      DockerAPI
+	cfg         config.SandboxConfig
+	baseWorkDir string
+	projectName string
+}
+
+// NewRunner constructs a sandbox Runner using docker, cfg, and baseWorkDir.
+func NewRunner(docker DockerAPI, cfg config.SandboxConfig, baseWorkDir string) *Runner {
+	return &Runner{
+		docker:      docker,
+		cfg:         cfg,
+		baseWorkDir: baseWorkDir,
+	}
+}
+
+// WithProject sets the default project name applied to container `factory.project` labels.
+func (r *Runner) WithProject(projectName string) *Runner {
+	r.projectName = strings.TrimSpace(projectName)
+	return r
+}
+
+// ExecRequest describes a single command execution inside a sibling devcontainer.
+type ExecRequest struct {
+	RunID        string
+	Project      string
+	WorkspaceDir string
+	Image        string
+	Command      []string
+	WorkDir      string
+	Env          []string
+	ExtraEnv     []string
+	ExtraBinds   []string
+	Timeout      time.Duration
+	Labels       map[string]string
+}
+
+// ExecResult captures the outcome and streams of a sandboxed container step.
+type ExecResult struct {
+	ExitCode int
+	Stdout   string
+	Stderr   string
+	Duration time.Duration
+	TimedOut bool
+}
+
+// RunInSandbox creates, starts, waits on, collects logs from, and unconditionally
+// removes an ephemeral sibling devcontainer enforcing resource caps, labels,
+// secret-free environment variables, optional RO->tmpfs OAuth copying, and step_timeout.
+func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecResult, err error) {
+	if r.docker == nil {
+		return res, errors.New("docker client is nil")
+	}
+	if strings.TrimSpace(req.RunID) == "" {
+		return res, errors.New("ExecRequest.RunID is required")
+	}
+	if strings.TrimSpace(req.WorkspaceDir) == "" {
+		return res, errors.New("ExecRequest.WorkspaceDir is required")
+	}
+	if len(req.Command) == 0 {
+		return res, errors.New("ExecRequest.Command is required")
+	}
+
+	image, err := r.resolveImage(req)
+	if err != nil {
+		return res, err
+	}
+
+	nanoCPUs, err := parseNanoCPUs(r.cfg.CPULimit)
+	if err != nil {
+		return res, fmt.Errorf("parse sandbox.cpu_limit: %w", err)
+	}
+	memoryBytes, err := parseMemoryBytes(r.cfg.MemoryLimit)
+	if err != nil {
+		return res, fmt.Errorf("parse sandbox.memory_limit: %w", err)
+	}
+	blkioWeight, err := parseIOWeight(r.cfg.IOWeight)
+	if err != nil {
+		return res, fmt.Errorf("parse sandbox.io_weight: %w", err)
+	}
+
+	workDir := strings.TrimSpace(req.WorkDir)
+	if workDir == "" {
+		workDir = strings.TrimSpace(r.cfg.WorkDir)
+	}
+	if workDir == "" {
+		workDir = "/workspace"
+	}
+
+	oauthPath := strings.TrimSpace(r.cfg.OAuthMountPath)
+	oauthEnabled := oauthPath != ""
+
+	binds := []string{fmt.Sprintf("%s:%s", req.WorkspaceDir, workDir)}
+	if oauthEnabled {
+		binds = append(binds, fmt.Sprintf("%s:%s:ro", oauthPath, OAuthReadOnlyMount))
+	}
+	for _, b := range req.ExtraBinds {
+		if trimmed := strings.TrimSpace(b); trimmed != "" {
+			binds = append(binds, trimmed)
+		}
+	}
+
+	cmd := append([]string(nil), req.Command...)
+	if oauthEnabled {
+		cmd = wrapCommandWithOAuthCopy(cmd)
+	}
+
+	env := sanitizeEnv(req.Env, req.ExtraEnv, oauthEnabled)
+
+	project := strings.TrimSpace(req.Project)
+	if project == "" {
+		project = r.projectName
+	}
+
+	labels := make(map[string]string, len(req.Labels)+2)
+	for k, v := range req.Labels {
+		labels[k] = v
+	}
+	labels["factory.project"] = project
+	labels["factory.run"] = req.RunID
+
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = r.cfg.StepTimeout
+	}
+	stepCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		stepCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	start := time.Now()
+	defer func() {
+		res.Duration = time.Since(start)
+	}()
+
+	ctrCfg := &container.Config{
+		Image:      image,
+		Cmd:        cmd,
+		WorkingDir: workDir,
+		Env:        env,
+		Labels:     labels,
+		Tty:        false,
+	}
+	hostCfg := &container.HostConfig{
+		Binds: binds,
+		Resources: container.Resources{
+			NanoCPUs:    nanoCPUs,
+			Memory:      memoryBytes,
+			BlkioWeight: blkioWeight,
+		},
+	}
+
+	created, err := r.docker.ContainerCreate(stepCtx, ctrCfg, hostCfg, nil, nil, "")
+	if err != nil {
+		return res, fmt.Errorf("create sandbox container: %w", err)
+	}
+
+	defer func() {
+		rmCtx, rmCancel := context.WithTimeout(context.Background(), containerRemoveTimeout)
+		defer rmCancel()
+		if rmErr := r.docker.ContainerRemove(rmCtx, created.ID, container.RemoveOptions{
+			Force:         true,
+			RemoveVolumes: true,
+		}); rmErr != nil && err == nil {
+			err = fmt.Errorf("remove sandbox container %s: %w", created.ID, rmErr)
+		}
+	}()
+
+	if err := r.docker.ContainerStart(stepCtx, created.ID, container.StartOptions{}); err != nil {
+		return res, fmt.Errorf("start sandbox container %s: %w", created.ID, err)
+	}
+
+	statusCh, errCh := r.docker.ContainerWait(stepCtx, created.ID, container.WaitConditionNotRunning)
+	select {
+	case waitErr := <-errCh:
+		if waitErr != nil {
+			if errors.Is(stepCtx.Err(), context.DeadlineExceeded) || errors.Is(waitErr, context.DeadlineExceeded) {
+				res.TimedOut = true
+			}
+			return res, fmt.Errorf("wait for sandbox container %s: %w", created.ID, waitErr)
+		}
+	case <-stepCtx.Done():
+		if errors.Is(stepCtx.Err(), context.DeadlineExceeded) {
+			res.TimedOut = true
+		}
+		return res, fmt.Errorf("sandbox container %s stopped: %w", created.ID, stepCtx.Err())
+	case status := <-statusCh:
+		if status.Error != nil && status.Error.Message != "" {
+			return res, fmt.Errorf("sandbox container %s wait error: %s", created.ID, status.Error.Message)
+		}
+		res.ExitCode = int(status.StatusCode)
+	}
+
+	logCtx, logCancel := context.WithTimeout(context.Background(), containerRemoveTimeout)
+	defer logCancel()
+	logReader, logErr := r.docker.ContainerLogs(logCtx, created.ID, container.LogsOptions{
+		ShowStdout: true,
+		ShowStderr: true,
+	})
+	if logErr != nil {
+		return res, fmt.Errorf("read logs for sandbox container %s: %w", created.ID, logErr)
+	}
+	defer logReader.Close()
+
+	var stdoutBuf, stderrBuf bytes.Buffer
+	if _, copyErr := stdcopy.StdCopy(&stdoutBuf, &stderrBuf, logReader); copyErr != nil {
+		return res, fmt.Errorf("demultiplex logs for sandbox container %s: %w", created.ID, copyErr)
+	}
+	res.Stdout = stdoutBuf.String()
+	res.Stderr = stderrBuf.String()
+
+	return res, nil
+}
+
+// CleanupRun forcefully removes any containers labeled with `factory.run=<runID>`
+// and deletes the run's workspace directory under baseWorkDir.
+func (r *Runner) CleanupRun(ctx context.Context, runID string) error {
+	if err := validateRunID(runID); err != nil {
+		return err
+	}
+
+	var errs []error
+
+	if r.docker != nil {
+		filterArgs := filters.NewArgs(filters.Arg("label", "factory.run="+runID))
+		containers, err := r.docker.ContainerList(ctx, container.ListOptions{
+			All:     true,
+			Filters: filterArgs,
+		})
+		if err != nil {
+			errs = append(errs, fmt.Errorf("list containers for run %s: %w", runID, err))
+		} else {
+			for _, ctr := range containers {
+				if rmErr := r.docker.ContainerRemove(ctx, ctr.ID, container.RemoveOptions{
+					Force:         true,
+					RemoveVolumes: true,
+				}); rmErr != nil {
+					errs = append(errs, fmt.Errorf("remove container %s for run %s: %w", ctr.ID, runID, rmErr))
+				}
+			}
+		}
+	}
+
+	if strings.TrimSpace(r.baseWorkDir) != "" {
+		wsDir, err := r.workspacePath(runID)
+		if err != nil {
+			errs = append(errs, err)
+		} else if rmErr := os.RemoveAll(wsDir); rmErr != nil {
+			errs = append(errs, fmt.Errorf("remove workspace %s: %w", wsDir, rmErr))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+func wrapCommandWithOAuthCopy(command []string) []string {
+	script := fmt.Sprintf(
+		`set -e; mkdir -p %s %s; cp -a %s/. %s/ 2>/dev/null || cp -R %s/. %s/; export HOME=%s; exec "$@"`,
+		OAuthHomeDir,
+		OAuthWritableDir,
+		OAuthReadOnlyMount,
+		OAuthWritableDir,
+		OAuthReadOnlyMount,
+		OAuthWritableDir,
+		OAuthHomeDir,
+	)
+	wrapped := make([]string, 0, len(command)+4)
+	wrapped = append(wrapped, "sh", "-c", script, "--")
+	wrapped = append(wrapped, command...)
+	return wrapped
+}
+
+func sanitizeEnv(base []string, extra []string, oauthEnabled bool) []string {
+	type envEntry struct {
+		key string
+		val string
+	}
+	order := make([]string, 0, len(base)+len(extra)+1)
+	values := make(map[string]envEntry, len(base)+len(extra)+1)
+
+	add := func(kv string) {
+		key, val, ok := strings.Cut(kv, "=")
+		if !ok {
+			return
+		}
+		key = strings.TrimSpace(key)
+		if key == "" {
+			return
+		}
+		upper := strings.ToUpper(key)
+		if isForbiddenEnvKey(upper) {
+			return
+		}
+		if _, exists := values[key]; !exists {
+			order = append(order, key)
+		}
+		values[key] = envEntry{key: key, val: val}
+	}
+
+	for _, kv := range base {
+		add(kv)
+	}
+	for _, kv := range extra {
+		add(kv)
+	}
+	if oauthEnabled {
+		if _, exists := values["HOME"]; !exists {
+			order = append(order, "HOME")
+		}
+		values["HOME"] = envEntry{key: "HOME", val: OAuthHomeDir}
+	}
+
+	out := make([]string, 0, len(order))
+	for _, k := range order {
+		entry := values[k]
+		out = append(out, entry.key+"="+entry.val)
+	}
+	return out
+}
+
+func isForbiddenEnvKey(upperKey string) bool {
+	return strings.HasPrefix(upperKey, "FACTORY_") ||
+		strings.HasPrefix(upperKey, "GITHUB_") ||
+		upperKey == "GH_TOKEN"
+}
+
+func (r *Runner) resolveImage(req ExecRequest) (string, error) {
+	if img := strings.TrimSpace(req.Image); img != "" {
+		return img, nil
+	}
+	if img := strings.TrimSpace(r.cfg.Image); img != "" {
+		return img, nil
+	}
+
+	devDir := strings.TrimSpace(r.cfg.DevcontainerDir)
+	if devDir == "" {
+		devDir = ".devcontainer"
+	}
+	dcPath := filepath.Join(req.WorkspaceDir, devDir, "devcontainer.json")
+	data, err := os.ReadFile(dcPath)
+	if err == nil {
+		var parsed struct {
+			Image string `json:"image"`
+		}
+		if jsonErr := json.Unmarshal(stripJSONLineComments(data), &parsed); jsonErr == nil {
+			if img := strings.TrimSpace(parsed.Image); img != "" {
+				return img, nil
+			}
+		}
+	}
+
+	return "", errors.New("no sandbox image configured (set sandbox.image or devcontainer.json image)")
+}
+
+func stripJSONLineComments(data []byte) []byte {
+	lines := strings.Split(string(data), "\n")
+	cleaned := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "//") {
+			continue
+		}
+		cleaned = append(cleaned, line)
+	}
+	return []byte(strings.Join(cleaned, "\n"))
+}
+
+func parseNanoCPUs(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0, fmt.Errorf("invalid cpu_limit %q", raw)
+	}
+	return int64(math.Round(v * 1e9)), nil
+}
+
+func parseMemoryBytes(raw string) (int64, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return 0, nil
+	}
+
+	suffixes := []struct {
+		suffix string
+		mult   float64
+	}{
+		{"tib", 1024 * 1024 * 1024 * 1024},
+		{"gib", 1024 * 1024 * 1024},
+		{"mib", 1024 * 1024},
+		{"kib", 1024},
+		{"tb", 1024 * 1024 * 1024 * 1024},
+		{"gb", 1024 * 1024 * 1024},
+		{"mb", 1024 * 1024},
+		{"kb", 1024},
+		{"ti", 1024 * 1024 * 1024 * 1024},
+		{"gi", 1024 * 1024 * 1024},
+		{"mi", 1024 * 1024},
+		{"ki", 1024},
+		{"t", 1024 * 1024 * 1024 * 1024},
+		{"g", 1024 * 1024 * 1024},
+		{"m", 1024 * 1024},
+		{"k", 1024},
+		{"b", 1},
+	}
+
+	mult := float64(1)
+	numPart := s
+	for _, entry := range suffixes {
+		if strings.HasSuffix(s, entry.suffix) {
+			mult = entry.mult
+			numPart = strings.TrimSpace(strings.TrimSuffix(s, entry.suffix))
+			break
+		}
+	}
+
+	val, err := strconv.ParseFloat(numPart, 64)
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
+		return 0, fmt.Errorf("invalid memory_limit %q", raw)
+	}
+	return int64(math.Round(val * mult)), nil
+}
+
+func parseIOWeight(weight int) (uint16, error) {
+	if weight == 0 {
+		return 0, nil
+	}
+	if weight < 10 || weight > 1000 {
+		return 0, fmt.Errorf("io_weight must be 0 or between 10 and 1000, got %d", weight)
+	}
+	return uint16(weight), nil
+}

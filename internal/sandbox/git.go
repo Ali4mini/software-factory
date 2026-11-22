@@ -1,0 +1,247 @@
+package sandbox
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// PrepareWorkspace clones repoHTTPS on baseBranch into a dedicated host directory
+// under baseWorkDir and creates/checks out branch. If token is non-empty, it is
+// supplied strictly transiently via `-c http.extraheader=...` before the git
+// subcommand so credentials are never persisted into .git/config or remote URLs.
+func (r *Runner) PrepareWorkspace(ctx context.Context, runID, repoHTTPS, baseBranch, branch, token string) (string, error) {
+	if err := validateRunID(runID); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(r.baseWorkDir) == "" {
+		return "", errors.New("sandbox baseWorkDir is required")
+	}
+	if strings.TrimSpace(repoHTTPS) == "" {
+		return "", errors.New("repoHTTPS is required")
+	}
+	if strings.TrimSpace(baseBranch) == "" {
+		return "", errors.New("baseBranch is required")
+	}
+	if strings.TrimSpace(branch) == "" {
+		return "", errors.New("branch is required")
+	}
+	if err := validateRepoURLNoEmbeddedCreds(repoHTTPS); err != nil {
+		return "", err
+	}
+
+	wsDir, err := r.workspacePath(runID)
+	if err != nil {
+		return "", err
+	}
+
+	if err := os.MkdirAll(r.baseWorkDir, 0o755); err != nil {
+		return "", fmt.Errorf("create base work dir %s: %w", r.baseWorkDir, err)
+	}
+	if err := os.RemoveAll(wsDir); err != nil {
+		return "", fmt.Errorf("reset workspace %s: %w", wsDir, err)
+	}
+
+	if _, err := runGit(ctx, "", token, "clone", "--branch", baseBranch, "--single-branch", repoHTTPS, wsDir); err != nil {
+		return "", fmt.Errorf("git clone %s: %w", repoHTTPS, err)
+	}
+
+	if branch != baseBranch {
+		if _, err := runGit(ctx, wsDir, "", "checkout", "-b", branch); err != nil {
+			return "", fmt.Errorf("git checkout -b %s: %w", branch, err)
+		}
+	}
+
+	return wsDir, nil
+}
+
+// DiffStats computes the changed files, total added+deleted lines, and unified
+// diff patch in workspaceDir relative to baseBranch (including both committed
+// branch changes and tracked working-tree changes).
+func (r *Runner) DiffStats(ctx context.Context, workspaceDir, baseBranch string) (files []string, lines int, patch string, err error) {
+	if strings.TrimSpace(workspaceDir) == "" {
+		return nil, 0, "", errors.New("workspaceDir is required")
+	}
+	if strings.TrimSpace(baseBranch) == "" {
+		return nil, 0, "", errors.New("baseBranch is required")
+	}
+
+	compareRef, err := resolveCompareRef(ctx, workspaceDir, baseBranch)
+	if err != nil {
+		return nil, 0, "", err
+	}
+
+	namesOut, err := runGit(ctx, workspaceDir, "", "diff", "--name-only", compareRef)
+	if err != nil {
+		return nil, 0, "", fmt.Errorf("git diff --name-only: %w", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(namesOut), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" {
+			files = append(files, trimmed)
+		}
+	}
+
+	numstatOut, err := runGit(ctx, workspaceDir, "", "diff", "--numstat", compareRef)
+	if err != nil {
+		return nil, 0, "", fmt.Errorf("git diff --numstat: %w", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(numstatOut), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) < 2 {
+			continue
+		}
+		if fields[0] != "-" {
+			if n, parseErr := strconv.Atoi(fields[0]); parseErr == nil {
+				lines += n
+			}
+		}
+		if fields[1] != "-" {
+			if n, parseErr := strconv.Atoi(fields[1]); parseErr == nil {
+				lines += n
+			}
+		}
+	}
+
+	patchOut, err := runGit(ctx, workspaceDir, "", "diff", compareRef)
+	if err != nil {
+		return nil, 0, "", fmt.Errorf("git diff: %w", err)
+	}
+
+	return files, lines, patchOut, nil
+}
+
+// PushBranch pushes branch from workspaceDir to origin. When token is non-empty,
+// it is passed transiently via `-c http.extraheader=...` without modifying
+// .git/config on disk.
+func (r *Runner) PushBranch(ctx context.Context, workspaceDir, branch, token string) error {
+	if strings.TrimSpace(workspaceDir) == "" {
+		return errors.New("workspaceDir is required")
+	}
+	if strings.TrimSpace(branch) == "" {
+		return errors.New("branch is required")
+	}
+
+	if _, err := runGit(ctx, workspaceDir, token, "push", "origin", branch); err != nil {
+		return fmt.Errorf("git push origin %s: %w", branch, err)
+	}
+	return nil
+}
+
+func resolveCompareRef(ctx context.Context, workspaceDir, baseBranch string) (string, error) {
+	candidates := []string{baseBranch, "origin/" + baseBranch}
+	var baseRef string
+	for _, ref := range candidates {
+		if _, err := runGit(ctx, workspaceDir, "", "rev-parse", "--verify", "--quiet", ref); err == nil {
+			baseRef = ref
+			break
+		}
+	}
+	if baseRef == "" {
+		return "", fmt.Errorf("resolve base branch %q in %s: ref not found", baseBranch, workspaceDir)
+	}
+
+	if mb, err := runGit(ctx, workspaceDir, "", "merge-base", baseRef, "HEAD"); err == nil {
+		if trimmed := strings.TrimSpace(mb); trimmed != "" {
+			return trimmed, nil
+		}
+	}
+	return baseRef, nil
+}
+
+func runGit(ctx context.Context, workDir, token string, subArgs ...string) (string, error) {
+	args := make([]string, 0, len(subArgs)+4)
+	var encodedAuth string
+	if token != "" {
+		encodedAuth = base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+		// Global -c BEFORE subcommand is transient and never written to .git/config.
+		args = append(args, "-c", "http.extraheader=AUTHORIZATION: basic "+encodedAuth)
+	}
+	if workDir != "" {
+		args = append(args, "-C", workDir)
+	}
+	args = append(args, subArgs...)
+
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		errOut := strings.TrimSpace(stderr.String())
+		if errOut == "" {
+			errOut = strings.TrimSpace(stdout.String())
+		}
+		errOut = redactSecrets(errOut, token, encodedAuth)
+		subDesc := strings.Join(subArgs, " ")
+		if errOut != "" {
+			return "", fmt.Errorf("git %s: %w: %s", subDesc, err, errOut)
+		}
+		return "", fmt.Errorf("git %s: %w", subDesc, err)
+	}
+	return stdout.String(), nil
+}
+
+func redactSecrets(s string, secrets ...string) string {
+	out := s
+	for _, sec := range secrets {
+		if sec != "" {
+			out = strings.ReplaceAll(out, sec, "[REDACTED]")
+		}
+	}
+	return out
+}
+
+func validateRepoURLNoEmbeddedCreds(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil
+	}
+	if (u.Scheme == "http" || u.Scheme == "https") && u.User != nil {
+		return errors.New("repoHTTPS must not embed credentials in URL")
+	}
+	return nil
+}
+
+func validateRunID(runID string) error {
+	trimmed := strings.TrimSpace(runID)
+	if trimmed == "" {
+		return errors.New("runID is required")
+	}
+	if trimmed != runID {
+		return fmt.Errorf("runID %q must not have leading/trailing whitespace", runID)
+	}
+	if trimmed == "." || trimmed == ".." || strings.Contains(trimmed, "..") || strings.ContainsAny(trimmed, "/\\\x00") {
+		return fmt.Errorf("invalid runID %q", runID)
+	}
+	return nil
+}
+
+func (r *Runner) workspacePath(runID string) (string, error) {
+	if err := validateRunID(runID); err != nil {
+		return "", err
+	}
+	baseAbs, err := filepath.Abs(r.baseWorkDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve baseWorkDir: %w", err)
+	}
+	wsDir := filepath.Join(baseAbs, runID)
+	rel, err := filepath.Rel(baseAbs, wsDir)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("workspace path %q escapes baseWorkDir", wsDir)
+	}
+	return wsDir, nil
+}
