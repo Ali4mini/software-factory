@@ -14,10 +14,7 @@ import (
 	"time"
 
 	"github.com/Ali4mini/software-factory/internal/config"
-	"github.com/Ali4mini/software-factory/internal/queue"
 )
-
-var _ queue.PreemptionMonitor = (*Monitor)(nil)
 
 type fakeProbe struct {
 	mu          sync.Mutex

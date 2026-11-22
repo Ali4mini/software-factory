@@ -27,6 +27,7 @@ import (
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/harness"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
+	"github.com/Ali4mini/software-factory/internal/preemption"
 	"github.com/Ali4mini/software-factory/internal/queue"
 	"github.com/Ali4mini/software-factory/internal/sandbox"
 	"github.com/Ali4mini/software-factory/internal/statemachine"
@@ -207,9 +208,19 @@ func runServe(args []string, stderr io.Writer) error {
 	})
 
 	scheduler := queue.NewScheduler(st, engine, queue.Config{
-		Concurrency: *concurrency,
-		Logger:      logger,
+		Concurrency:   *concurrency,
+		Logger:        logger,
+		OrphanSweeper: sbRunner,
+		Project:       cfg.Project.Name,
 	})
+	preemptMonitor := preemption.NewMonitor(cfg.Preemption, nil)
+	scheduler.AttachPreemptionMonitor(preemptMonitor)
+
+	recoverCtx, recoverCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if err := scheduler.RecoverOnStartup(recoverCtx); err != nil {
+		logger.Warn("startup recovery encountered errors", "error", err)
+	}
+	recoverCancel()
 
 	apiSrv := api.NewServer(api.ServerDeps{
 		Config:       cfg,

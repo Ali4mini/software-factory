@@ -302,6 +302,38 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 	return res, nil
 }
 
+// CleanupContainers forcefully removes any containers labeled with `factory.run=<runID>`
+// while leaving the run's workspace directory intact (used when checkpoint-preempting
+// a run that will resume later).
+func (r *Runner) CleanupContainers(ctx context.Context, runID string) error {
+	if err := validateRunID(runID); err != nil {
+		return err
+	}
+	if r.docker == nil {
+		return nil
+	}
+
+	filterArgs := filters.NewArgs(filters.Arg("label", "factory.run="+runID))
+	containers, err := r.docker.ContainerList(ctx, container.ListOptions{
+		All:     true,
+		Filters: filterArgs,
+	})
+	if err != nil {
+		return fmt.Errorf("list containers for run %s: %w", runID, err)
+	}
+
+	var errs []error
+	for _, ctr := range containers {
+		if rmErr := r.docker.ContainerRemove(ctx, ctr.ID, container.RemoveOptions{
+			Force:         true,
+			RemoveVolumes: true,
+		}); rmErr != nil {
+			errs = append(errs, fmt.Errorf("remove container %s for run %s: %w", ctr.ID, runID, rmErr))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // CleanupRun forcefully removes any containers labeled with `factory.run=<runID>`
 // and deletes the run's workspace directory under baseWorkDir.
 func (r *Runner) CleanupRun(ctx context.Context, runID string) error {
@@ -310,25 +342,8 @@ func (r *Runner) CleanupRun(ctx context.Context, runID string) error {
 	}
 
 	var errs []error
-
-	if r.docker != nil {
-		filterArgs := filters.NewArgs(filters.Arg("label", "factory.run="+runID))
-		containers, err := r.docker.ContainerList(ctx, container.ListOptions{
-			All:     true,
-			Filters: filterArgs,
-		})
-		if err != nil {
-			errs = append(errs, fmt.Errorf("list containers for run %s: %w", runID, err))
-		} else {
-			for _, ctr := range containers {
-				if rmErr := r.docker.ContainerRemove(ctx, ctr.ID, container.RemoveOptions{
-					Force:         true,
-					RemoveVolumes: true,
-				}); rmErr != nil {
-					errs = append(errs, fmt.Errorf("remove container %s for run %s: %w", ctr.ID, runID, rmErr))
-				}
-			}
-		}
+	if err := r.CleanupContainers(ctx, runID); err != nil {
+		errs = append(errs, err)
 	}
 
 	if strings.TrimSpace(r.baseWorkDir) != "" {
@@ -341,6 +356,47 @@ func (r *Runner) CleanupRun(ctx context.Context, runID string) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// SweepOrphans lists all Docker containers (running or stopped) labeled with
+// `factory.project=<project>` (defaulting to the runner's configured project
+// when project is empty), forcefully removes each one along with its volumes,
+// and returns the removed container IDs.
+func (r *Runner) SweepOrphans(ctx context.Context, project string) ([]string, error) {
+	if r.docker == nil {
+		return nil, errors.New("docker client is nil")
+	}
+
+	targetProject := strings.TrimSpace(project)
+	if targetProject == "" {
+		targetProject = r.projectName
+	}
+	if targetProject == "" {
+		return nil, errors.New("project name is required to sweep orphan containers")
+	}
+
+	filterArgs := filters.NewArgs(filters.Arg("label", "factory.project="+targetProject))
+	containers, err := r.docker.ContainerList(ctx, container.ListOptions{
+		All:     true,
+		Filters: filterArgs,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list orphan containers for project %s: %w", targetProject, err)
+	}
+
+	removed := make([]string, 0, len(containers))
+	var errs []error
+	for _, ctr := range containers {
+		if rmErr := r.docker.ContainerRemove(ctx, ctr.ID, container.RemoveOptions{
+			Force:         true,
+			RemoveVolumes: true,
+		}); rmErr != nil {
+			errs = append(errs, fmt.Errorf("remove orphan container %s: %w", ctr.ID, rmErr))
+			continue
+		}
+		removed = append(removed, ctr.ID)
+	}
+	return removed, errors.Join(errs...)
 }
 
 func wrapCommandWithOAuthCopy(command []string) []string {

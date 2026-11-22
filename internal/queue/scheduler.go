@@ -25,9 +25,11 @@ type RunExecutor interface {
 	ExecuteRun(ctx context.Context, runID string) error
 }
 
-// PreemptionMonitor controls whether host resources currently permit admitting new runs.
+// PreemptionMonitor controls whether host resources currently permit admitting new runs
+// and watches host load/RAM/CI signals to preempt active runs.
 type PreemptionMonitor interface {
 	ShouldAdmit() (bool, string)
+	Watch(ctx context.Context, onPreempt func(reason string))
 }
 
 // Compile-time check guaranteeing *statemachine.Engine implements RunExecutor.
@@ -35,14 +37,16 @@ var _ RunExecutor = (*statemachine.Engine)(nil)
 
 // Config configures the concurrency-bounded run queue Scheduler.
 type Config struct {
-	Concurrency  int
-	PollInterval time.Duration
-	Logger       *slog.Logger
+	Concurrency   int
+	PollInterval  time.Duration
+	Logger        *slog.Logger
+	OrphanSweeper OrphanSweeper
+	Project       string
 }
 
 // Scheduler polls queued and preempted runs from SQLite and executes them up to
 // the configured concurrency cap, supporting pause/resume, operator cancellation,
-// and preemption monitor admission gating.
+// preemption monitor admission gating, and startup crash recovery.
 type Scheduler struct {
 	store    *store.Store
 	executor RunExecutor
@@ -53,6 +57,8 @@ type Scheduler struct {
 	concurrency  int
 	pollInterval time.Duration
 	monitor      PreemptionMonitor
+	sweeper      OrphanSweeper
+	project      string
 	active       map[string]context.CancelCauseFunc
 
 	notifyCh chan struct{}
@@ -80,18 +86,11 @@ func NewScheduler(st *store.Store, executor RunExecutor, cfg Config) *Scheduler 
 		logger:       logger,
 		concurrency:  concurrency,
 		pollInterval: pollInterval,
+		sweeper:      cfg.OrphanSweeper,
+		project:      strings.TrimSpace(cfg.Project),
 		active:       make(map[string]context.CancelCauseFunc),
 		notifyCh:     make(chan struct{}, 1),
 	}
-}
-
-// AttachPreemptionMonitor registers a host resource / CI preemption monitor whose
-// ShouldAdmit() check gates new run admission.
-func (s *Scheduler) AttachPreemptionMonitor(m PreemptionMonitor) {
-	s.mu.Lock()
-	s.monitor = m
-	s.mu.Unlock()
-	s.signal()
 }
 
 // SetConcurrency dynamically adjusts the maximum number of concurrently executing runs.
@@ -252,6 +251,8 @@ func (s *Scheduler) Start(ctx context.Context) error {
 		return errors.New("queue: executor is nil")
 	}
 
+	s.startPreemptionWatcher(ctx)
+
 	ticker := time.NewTicker(s.pollInterval)
 	defer ticker.Stop()
 
@@ -309,6 +310,13 @@ func (s *Scheduler) admit(ctx context.Context) {
 		if s.paused || len(s.active) >= s.concurrency {
 			s.mu.Unlock()
 			return
+		}
+		if s.monitor != nil {
+			if ok, reason := s.monitor.ShouldAdmit(); !ok {
+				s.mu.Unlock()
+				s.logger.Debug("admission held by preemption monitor", "reason", reason)
+				return
+			}
 		}
 		if _, alreadyActive := s.active[run.ID]; alreadyActive {
 			s.mu.Unlock()
@@ -371,6 +379,14 @@ func (s *Scheduler) signal() {
 }
 
 func (s *Scheduler) recordAuditEvent(runID, eventType, actorID string, payload any) {
+	s.recordEvent(runID, eventType, "human", actorID, payload)
+}
+
+func (s *Scheduler) recordSystemEvent(runID, eventType, actorID string, payload any) {
+	s.recordEvent(runID, eventType, "system", actorID, payload)
+}
+
+func (s *Scheduler) recordEvent(runID, eventType, actorType, actorID string, payload any) {
 	if s.store == nil {
 		return
 	}
@@ -386,11 +402,11 @@ func (s *Scheduler) recordAuditEvent(runID, eventType, actorID string, payload a
 	if _, err := s.store.AppendEvent(bgCtx, store.Event{
 		RunID:       runID,
 		EventType:   eventType,
-		ActorType:   "human",
+		ActorType:   actorType,
 		ActorID:     actorID,
 		PayloadJSON: raw,
 		CreatedAt:   time.Now().UTC(),
 	}); err != nil {
-		s.logger.Warn("failed to record scheduler audit event", "event_type", eventType, "error", err)
+		s.logger.Warn("failed to record scheduler event", "event_type", eventType, "error", err)
 	}
 }

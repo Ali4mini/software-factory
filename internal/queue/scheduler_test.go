@@ -5,10 +5,11 @@ import (
 	"errors"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Ali4mini/software-factory/internal/config"
+	"github.com/Ali4mini/software-factory/internal/preemption"
 	"github.com/Ali4mini/software-factory/internal/statemachine"
 	"github.com/Ali4mini/software-factory/internal/store"
 )
@@ -34,17 +35,6 @@ func (f *fakeExecutor) count() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.executed)
-}
-
-type fakePreemptionMonitor struct {
-	admit atomic.Bool
-}
-
-func (m *fakePreemptionMonitor) ShouldAdmit() (bool, string) {
-	if m.admit.Load() {
-		return true, ""
-	}
-	return false, "host load high"
 }
 
 func openQueueTestStore(t *testing.T) *store.Store {
@@ -128,8 +118,13 @@ func TestScheduler_PauseResumeAndCancel(t *testing.T) {
 	}
 
 	// Also verify PreemptionMonitor gate works when attached.
-	mon := &fakePreemptionMonitor{}
-	mon.admit.Store(true)
+	probe := newHealthyTestProbe()
+	mon := preemption.NewMonitor(config.PreemptionConfig{
+		Enabled:         true,
+		PollInterval:    5 * time.Millisecond,
+		MaxLoadAvgRatio: 0.85,
+		MinFreeMemMB:    512,
+	}, probe).WithHealthyStreak(1)
 	sched.AttachPreemptionMonitor(mon)
 
 	schedCtx, schedCancel := context.WithCancel(context.Background())
@@ -163,7 +158,20 @@ func TestScheduler_PauseResumeAndCancel(t *testing.T) {
 	}
 
 	// Block admission via preemption monitor, resume pause, verify still held until monitor admits.
-	mon.admit.Store(false)
+	probe.set(func(p *testSystemProbe) {
+		p.loadRatio = 1.50
+	})
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if ok, _ := mon.ShouldAdmit(); !ok {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if ok, _ := mon.ShouldAdmit(); ok {
+		t.Fatal("expected preemption monitor to block admission under high load")
+	}
+
 	sched.Resume("alireza")
 	if sched.IsPaused() {
 		t.Fatal("expected IsPaused() == false after Resume")
@@ -174,7 +182,9 @@ func TestScheduler_PauseResumeAndCancel(t *testing.T) {
 	}
 
 	// Allow admission -> run-1 should finish and run-3 should start.
-	mon.admit.Store(true)
+	probe.set(func(p *testSystemProbe) {
+		p.loadRatio = 0.20
+	})
 	select {
 	case <-run1Done:
 	case <-time.After(2 * time.Second):
@@ -276,14 +286,10 @@ func TestScheduler_PreemptActiveDistinguishesPreemptionFromCancel(t *testing.T) 
 		},
 	}
 
-	mon := &fakePreemptionMonitor{}
-	mon.admit.Store(true)
-
 	sched := NewScheduler(st, exec, Config{
 		Concurrency:  1,
 		PollInterval: 15 * time.Millisecond,
 	})
-	sched.AttachPreemptionMonitor(mon)
 
 	schedCtx, schedCancel := context.WithCancel(context.Background())
 	doneCh := make(chan error, 1)
@@ -297,8 +303,8 @@ func TestScheduler_PreemptActiveDistinguishesPreemptionFromCancel(t *testing.T) 
 		t.Fatal("timed out waiting for run-p1 to start")
 	}
 
-	// Block further admission before triggering preemption so run-p1 stays preempted.
-	mon.admit.Store(false)
+	// Pause further admission before triggering preemption so run-p1 stays preempted.
+	sched.Pause("test")
 	preempted := sched.PreemptActive("ci runner active")
 	if len(preempted) != 1 || preempted[0] != "run-p1" {
 		t.Fatalf("PreemptActive returned %v, want [run-p1]", preempted)

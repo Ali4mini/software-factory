@@ -55,6 +55,15 @@ func (r *Runner) PrepareWorkspace(ctx context.Context, runID, repoHTTPS, baseBra
 	if err := os.MkdirAll(r.baseWorkDir, 0o755); err != nil {
 		return "", fmt.Errorf("create base work dir %s: %w", r.baseWorkDir, err)
 	}
+
+	// If the workspace already exists as a valid git checkout on the expected branch
+	// (e.g. resuming after preemption or crash), reuse it intact so completed build
+	// edits are preserved for verify/review. Callers re-running an interrupted build
+	// explicitly invoke ResetWorkingTree to discard partial dirty edits.
+	if r.canReuseWorkspace(ctx, wsDir, branch) {
+		return wsDir, nil
+	}
+
 	if err := os.RemoveAll(wsDir); err != nil {
 		return "", fmt.Errorf("reset workspace %s: %w", wsDir, err)
 	}
@@ -70,6 +79,37 @@ func (r *Runner) PrepareWorkspace(ctx context.Context, runID, repoHTTPS, baseBra
 	}
 
 	return wsDir, nil
+}
+
+// ResetWorkingTree discards uncommitted tracked modifications (`git reset --hard HEAD`)
+// and removes untracked files (`git clean -fd`) in workspaceDir. Used when resuming
+// an interrupted build step on a reused workspace so partial edits do not pollute retry.
+func (r *Runner) ResetWorkingTree(ctx context.Context, workspaceDir string) error {
+	if strings.TrimSpace(workspaceDir) == "" {
+		return errors.New("workspaceDir is required")
+	}
+	if _, err := runGit(ctx, workspaceDir, "", "reset", "--hard", "HEAD"); err != nil {
+		return fmt.Errorf("git reset --hard HEAD: %w", err)
+	}
+	if _, err := runGit(ctx, workspaceDir, "", "clean", "-fd"); err != nil {
+		return fmt.Errorf("git clean -fd: %w", err)
+	}
+	return nil
+}
+
+func (r *Runner) canReuseWorkspace(ctx context.Context, wsDir, branch string) bool {
+	if info, err := os.Stat(filepath.Join(wsDir, ".git")); err != nil || !info.IsDir() {
+		return false
+	}
+	inside, err := runGit(ctx, wsDir, "", "rev-parse", "--is-inside-work-tree")
+	if err != nil || strings.TrimSpace(inside) != "true" {
+		return false
+	}
+	currentBranch, err := runGit(ctx, wsDir, "", "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil || strings.TrimSpace(currentBranch) != branch {
+		return false
+	}
+	return true
 }
 
 // DiffStats computes the changed files, total added+deleted lines, and unified

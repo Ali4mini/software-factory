@@ -50,6 +50,7 @@ type fakeDockerAPI struct {
 	stdoutByCall       []string
 	stderrByCall       []string
 	listContainers     []container.Summary
+	removeErrByID      map[string]error
 }
 
 func (f *fakeDockerAPI) ContainerCreate(_ context.Context, cfg *container.Config, hostCfg *container.HostConfig, _ *network.NetworkingConfig, _ *ocispec.Platform, containerName string) (container.CreateResponse, error) {
@@ -149,6 +150,11 @@ func (f *fakeDockerAPI) ContainerRemove(_ context.Context, containerID string, o
 		ID      string
 		Options container.RemoveOptions
 	}{ID: containerID, Options: options})
+	if f.removeErrByID != nil {
+		if err, ok := f.removeErrByID[containerID]; ok {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -830,3 +836,158 @@ func TestDocker_DevcontainerImageFallbackAndResourceParsing(t *testing.T) {
 		t.Fatalf("expected only SAFE=1 in env, got %v", call.Config.Env)
 	}
 }
+
+func TestDocker_SweepOrphans_RemovesProjectContainersAndHandlesFallback(t *testing.T) {
+	t.Run("sweeps explicit project containers with force and remove volumes", func(t *testing.T) {
+		fake := &fakeDockerAPI{
+			listContainers: []container.Summary{
+				{ID: "orphan-a"},
+				{ID: "orphan-b"},
+			},
+		}
+		r := NewRunner(fake, config.SandboxConfig{}, t.TempDir())
+
+		removed, err := r.SweepOrphans(context.Background(), "my-web-app")
+		if err != nil {
+			t.Fatalf("SweepOrphans error = %v", err)
+		}
+		if len(removed) != 2 || removed[0] != "orphan-a" || removed[1] != "orphan-b" {
+			t.Fatalf("removed = %v, want [orphan-a orphan-b]", removed)
+		}
+		if len(fake.listCalls) != 1 {
+			t.Fatalf("listCalls = %d, want 1", len(fake.listCalls))
+		}
+		if !fake.listCalls[0].All {
+			t.Fatal("expected ContainerList All=true")
+		}
+		labels := fake.listCalls[0].Filters.Get("label")
+		if len(labels) != 1 || labels[0] != "factory.project=my-web-app" {
+			t.Fatalf("label filter = %v, want [factory.project=my-web-app]", labels)
+		}
+		if len(fake.removeCalls) != 2 {
+			t.Fatalf("removeCalls = %d, want 2", len(fake.removeCalls))
+		}
+		for i, rm := range fake.removeCalls {
+			if !rm.Options.Force || !rm.Options.RemoveVolumes {
+				t.Fatalf("removeCalls[%d] options = %+v, want Force=true RemoveVolumes=true", i, rm.Options)
+			}
+		}
+	})
+
+	t.Run("falls back to runner projectName when project argument is empty", func(t *testing.T) {
+		fake := &fakeDockerAPI{
+			listContainers: []container.Summary{
+				{ID: "orphan-default"},
+			},
+		}
+		r := NewRunner(fake, config.SandboxConfig{}, t.TempDir()).WithProject("default-proj")
+
+		removed, err := r.SweepOrphans(context.Background(), "")
+		if err != nil {
+			t.Fatalf("SweepOrphans error = %v", err)
+		}
+		if len(removed) != 1 || removed[0] != "orphan-default" {
+			t.Fatalf("removed = %v, want [orphan-default]", removed)
+		}
+		labels := fake.listCalls[0].Filters.Get("label")
+		if len(labels) != 1 || labels[0] != "factory.project=default-proj" {
+			t.Fatalf("label filter = %v, want [factory.project=default-proj]", labels)
+		}
+	})
+
+	t.Run("rejects empty project when runner has no default project", func(t *testing.T) {
+		fake := &fakeDockerAPI{}
+		r := NewRunner(fake, config.SandboxConfig{}, t.TempDir())
+		if _, err := r.SweepOrphans(context.Background(), ""); err == nil {
+			t.Fatal("expected error when both project argument and runner projectName are empty")
+		}
+	})
+
+	t.Run("continues removing remaining containers on partial error", func(t *testing.T) {
+		fake := &fakeDockerAPI{
+			listContainers: []container.Summary{
+				{ID: "ctr-fail"},
+				{ID: "ctr-ok"},
+			},
+			removeErrByID: map[string]error{
+				"ctr-fail": errors.New("permission denied"),
+			},
+		}
+		r := NewRunner(fake, config.SandboxConfig{}, t.TempDir()).WithProject("proj")
+		removed, err := r.SweepOrphans(context.Background(), "")
+		if err == nil {
+			t.Fatal("expected partial removal error")
+		}
+		if len(removed) != 1 || removed[0] != "ctr-ok" {
+			t.Fatalf("removed = %v, want [ctr-ok]", removed)
+		}
+	})
+}
+
+func TestGit_PrepareWorkspaceReuseAndResetWorkingTree(t *testing.T) {
+	bareRepo := setupBareRepo(t)
+	baseWorkDir := t.TempDir()
+	runner := NewRunner(nil, config.SandboxConfig{}, baseWorkDir)
+	ctx := context.Background()
+
+	wsDir, err := runner.PrepareWorkspace(ctx, "run-reuse", bareRepo, "main", "factory/issue-201", "")
+	if err != nil {
+		t.Fatalf("initial PrepareWorkspace error = %v", err)
+	}
+
+	// Simulate edits from a completed or partial build.
+	readmePath := filepath.Join(wsDir, "README.md")
+	untrackedPath := filepath.Join(wsDir, "partial.tmp")
+	if err := os.WriteFile(readmePath, []byte("# Demo\ninitial line\nWIP edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(untrackedPath, []byte("untracked partial artifact\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-calling PrepareWorkspace on the same branch preserves the existing workspace
+	// (critical when resuming mid-loop at verify/review after build completed).
+	wsDir2, err := runner.PrepareWorkspace(ctx, "run-reuse", bareRepo, "main", "factory/issue-201", "")
+	if err != nil {
+		t.Fatalf("resumed PrepareWorkspace error = %v", err)
+	}
+	if wsDir2 != wsDir {
+		t.Fatalf("resumed wsDir = %q, want %q", wsDir2, wsDir)
+	}
+	gotReadme, err := os.ReadFile(readmePath)
+	if err != nil {
+		t.Fatalf("read README.md after reuse: %v", err)
+	}
+	if !strings.Contains(string(gotReadme), "WIP edit") {
+		t.Fatalf("PrepareWorkspace unexpectedly wiped existing workspace edits: %q", string(gotReadme))
+	}
+	if _, err := os.Stat(untrackedPath); err != nil {
+		t.Fatalf("expected untracked file to remain until explicit ResetWorkingTree: %v", err)
+	}
+
+	// Explicit ResetWorkingTree resets dirty tracked edits and removes untracked files.
+	if err := runner.ResetWorkingTree(ctx, wsDir); err != nil {
+		t.Fatalf("ResetWorkingTree error = %v", err)
+	}
+	resetReadme, err := os.ReadFile(readmePath)
+	if err != nil {
+		t.Fatalf("read README.md after reset: %v", err)
+	}
+	if strings.Contains(string(resetReadme), "WIP edit") {
+		t.Fatalf("ResetWorkingTree did not reset tracked file: %q", string(resetReadme))
+	}
+	if _, err := os.Stat(untrackedPath); !os.IsNotExist(err) {
+		t.Fatalf("ResetWorkingTree did not remove untracked file; stat err=%v", err)
+	}
+
+	// Preparing with a different branch cleanly re-clones onto the requested branch.
+	wsDir3, err := runner.PrepareWorkspace(ctx, "run-reuse", bareRepo, "main", "factory/issue-202", "")
+	if err != nil {
+		t.Fatalf("PrepareWorkspace different branch error = %v", err)
+	}
+	branch := runGitTestCmd(t, wsDir3, "rev-parse", "--abbrev-ref", "HEAD")
+	if branch != "factory/issue-202" {
+		t.Fatalf("branch = %q, want factory/issue-202", branch)
+	}
+}
+

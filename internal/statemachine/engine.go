@@ -57,6 +57,19 @@ type SandboxRunner interface {
 	CleanupRun(ctx context.Context, runID string) error
 }
 
+// containerCleaner is optionally implemented by SandboxRunner implementations
+// that can tear down containers without deleting the host workspace directory
+// during checkpointed preemption.
+type containerCleaner interface {
+	CleanupContainers(ctx context.Context, runID string) error
+}
+
+// workingTreeResetter is optionally implemented by SandboxRunner implementations
+// that can reset partial dirty git working-tree edits before resuming an interrupted build.
+type workingTreeResetter interface {
+	ResetWorkingTree(ctx context.Context, workspaceDir string) error
+}
+
 // PluginCaller abstracts JSON-RPC 2.0 plugin calls and lifecycle hook dispatch.
 type PluginCaller interface {
 	Call(ctx context.Context, pluginName, method string, params, out any) error
@@ -65,8 +78,10 @@ type PluginCaller interface {
 
 // Compile-time checks guaranteeing real implementations satisfy Engine interfaces.
 var (
-	_ SandboxRunner = (*sandbox.Runner)(nil)
-	_ PluginCaller  = (*pluginhost.Host)(nil)
+	_ SandboxRunner       = (*sandbox.Runner)(nil)
+	_ containerCleaner    = (*sandbox.Runner)(nil)
+	_ workingTreeResetter = (*sandbox.Runner)(nil)
+	_ PluginCaller        = (*pluginhost.Host)(nil)
 )
 
 // CreateIssueParams mirrors plugins/github source.create_issue request parameters.
@@ -292,9 +307,15 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			if bgRun, bgErr := e.store.GetRun(bgCtx, runID); bgErr == nil && !isTerminalStatus(bgRun.Status) {
-				return e.handleInterrupted(ctx, bgRun, nil, func() {
+				return e.handleInterrupted(ctx, bgRun, nil, func(preserveWorkspace bool) {
 					cleanupCtx, cCancel := context.WithTimeout(context.Background(), 30*time.Second)
 					defer cCancel()
+					if preserveWorkspace {
+						if cc, ok := e.sandbox.(containerCleaner); ok {
+							_ = cc.CleanupContainers(cleanupCtx, bgRun.ID)
+							return
+						}
+					}
 					_ = e.sandbox.CleanupRun(cleanupCtx, bgRun.ID)
 				})
 			}
@@ -307,27 +328,36 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 
 	var activeStep *store.Step
 	cleanedUp := false
-	cleanupOnce := func() {
+	cleanup := func(preserveWorkspace bool) {
 		if cleanedUp {
 			return
 		}
 		cleanedUp = true
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
+		if preserveWorkspace {
+			if cc, ok := e.sandbox.(containerCleaner); ok {
+				if rmErr := cc.CleanupContainers(cleanupCtx, run.ID); rmErr != nil {
+					e.logger.Warn("sandbox container cleanup failed", "run_id", run.ID, "error", rmErr)
+				}
+				return
+			}
+		}
 		if rmErr := e.sandbox.CleanupRun(cleanupCtx, run.ID); rmErr != nil {
 			e.logger.Warn("sandbox cleanup failed", "run_id", run.ID, "error", rmErr)
 		}
 	}
+	cleanupOnce := func() { cleanup(false) }
 	defer cleanupOnce()
 
 	if ctx.Err() != nil {
-		return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+		return e.handleInterrupted(ctx, run, activeStep, cleanup)
 	}
 
 	rctx, err := e.loadRunContext(ctx, run.ID)
 	if err != nil {
 		if ctx.Err() != nil {
-			return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+			return e.handleInterrupted(ctx, run, activeStep, cleanup)
 		}
 		return fmt.Errorf("statemachine: load run context %s: %w", run.ID, err)
 	}
@@ -348,7 +378,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 	}
 	run.AttemptCount++
 	run.Status = "running"
-	if err := e.persistRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("mark run %s running", run.ID)); err != nil {
+	if err := e.persistRun(ctx, run, activeStep, cleanup, fmt.Sprintf("mark run %s running", run.ID)); err != nil {
 		return err
 	}
 	e.appendEvent(ctx, run.ID, "", "run_started", "system", "engine", map[string]any{
@@ -366,7 +396,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 	)
 	if err != nil {
 		if ctx.Err() != nil {
-			return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+			return e.handleInterrupted(ctx, run, activeStep, cleanup)
 		}
 		return e.failRun(ctx, run, nil, cleanupOnce, fmt.Sprintf("prepare workspace failed: %v", err))
 	}
@@ -391,10 +421,10 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		})
 	} else {
 		if ctx.Err() != nil {
-			return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+			return e.handleInterrupted(ctx, run, activeStep, cleanup)
 		}
 		run.CurrentStep = "spec"
-		if err := e.persistRun(ctx, run, activeStep, cleanupOnce, "update run current_step=spec"); err != nil {
+		if err := e.persistRun(ctx, run, activeStep, cleanup, "update run current_step=spec"); err != nil {
 			return err
 		}
 
@@ -412,7 +442,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			StartedAt: time.Now().UTC(),
 		}
 		activeStep = &specStep
-		if err := e.persistStep(ctx, run, specStep, activeStep, cleanupOnce, "save running spec step"); err != nil {
+		if err := e.persistStep(ctx, run, specStep, activeStep, cleanup, "save running spec step"); err != nil {
 			return err
 		}
 
@@ -432,7 +462,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		})
 		if err != nil {
 			if ctx.Err() != nil {
-				return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+				return e.handleInterrupted(ctx, run, activeStep, cleanup)
 			}
 			return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("planner step failed: %v", err))
 		}
@@ -460,7 +490,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 				Summary:   planRes.Summary,
 				Questions: planRes.Questions,
 			})
-			if err := e.persistStep(ctx, run, specStep, activeStep, cleanupOnce, "save waiting_human spec step"); err != nil {
+			if err := e.persistStep(ctx, run, specStep, activeStep, cleanup, "save waiting_human spec step"); err != nil {
 				return err
 			}
 			activeStep = nil
@@ -468,7 +498,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			cleanupOnce()
 
 			run.Status = "waiting_human"
-			if err := e.persistRun(ctx, run, activeStep, cleanupOnce, "mark run waiting_human"); err != nil {
+			if err := e.persistRun(ctx, run, activeStep, cleanup, "mark run waiting_human"); err != nil {
 				return err
 			}
 			e.appendEvent(ctx, run.ID, specStep.ID, "waiting_human", "agent", plannerPlugin, map[string]any{
@@ -499,7 +529,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 					ParentIssue: run.IssueNumber,
 				}, &created); err != nil {
 					if ctx.Err() != nil {
-						return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+						return e.handleInterrupted(ctx, run, activeStep, cleanup)
 					}
 					return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("create child issue %q failed: %v", ci.Title, err))
 				}
@@ -517,7 +547,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 				Summary:     planRes.Summary,
 				ChildIssues: createdNums,
 			})
-			if err := e.persistStep(ctx, run, specStep, activeStep, cleanupOnce, "save split spec step"); err != nil {
+			if err := e.persistStep(ctx, run, specStep, activeStep, cleanup, "save split spec step"); err != nil {
 				return err
 			}
 			activeStep = nil
@@ -527,7 +557,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			doneAt := time.Now().UTC()
 			run.Status = "done"
 			run.FinishedAt = &doneAt
-			if err := e.persistRun(ctx, run, activeStep, cleanupOnce, "mark split parent run done"); err != nil {
+			if err := e.persistRun(ctx, run, activeStep, cleanup, "mark split parent run done"); err != nil {
 				return err
 			}
 			e.appendEvent(ctx, run.ID, specStep.ID, "issue_split", "agent", plannerPlugin, map[string]any{
@@ -553,7 +583,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		if planRes.Status == "failed" || planRes.Status == "needs_human" {
 			specStep.Status = "failed"
 			specStep.SummaryJSON = mustJSON(stepSummary{Summary: planRes.Summary})
-			if err := e.persistStep(ctx, run, specStep, activeStep, cleanupOnce, "save failed spec step"); err != nil {
+			if err := e.persistStep(ctx, run, specStep, activeStep, cleanup, "save failed spec step"); err != nil {
 				return err
 			}
 			e.emitHook(ctx, HookStepFinished, map[string]any{
@@ -575,7 +605,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			"summary": planRes.Summary,
 		}); err != nil {
 			if ctx.Err() != nil {
-				return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+				return e.handleInterrupted(ctx, run, activeStep, cleanup)
 			}
 			return fmt.Errorf("statemachine: save spec artifact: %w", err)
 		}
@@ -586,7 +616,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			RiskFlag:   planRes.RiskFlag,
 			RiskReason: planRes.RiskReason,
 		})
-		if err := e.persistStep(ctx, run, specStep, activeStep, cleanupOnce, "save completed spec step"); err != nil {
+		if err := e.persistStep(ctx, run, specStep, activeStep, cleanup, "save completed spec step"); err != nil {
 			return err
 		}
 		activeStep = nil
@@ -643,7 +673,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		for tierIndex := startTier; tierIndex < len(tiers); tierIndex++ {
 			if tierIndex != run.CurrentTier {
 				run.CurrentTier = tierIndex
-				if err := e.persistRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("persist tier escalation %d", tierIndex)); err != nil {
+				if err := e.persistRun(ctx, run, activeStep, cleanup, fmt.Sprintf("persist tier escalation %d", tierIndex)); err != nil {
 					return err
 				}
 				e.appendEvent(ctx, run.ID, "", "tier_escalated", "system", "engine", map[string]any{
@@ -666,7 +696,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 
 			for round := startRound; round <= maxRounds; round++ {
 				if ctx.Err() != nil {
-					return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+					return e.handleInterrupted(ctx, run, activeStep, cleanup)
 				}
 
 				skipBuild := hasUnresolvedCompletedStep(rctx.steps, "build", tierIndex, round, "verify", "review")
@@ -674,8 +704,21 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 
 				// 2a. build (Coder)
 				if !skipBuild && !skipVerify {
+					// When resuming an interrupted build step on a reused workspace,
+					// reset partial dirty git state before launching the coder again.
+					if hasInterruptedStep(rctx.steps, "build", tierIndex, round) {
+						if resetter, ok := e.sandbox.(workingTreeResetter); ok {
+							if resetErr := resetter.ResetWorkingTree(ctx, workspaceDir); resetErr != nil {
+								if ctx.Err() != nil {
+									return e.handleInterrupted(ctx, run, activeStep, cleanup)
+								}
+								return e.failRun(ctx, run, nil, cleanupOnce, fmt.Sprintf("reset dirty workspace before build resume: %v", resetErr))
+							}
+						}
+					}
+
 					run.CurrentStep = "build"
-					if err := e.persistRun(ctx, run, activeStep, cleanupOnce, "update run current_step=build"); err != nil {
+					if err := e.persistRun(ctx, run, activeStep, cleanup, "update run current_step=build"); err != nil {
 						return err
 					}
 
@@ -691,7 +734,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						StartedAt: time.Now().UTC(),
 					}
 					activeStep = &buildStep
-					if err := e.persistStep(ctx, run, buildStep, activeStep, cleanupOnce, "save running build step"); err != nil {
+					if err := e.persistStep(ctx, run, buildStep, activeStep, cleanup, "save running build step"); err != nil {
 						return err
 					}
 
@@ -712,7 +755,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 					})
 					if err != nil {
 						if ctx.Err() != nil {
-							return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+							return e.handleInterrupted(ctx, run, activeStep, cleanup)
 						}
 						priorFailure = fmt.Sprintf("coder error (tier %d round %d): %v", tierIndex, round, err)
 						now := time.Now().UTC()
@@ -722,7 +765,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 							Summary:       err.Error(),
 							FailureReason: priorFailure,
 						})
-						if pErr := e.persistStep(ctx, run, buildStep, activeStep, cleanupOnce, "save failed build step"); pErr != nil {
+						if pErr := e.persistStep(ctx, run, buildStep, activeStep, cleanup, "save failed build step"); pErr != nil {
 							return pErr
 						}
 						activeStep = nil
@@ -757,7 +800,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 							RiskFlag:      codeRes.RiskFlag,
 							RiskReason:    codeRes.RiskReason,
 						})
-						if pErr := e.persistStep(ctx, run, buildStep, activeStep, cleanupOnce, "save failed build step"); pErr != nil {
+						if pErr := e.persistStep(ctx, run, buildStep, activeStep, cleanup, "save failed build step"); pErr != nil {
 							return pErr
 						}
 						activeStep = nil
@@ -785,7 +828,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						RiskFlag:   codeRes.RiskFlag,
 						RiskReason: codeRes.RiskReason,
 					})
-					if err := e.persistStep(ctx, run, buildStep, activeStep, cleanupOnce, "save completed build step"); err != nil {
+					if err := e.persistStep(ctx, run, buildStep, activeStep, cleanup, "save completed build step"); err != nil {
 						return err
 					}
 					activeStep = nil
@@ -809,10 +852,10 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 				// 2b. verify (Deterministic checks)
 				if !skipVerify {
 					if ctx.Err() != nil {
-						return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+						return e.handleInterrupted(ctx, run, activeStep, cleanup)
 					}
 					run.CurrentStep = "verify"
-					if err := e.persistRun(ctx, run, activeStep, cleanupOnce, "update run current_step=verify"); err != nil {
+					if err := e.persistRun(ctx, run, activeStep, cleanup, "update run current_step=verify"); err != nil {
 						return err
 					}
 
@@ -826,13 +869,13 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						StartedAt: time.Now().UTC(),
 					}
 					activeStep = &verifyStep
-					if err := e.persistStep(ctx, run, verifyStep, activeStep, cleanupOnce, "save running verify step"); err != nil {
+					if err := e.persistStep(ctx, run, verifyStep, activeStep, cleanup, "save running verify step"); err != nil {
 						return err
 					}
 
 					verifyReport, verifyErr := e.sandbox.RunVerify(ctx, run.ID, workspaceDir, e.cfg.Verify)
 					if ctx.Err() != nil {
-						return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+						return e.handleInterrupted(ctx, run, activeStep, cleanup)
 					}
 
 					verifyJSON, _ := json.MarshalIndent(verifyReport, "", "  ")
@@ -855,7 +898,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 							FailureReason: priorFailure,
 							VerifySummary: verifySummary,
 						})
-						if pErr := e.persistStep(ctx, run, verifyStep, activeStep, cleanupOnce, "save failed verify step"); pErr != nil {
+						if pErr := e.persistStep(ctx, run, verifyStep, activeStep, cleanup, "save failed verify step"); pErr != nil {
 							return pErr
 						}
 						activeStep = nil
@@ -882,7 +925,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						Summary:       verifySummary,
 						VerifySummary: verifySummary,
 					})
-					if err := e.persistStep(ctx, run, verifyStep, activeStep, cleanupOnce, "save completed verify step"); err != nil {
+					if err := e.persistStep(ctx, run, verifyStep, activeStep, cleanup, "save completed verify step"); err != nil {
 						return err
 					}
 					activeStep = nil
@@ -904,18 +947,18 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 
 				// 2c. review (Independent reviewer)
 				if ctx.Err() != nil {
-					return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+					return e.handleInterrupted(ctx, run, activeStep, cleanup)
 				}
 				changedFiles, linesChanged, diffPatch, err = e.sandbox.DiffStats(ctx, workspaceDir, e.cfg.Project.DefaultBranch)
 				if err != nil {
 					if ctx.Err() != nil {
-						return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+						return e.handleInterrupted(ctx, run, activeStep, cleanup)
 					}
 					return e.failRun(ctx, run, nil, cleanupOnce, fmt.Sprintf("diff stats failed: %v", err))
 				}
 
 				run.CurrentStep = "review"
-				if err := e.persistRun(ctx, run, activeStep, cleanupOnce, "update run current_step=review"); err != nil {
+				if err := e.persistRun(ctx, run, activeStep, cleanup, "update run current_step=review"); err != nil {
 					return err
 				}
 
@@ -931,7 +974,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 					StartedAt: time.Now().UTC(),
 				}
 				activeStep = &reviewStep
-				if err := e.persistStep(ctx, run, reviewStep, activeStep, cleanupOnce, "save running review step"); err != nil {
+				if err := e.persistStep(ctx, run, reviewStep, activeStep, cleanup, "save running review step"); err != nil {
 					return err
 				}
 
@@ -960,7 +1003,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 				})
 				if err != nil {
 					if ctx.Err() != nil {
-						return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+						return e.handleInterrupted(ctx, run, activeStep, cleanup)
 					}
 					priorFailure = fmt.Sprintf("reviewer error: %v", err)
 					now := time.Now().UTC()
@@ -970,7 +1013,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						Summary:       err.Error(),
 						FailureReason: priorFailure,
 					})
-					if pErr := e.persistStep(ctx, run, reviewStep, activeStep, cleanupOnce, "save failed review step"); pErr != nil {
+					if pErr := e.persistStep(ctx, run, reviewStep, activeStep, cleanup, "save failed review step"); pErr != nil {
 						return pErr
 					}
 					activeStep = nil
@@ -1010,7 +1053,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						RiskFlag:         revRes.RiskFlag,
 						RiskReason:       revRes.RiskReason,
 					})
-					if pErr := e.persistStep(ctx, run, reviewStep, activeStep, cleanupOnce, "save failed review step"); pErr != nil {
+					if pErr := e.persistStep(ctx, run, reviewStep, activeStep, cleanup, "save failed review step"); pErr != nil {
 						return pErr
 					}
 					activeStep = nil
@@ -1043,7 +1086,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 					RiskFlag:      revRes.RiskFlag,
 					RiskReason:    revRes.RiskReason,
 				})
-				if err := e.persistStep(ctx, run, reviewStep, activeStep, cleanupOnce, "save completed review step"); err != nil {
+				if err := e.persistStep(ctx, run, reviewStep, activeStep, cleanup, "save completed review step"); err != nil {
 					return err
 				}
 				activeStep = nil
@@ -1082,10 +1125,10 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 
 	// --- Step 5: release (Risk evaluation, PR open, Auto-merge vs Hold for human) ---
 	if ctx.Err() != nil {
-		return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+		return e.handleInterrupted(ctx, run, activeStep, cleanup)
 	}
 	run.CurrentStep = "release"
-	if err := e.persistRun(ctx, run, activeStep, cleanupOnce, "update run current_step=release"); err != nil {
+	if err := e.persistRun(ctx, run, activeStep, cleanup, "update run current_step=release"); err != nil {
 		return err
 	}
 
@@ -1093,7 +1136,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		changedFiles, linesChanged, diffPatch, err = e.sandbox.DiffStats(ctx, workspaceDir, e.cfg.Project.DefaultBranch)
 		if err != nil {
 			if ctx.Err() != nil {
-				return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+				return e.handleInterrupted(ctx, run, activeStep, cleanup)
 			}
 			return e.failRun(ctx, run, nil, cleanupOnce, fmt.Sprintf("release diff stats failed: %v", err))
 		}
@@ -1121,7 +1164,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		StartedAt: time.Now().UTC(),
 	}
 	activeStep = &releaseStep
-	if err := e.persistStep(ctx, run, releaseStep, activeStep, cleanupOnce, "save running release step"); err != nil {
+	if err := e.persistStep(ctx, run, releaseStep, activeStep, cleanup, "save running release step"); err != nil {
 		return err
 	}
 
@@ -1147,7 +1190,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		MergeMethod:     e.cfg.Crew.Release.MergeMethod,
 	}, &releaseRes); err != nil {
 		if ctx.Err() != nil {
-			return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+			return e.handleInterrupted(ctx, run, activeStep, cleanup)
 		}
 		return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("release plugin failed: %v", err))
 	}
@@ -1177,7 +1220,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 
 	run.RiskLevel = riskResult.Level
 	run.RiskReasons = riskResult.Reasons
-	if err := e.persistRun(ctx, run, activeStep, cleanupOnce, "update run risk fields"); err != nil {
+	if err := e.persistRun(ctx, run, activeStep, cleanup, "update run risk fields"); err != nil {
 		return err
 	}
 
@@ -1195,7 +1238,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 
 	if err := e.sandbox.PushBranch(ctx, workspaceDir, run.Branch, e.githubToken); err != nil {
 		if ctx.Err() != nil {
-			return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+			return e.handleInterrupted(ctx, run, activeStep, cleanup)
 		}
 		return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("push branch %s failed: %v", run.Branch, err))
 	}
@@ -1210,14 +1253,14 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		Draft: false,
 	}, &prRes); err != nil {
 		if ctx.Err() != nil {
-			return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+			return e.handleInterrupted(ctx, run, activeStep, cleanup)
 		}
 		return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("open PR failed: %v", err))
 	}
 
 	run.PRNumber = prRes.PRNumber
 	run.PRURL = prRes.URL
-	if err := e.persistRun(ctx, run, activeStep, cleanupOnce, "persist opened PR info"); err != nil {
+	if err := e.persistRun(ctx, run, activeStep, cleanup, "persist opened PR info"); err != nil {
 		return err
 	}
 	e.appendEvent(ctx, run.ID, releaseStep.ID, "pr_opened", "plugin", e.githubPlugin, map[string]any{
@@ -1244,7 +1287,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			CommitTitle: prTitle,
 		}, &mergeRes); err != nil {
 			if ctx.Err() != nil {
-				return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+				return e.handleInterrupted(ctx, run, activeStep, cleanup)
 			}
 			return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("merge PR #%d failed: %v", prRes.PRNumber, err))
 		}
@@ -1505,16 +1548,17 @@ func (e *Engine) loadRunContext(ctx context.Context, runID string) (runContextDa
 	return data, nil
 }
 
-func (e *Engine) handleInterrupted(ctx context.Context, run *store.Run, activeStep *store.Step, cleanupOnce func()) error {
-	cleanupOnce()
+func (e *Engine) handleInterrupted(ctx context.Context, run *store.Run, activeStep *store.Step, cleanup func(preserveWorkspace bool)) error {
+	cause := context.Cause(ctx)
+	preempted := errors.Is(cause, ErrPreempted)
+	cleanup(preempted)
 
 	bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	cause := context.Cause(ctx)
 	now := time.Now().UTC()
 
-	if errors.Is(cause, ErrPreempted) {
+	if preempted {
 		if activeStep != nil {
 			activeStep.Status = "preempted"
 			activeStep.FinishedAt = &now
@@ -1690,24 +1734,35 @@ func resolveRoleTier(role config.RoleConfig, tierIndex int) (harnessName, model 
 	return harnessName, model
 }
 
-func (e *Engine) persistRun(ctx context.Context, run *store.Run, activeStep *store.Step, cleanupOnce func(), op string) error {
+func (e *Engine) persistRun(ctx context.Context, run *store.Run, activeStep *store.Step, cleanup func(preserveWorkspace bool), op string) error {
 	if err := e.store.UpdateRun(ctx, *run); err != nil {
 		if ctx.Err() != nil {
-			return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+			return e.handleInterrupted(ctx, run, activeStep, cleanup)
 		}
 		return fmt.Errorf("statemachine: %s: %w", op, err)
 	}
 	return nil
 }
 
-func (e *Engine) persistStep(ctx context.Context, run *store.Run, step store.Step, activeStep *store.Step, cleanupOnce func(), op string) error {
+func (e *Engine) persistStep(ctx context.Context, run *store.Run, step store.Step, activeStep *store.Step, cleanup func(preserveWorkspace bool), op string) error {
 	if err := e.store.SaveStep(ctx, step); err != nil {
 		if ctx.Err() != nil {
-			return e.handleInterrupted(ctx, run, activeStep, cleanupOnce)
+			return e.handleInterrupted(ctx, run, activeStep, cleanup)
 		}
 		return fmt.Errorf("statemachine: %s: %w", op, err)
 	}
 	return nil
+}
+
+func hasInterruptedStep(steps []store.Step, stepName string, tierIndex, round int) bool {
+	for _, st := range steps {
+		if st.StepName == stepName && st.TierIndex == tierIndex && st.Round == round {
+			if st.Status == "preempted" || st.Status == "running" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func hasUnresolvedCompletedStep(steps []store.Step, targetStep string, tierIndex, round int, laterSteps ...string) bool {
