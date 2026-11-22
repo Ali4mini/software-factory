@@ -1,0 +1,30 @@
+name: linear
+version: 0.1.0
+api: "^1"
+provides:
+  - kind: source
+  - kind: sink
+runtime:
+  type: container
+  image: ghcr.io/agency/factory-plugin-linear:0.1.0
+  protocol: http
+permissions:
+  network:
+    - api.linear.app
+  secrets:
+    - LINEAR_API_KEY
+  filesystem: none
+config:
+  team_key:
+    type: string
+    default: ENG
+  trigger_label:
+    type: string
+    default: factory
+  sync_comments:
+    type: bool
+    default: true
+hooks:
+  - on_pr_opened
+  - on_human_needed
+  - on_run_finished

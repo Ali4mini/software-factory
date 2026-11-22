@@ -1,0 +1,30 @@
+name: internal-chat
+version: 0.1.0
+api: "^1"
+provides:
+  - kind: source
+  - kind: sink
+runtime:
+  type: container
+  image: ghcr.io/agency/factory-plugin-internal-chat:0.1.0
+  protocol: http
+permissions:
+  network:
+    - chat.internal.example
+  secrets:
+    - INTERNAL_CHAT_TOKEN
+  filesystem: none
+config:
+  channel_id:
+    type: string
+    default: engineering
+  bot_mention:
+    type: string
+    default: "@factory"
+  reply_in_thread:
+    type: bool
+    default: true
+hooks:
+  - on_pr_opened
+  - on_human_needed
+  - on_run_finished

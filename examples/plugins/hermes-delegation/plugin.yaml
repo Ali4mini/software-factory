@@ -1,0 +1,26 @@
+name: hermes-delegation
+version: 0.1.0
+api: "^1"
+provides:
+  - kind: tool
+  - kind: agent
+    role: reviewer
+runtime:
+  type: container
+  image: ghcr.io/agency/factory-plugin-hermes-delegation:0.1.0
+  protocol: mcp
+  command: ["./hermes-delegation"]
+permissions:
+  network:
+    - nats.internal.example
+  secrets:
+    - HERMES_NATS_TOKEN
+  filesystem: run-workspace-ro
+config:
+  nats_subject:
+    type: string
+    default: hermes.tasks.delegate
+  timeout:
+    type: string
+    default: 10m
+hooks: []
