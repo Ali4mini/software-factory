@@ -1,0 +1,446 @@
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Config represents the v1 factory.yaml project configuration.
+type Config struct {
+	APIVersion string           `yaml:"api_version" json:"api_version"`
+	Project    ProjectConfig    `yaml:"project" json:"project"`
+	Sandbox    SandboxConfig    `yaml:"sandbox" json:"sandbox"`
+	Verify     VerifyConfig     `yaml:"verify" json:"verify"`
+	Crew       CrewConfig       `yaml:"crew" json:"crew"`
+	RiskPolicy RiskPolicy       `yaml:"risk_policy" json:"risk_policy"`
+	Retro      RetroConfig      `yaml:"retro" json:"retro"`
+	Preemption PreemptionConfig `yaml:"preemption" json:"preemption"`
+	Plugins    []PluginDecl     `yaml:"plugins" json:"plugins"`
+}
+
+// ProjectConfig defines repository identity and GitHub label conventions.
+type ProjectConfig struct {
+	Name          string `yaml:"name" json:"name"`
+	Repo          string `yaml:"repo" json:"repo"`
+	DefaultBranch string `yaml:"default_branch" json:"default_branch"`
+	BranchPrefix  string `yaml:"branch_prefix" json:"branch_prefix"`
+	TriggerLabel  string `yaml:"trigger_label" json:"trigger_label"`
+	WaitingLabel  string `yaml:"waiting_label" json:"waiting_label"`
+	RiskyLabel    string `yaml:"risky_label" json:"risky_label"`
+}
+
+// SandboxConfig defines resource caps and container settings for devcontainer steps.
+type SandboxConfig struct {
+	DevcontainerDir string        `yaml:"devcontainer_dir" json:"devcontainer_dir"`
+	Image           string        `yaml:"image,omitempty" json:"image,omitempty"`
+	CPULimit        string        `yaml:"cpu_limit" json:"cpu_limit"`
+	MemoryLimit     string        `yaml:"memory_limit" json:"memory_limit"`
+	IOWeight        int           `yaml:"io_weight" json:"io_weight"`
+	WorkDir         string        `yaml:"work_dir" json:"work_dir"`
+	StepTimeout     time.Duration `yaml:"step_timeout" json:"step_timeout"`
+	OAuthMountPath  string        `yaml:"oauth_mount_path,omitempty" json:"oauth_mount_path,omitempty"`
+}
+
+// VerifyCustomCheck defines an optional custom deterministic verification command.
+type VerifyCustomCheck struct {
+	Name    string `yaml:"name" json:"name"`
+	Command string `yaml:"command" json:"command"`
+}
+
+// VerifyConfig defines deterministic build, test, lint, and custom checks.
+type VerifyConfig struct {
+	Build  string              `yaml:"build,omitempty" json:"build,omitempty"`
+	Test   string              `yaml:"test" json:"test"`
+	Lint   string              `yaml:"lint" json:"lint"`
+	Custom []VerifyCustomCheck `yaml:"custom,omitempty" json:"custom,omitempty"`
+}
+
+// ModelTier defines a model tier and optional per-tier harness override.
+type ModelTier struct {
+	Model   string `yaml:"model" json:"model"`
+	Harness string `yaml:"harness,omitempty" json:"harness,omitempty"`
+}
+
+// RoleConfig defines plugin, harness, model tiers, and release options for a crew role.
+type RoleConfig struct {
+	Plugin      string      `yaml:"plugin" json:"plugin"`
+	Harness     string      `yaml:"harness,omitempty" json:"harness,omitempty"`
+	Tiers       []ModelTier `yaml:"tiers,omitempty" json:"tiers,omitempty"`
+	AutoMerge   bool        `yaml:"auto_merge,omitempty" json:"auto_merge,omitempty"`
+	MergeMethod string      `yaml:"merge_method,omitempty" json:"merge_method,omitempty"`
+}
+
+// CrewConfig defines retry limits and role configurations for the agent crew.
+type CrewConfig struct {
+	MaxRoundsPerTier int        `yaml:"max_rounds_per_tier" json:"max_rounds_per_tier"`
+	Planner          RoleConfig `yaml:"planner" json:"planner"`
+	Coder            RoleConfig `yaml:"coder" json:"coder"`
+	Reviewer         RoleConfig `yaml:"reviewer" json:"reviewer"`
+	Release          RoleConfig `yaml:"release" json:"release"`
+}
+
+// RiskPolicy defines project-specific risk escalation rules.
+type RiskPolicy struct {
+	Paths              []string `yaml:"paths" json:"paths"`
+	Labels             []string `yaml:"labels" json:"labels"`
+	MaxFilesChanged    int      `yaml:"max_files_changed" json:"max_files_changed"`
+	MaxLinesChanged    int      `yaml:"max_lines_changed" json:"max_lines_changed"`
+	HonorAgentRiskFlag bool     `yaml:"honor_agent_risk_flag" json:"honor_agent_risk_flag"`
+}
+
+// RetroConfig defines scheduled retrospective agent settings.
+type RetroConfig struct {
+	Enabled        bool   `yaml:"enabled" json:"enabled"`
+	Plugin         string `yaml:"plugin" json:"plugin"`
+	Harness        string `yaml:"harness" json:"harness"`
+	Model          string `yaml:"model" json:"model"`
+	ScanCron       string `yaml:"scan_cron" json:"scan_cron"`
+	PRCron         string `yaml:"pr_cron" json:"pr_cron"`
+	MaxPRsPerWeek  int    `yaml:"max_prs_per_week" json:"max_prs_per_week"`
+	MinOccurrences int    `yaml:"min_occurrences" json:"min_occurrences"`
+	CoreRepo       string `yaml:"core_repo" json:"core_repo"`
+}
+
+// PreemptionConfig defines host resource and CI preemption thresholds.
+type PreemptionConfig struct {
+	Enabled           bool          `yaml:"enabled" json:"enabled"`
+	PollInterval      time.Duration `yaml:"poll_interval" json:"poll_interval"`
+	MaxLoadAvgRatio   float64       `yaml:"max_load_avg_ratio" json:"max_load_avg_ratio"`
+	MinFreeMemMB      int           `yaml:"min_free_mem_mb" json:"min_free_mem_mb"`
+	CIProcessPatterns []string      `yaml:"ci_process_patterns" json:"ci_process_patterns"`
+	CILockFiles       []string      `yaml:"ci_lock_files" json:"ci_lock_files"`
+}
+
+// PluginDecl declares an installed built-in or external plugin in factory.yaml.
+type PluginDecl struct {
+	Name   string         `yaml:"name" json:"name"`
+	Source string         `yaml:"source" json:"source"`
+	Config map[string]any `yaml:"config,omitempty" json:"config,omitempty"`
+}
+
+// GrantedPermissions defines host-granted capabilities for a locked external plugin.
+type GrantedPermissions struct {
+	Network    []string `yaml:"network,omitempty" json:"network,omitempty"`
+	Secrets    []string `yaml:"secrets,omitempty" json:"secrets,omitempty"`
+	Filesystem string   `yaml:"filesystem,omitempty" json:"filesystem,omitempty"`
+}
+
+// LockedPlugin pins an external plugin's exact git commit, container digest, and permissions.
+type LockedPlugin struct {
+	Name               string             `yaml:"name" json:"name"`
+	Source             string             `yaml:"source" json:"source"`
+	Version            string             `yaml:"version" json:"version"`
+	Commit             string             `yaml:"commit" json:"commit"`
+	ImageDigest        string             `yaml:"image_digest" json:"image_digest"`
+	ManifestSHA256     string             `yaml:"manifest_sha256" json:"manifest_sha256"`
+	API                string             `yaml:"api" json:"api"`
+	GrantedPermissions GrantedPermissions `yaml:"granted_permissions" json:"granted_permissions"`
+}
+
+// Lockfile represents the v1 factory.lock plugin pin file.
+type Lockfile struct {
+	APIVersion  string         `yaml:"api_version" json:"api_version"`
+	CoreVersion string         `yaml:"core_version" json:"core_version"`
+	Plugins     []LockedPlugin `yaml:"plugins" json:"plugins"`
+}
+
+func defaultConfig() Config {
+	return Config{
+		Project: ProjectConfig{
+			DefaultBranch: "main",
+			BranchPrefix:  "factory/",
+			TriggerLabel:  "factory",
+			WaitingLabel:  "factory:waiting-human",
+			RiskyLabel:    "factory:needs-human",
+		},
+		Sandbox: SandboxConfig{
+			DevcontainerDir: ".devcontainer",
+			CPULimit:        "2.0",
+			MemoryLimit:     "4g",
+			IOWeight:        100,
+			WorkDir:         "/workspace",
+			StepTimeout:     30 * time.Minute,
+		},
+		Crew: CrewConfig{
+			MaxRoundsPerTier: 2,
+			Planner: RoleConfig{
+				Plugin:  "builtin/planner",
+				Harness: "claude-code",
+			},
+			Coder: RoleConfig{
+				Plugin:  "builtin/coder",
+				Harness: "claude-code",
+			},
+			Reviewer: RoleConfig{
+				Plugin:  "builtin/reviewer",
+				Harness: "claude-code",
+			},
+			Release: RoleConfig{
+				Plugin:      "builtin/release",
+				AutoMerge:   true,
+				MergeMethod: "squash",
+			},
+		},
+		RiskPolicy: RiskPolicy{
+			MaxFilesChanged:    25,
+			MaxLinesChanged:    800,
+			HonorAgentRiskFlag: true,
+		},
+		Retro: RetroConfig{
+			Enabled:        true,
+			Plugin:         "builtin/retro",
+			Harness:        "claude-code",
+			Model:          "claude-sonnet-4-6",
+			ScanCron:       "0 2 * * *",
+			PRCron:         "0 3 * * 1",
+			MaxPRsPerWeek:  3,
+			MinOccurrences: 3,
+			CoreRepo:       "Ali4mini/software-factory",
+		},
+		Preemption: PreemptionConfig{
+			Enabled:         true,
+			PollInterval:    10 * time.Second,
+			MaxLoadAvgRatio: 0.85,
+			MinFreeMemMB:    1024,
+		},
+	}
+}
+
+// Load reads, strictly decodes, applies defaults to, and validates a v1 factory.yaml file.
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+
+	cfg := defaultConfig()
+	if err := decodeStrictYAML(data, &cfg); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+
+	// Apply slice defaults only when omitted (nil), preserving explicit empty slices ([]).
+	if cfg.Preemption.CIProcessPatterns == nil {
+		cfg.Preemption.CIProcessPatterns = []string{"Runner.Worker", "gitlab-runner", "actions-runner"}
+	}
+	if cfg.Preemption.CILockFiles == nil {
+		cfg.Preemption.CILockFiles = []string{"/var/run/ci-active.lock"}
+	}
+
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("validate config %s: %w", path, err)
+	}
+	return &cfg, nil
+}
+
+// Validate checks all required fields, durations, bounds, and enums in Config.
+func (c *Config) Validate() error {
+	if c.APIVersion != "v1" {
+		return fmt.Errorf("api_version must be %q, got %q", "v1", c.APIVersion)
+	}
+	if strings.TrimSpace(c.Project.Name) == "" {
+		return errors.New("project.name is required")
+	}
+	if strings.TrimSpace(c.Project.Repo) == "" {
+		return errors.New("project.repo is required")
+	}
+	if strings.TrimSpace(c.Project.DefaultBranch) == "" {
+		return errors.New("project.default_branch is required")
+	}
+
+	if strings.TrimSpace(c.Sandbox.DevcontainerDir) == "" {
+		return errors.New("sandbox.devcontainer_dir is required")
+	}
+	if strings.TrimSpace(c.Sandbox.WorkDir) == "" {
+		return errors.New("sandbox.work_dir is required")
+	}
+	if c.Sandbox.IOWeight < 10 || c.Sandbox.IOWeight > 1000 {
+		return fmt.Errorf("sandbox.io_weight must be between 10 and 1000, got %d", c.Sandbox.IOWeight)
+	}
+	if c.Sandbox.StepTimeout <= 0 {
+		return fmt.Errorf("sandbox.step_timeout must be > 0, got %v", c.Sandbox.StepTimeout)
+	}
+
+	if strings.TrimSpace(c.Verify.Test) == "" {
+		return errors.New("verify.test is required")
+	}
+	if strings.TrimSpace(c.Verify.Lint) == "" {
+		return errors.New("verify.lint is required")
+	}
+	for i, chk := range c.Verify.Custom {
+		if strings.TrimSpace(chk.Name) == "" {
+			return fmt.Errorf("verify.custom[%d].name is required", i)
+		}
+		if strings.TrimSpace(chk.Command) == "" {
+			return fmt.Errorf("verify.custom[%d].command is required", i)
+		}
+	}
+
+	if c.Crew.MaxRoundsPerTier < 1 {
+		return fmt.Errorf("crew.max_rounds_per_tier must be >= 1, got %d", c.Crew.MaxRoundsPerTier)
+	}
+	for _, role := range []struct {
+		name string
+		cfg  RoleConfig
+	}{
+		{name: "planner", cfg: c.Crew.Planner},
+		{name: "coder", cfg: c.Crew.Coder},
+		{name: "reviewer", cfg: c.Crew.Reviewer},
+	} {
+		if strings.TrimSpace(role.cfg.Plugin) == "" {
+			return fmt.Errorf("crew.%s.plugin is required", role.name)
+		}
+		if len(role.cfg.Tiers) == 0 {
+			return fmt.Errorf("crew.%s.tiers must be non-empty", role.name)
+		}
+		for i, tier := range role.cfg.Tiers {
+			if strings.TrimSpace(tier.Model) == "" {
+				return fmt.Errorf("crew.%s.tiers[%d].model is required", role.name, i)
+			}
+		}
+	}
+
+	if strings.TrimSpace(c.Crew.Release.Plugin) == "" {
+		return errors.New("crew.release.plugin is required")
+	}
+	switch c.Crew.Release.MergeMethod {
+	case "squash", "merge", "rebase":
+	default:
+		return fmt.Errorf("crew.release.merge_method must be one of squash|merge|rebase, got %q", c.Crew.Release.MergeMethod)
+	}
+
+	if c.RiskPolicy.MaxFilesChanged < 0 {
+		return fmt.Errorf("risk_policy.max_files_changed must be >= 0, got %d", c.RiskPolicy.MaxFilesChanged)
+	}
+	if c.RiskPolicy.MaxLinesChanged < 0 {
+		return fmt.Errorf("risk_policy.max_lines_changed must be >= 0, got %d", c.RiskPolicy.MaxLinesChanged)
+	}
+
+	if c.Retro.Enabled {
+		if strings.TrimSpace(c.Retro.Plugin) == "" {
+			return errors.New("retro.plugin is required when retro is enabled")
+		}
+		if c.Retro.MaxPRsPerWeek < 0 {
+			return fmt.Errorf("retro.max_prs_per_week must be >= 0, got %d", c.Retro.MaxPRsPerWeek)
+		}
+		if c.Retro.MinOccurrences < 1 {
+			return fmt.Errorf("retro.min_occurrences must be >= 1, got %d", c.Retro.MinOccurrences)
+		}
+	}
+
+	if c.Preemption.Enabled {
+		if c.Preemption.PollInterval <= 0 {
+			return fmt.Errorf("preemption.poll_interval must be > 0, got %v", c.Preemption.PollInterval)
+		}
+		if c.Preemption.MaxLoadAvgRatio <= 0 {
+			return fmt.Errorf("preemption.max_load_avg_ratio must be > 0, got %v", c.Preemption.MaxLoadAvgRatio)
+		}
+		if c.Preemption.MinFreeMemMB < 0 {
+			return fmt.Errorf("preemption.min_free_mem_mb must be >= 0, got %d", c.Preemption.MinFreeMemMB)
+		}
+	}
+
+	for i, p := range c.Plugins {
+		if strings.TrimSpace(p.Name) == "" {
+			return fmt.Errorf("plugins[%d].name is required", i)
+		}
+		if strings.TrimSpace(p.Source) == "" {
+			return fmt.Errorf("plugins[%d].source is required", i)
+		}
+	}
+
+	return nil
+}
+
+// LoadLock reads, strictly decodes, and validates a v1 factory.lock file.
+func LoadLock(path string) (*Lockfile, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read lockfile %s: %w", path, err)
+	}
+
+	var lock Lockfile
+	if err := decodeStrictYAML(data, &lock); err != nil {
+		return nil, fmt.Errorf("parse lockfile %s: %w", path, err)
+	}
+
+	if err := lock.Validate(); err != nil {
+		return nil, fmt.Errorf("validate lockfile %s: %w", path, err)
+	}
+	return &lock, nil
+}
+
+// Validate checks schema version and pinned plugin digests/API constraints in Lockfile.
+func (l *Lockfile) Validate() error {
+	if l.APIVersion != "v1" {
+		return fmt.Errorf("api_version must be %q, got %q", "v1", l.APIVersion)
+	}
+	if strings.TrimSpace(l.CoreVersion) == "" {
+		return errors.New("core_version is required")
+	}
+
+	for i, p := range l.Plugins {
+		if strings.TrimSpace(p.Name) == "" {
+			return fmt.Errorf("plugins[%d].name is required", i)
+		}
+		if strings.TrimSpace(p.Source) == "" {
+			return fmt.Errorf("plugins[%d].source is required", i)
+		}
+		if strings.TrimSpace(p.Commit) == "" {
+			return fmt.Errorf("plugins[%d].commit is required", i)
+		}
+		if !isValidSHA256Digest(p.ImageDigest) {
+			return fmt.Errorf("plugins[%d].image_digest must be a non-empty sha256:<digest>, got %q", i, p.ImageDigest)
+		}
+		if !isValidSHA256Digest(p.ManifestSHA256) {
+			return fmt.Errorf("plugins[%d].manifest_sha256 must be a non-empty sha256:<digest>, got %q", i, p.ManifestSHA256)
+		}
+		if !isAPIv1Compatible(p.API) {
+			return fmt.Errorf("plugins[%d].api must satisfy ^1, got %q", i, p.API)
+		}
+		switch p.GrantedPermissions.Filesystem {
+		case "", "none", "run-workspace-ro", "run-workspace-rw":
+		default:
+			return fmt.Errorf("plugins[%d].granted_permissions.filesystem invalid: %q", i, p.GrantedPermissions.Filesystem)
+		}
+	}
+
+	return nil
+}
+
+func decodeStrictYAML(data []byte, out any) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(out); err != nil {
+		if errors.Is(err, io.EOF) {
+			return errors.New("empty YAML document")
+		}
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected multiple YAML documents")
+		}
+		return err
+	}
+	return nil
+}
+
+func isValidSHA256Digest(s string) bool {
+	if !strings.HasPrefix(s, "sha256:") {
+		return false
+	}
+	hexPart := strings.TrimPrefix(s, "sha256:")
+	return len(hexPart) > 0 && strings.TrimSpace(hexPart) == hexPart
+}
+
+func isAPIv1Compatible(api string) bool {
+	return api == "^1" || api == "1" || strings.HasPrefix(api, "1.") || strings.HasPrefix(api, "^1.")
+}

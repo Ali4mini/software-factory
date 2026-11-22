@@ -1,0 +1,504 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func writeTempFile(t *testing.T, name, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatalf("write temp file %s: %v", name, err)
+	}
+	return p
+}
+
+const minimalValidYAML = `
+api_version: v1
+project:
+  name: my-web-app
+  repo: owner/my-web-app
+verify:
+  test: "npm test"
+  lint: "npm run lint"
+crew:
+  planner:
+    tiers:
+      - { model: claude-sonnet-4-6 }
+  coder:
+    tiers:
+      - { model: claude-sonnet-4-6 }
+      - { model: claude-opus-4-6, harness: codex }
+  reviewer:
+    tiers:
+      - { model: claude-sonnet-4-6 }
+`
+
+func TestLoadConfig_DefaultsAndValidation(t *testing.T) {
+	t.Run("minimal valid config applies defaults and allows optional verify.build", func(t *testing.T) {
+		p := writeTempFile(t, "factory.yaml", minimalValidYAML)
+		cfg, err := Load(p)
+		if err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+
+		if cfg.APIVersion != "v1" {
+			t.Errorf("APIVersion = %q, want v1", cfg.APIVersion)
+		}
+		if cfg.Project.DefaultBranch != "main" {
+			t.Errorf("Project.DefaultBranch = %q, want main", cfg.Project.DefaultBranch)
+		}
+		if cfg.Project.BranchPrefix != "factory/" {
+			t.Errorf("Project.BranchPrefix = %q, want factory/", cfg.Project.BranchPrefix)
+		}
+		if cfg.Project.TriggerLabel != "factory" {
+			t.Errorf("Project.TriggerLabel = %q, want factory", cfg.Project.TriggerLabel)
+		}
+		if cfg.Project.WaitingLabel != "factory:waiting-human" {
+			t.Errorf("Project.WaitingLabel = %q, want factory:waiting-human", cfg.Project.WaitingLabel)
+		}
+		if cfg.Project.RiskyLabel != "factory:needs-human" {
+			t.Errorf("Project.RiskyLabel = %q, want factory:needs-human", cfg.Project.RiskyLabel)
+		}
+		if cfg.Sandbox.DevcontainerDir != ".devcontainer" {
+			t.Errorf("Sandbox.DevcontainerDir = %q, want .devcontainer", cfg.Sandbox.DevcontainerDir)
+		}
+		if cfg.Sandbox.CPULimit != "2.0" {
+			t.Errorf("Sandbox.CPULimit = %q, want 2.0", cfg.Sandbox.CPULimit)
+		}
+		if cfg.Sandbox.MemoryLimit != "4g" {
+			t.Errorf("Sandbox.MemoryLimit = %q, want 4g", cfg.Sandbox.MemoryLimit)
+		}
+		if cfg.Sandbox.IOWeight != 100 {
+			t.Errorf("Sandbox.IOWeight = %d, want 100", cfg.Sandbox.IOWeight)
+		}
+		if cfg.Sandbox.WorkDir != "/workspace" {
+			t.Errorf("Sandbox.WorkDir = %q, want /workspace", cfg.Sandbox.WorkDir)
+		}
+		if cfg.Sandbox.StepTimeout != 30*time.Minute {
+			t.Errorf("Sandbox.StepTimeout = %v, want 30m", cfg.Sandbox.StepTimeout)
+		}
+		if cfg.Verify.Build != "" {
+			t.Errorf("Verify.Build = %q, want empty", cfg.Verify.Build)
+		}
+		if cfg.Crew.MaxRoundsPerTier != 2 {
+			t.Errorf("Crew.MaxRoundsPerTier = %d, want 2", cfg.Crew.MaxRoundsPerTier)
+		}
+		if cfg.Crew.Planner.Plugin != "builtin/planner" || cfg.Crew.Planner.Harness != "claude-code" {
+			t.Errorf("Planner defaults = %+v", cfg.Crew.Planner)
+		}
+		if cfg.Crew.Coder.Tiers[1].Harness != "codex" {
+			t.Errorf("Coder tier 1 harness = %q, want codex", cfg.Crew.Coder.Tiers[1].Harness)
+		}
+		if !cfg.Crew.Release.AutoMerge || cfg.Crew.Release.MergeMethod != "squash" {
+			t.Errorf("Release defaults = %+v", cfg.Crew.Release)
+		}
+		if cfg.RiskPolicy.MaxFilesChanged != 25 || cfg.RiskPolicy.MaxLinesChanged != 800 || !cfg.RiskPolicy.HonorAgentRiskFlag {
+			t.Errorf("RiskPolicy defaults = %+v", cfg.RiskPolicy)
+		}
+		if !cfg.Retro.Enabled || cfg.Retro.MaxPRsPerWeek != 3 || cfg.Retro.MinOccurrences != 3 {
+			t.Errorf("Retro defaults = %+v", cfg.Retro)
+		}
+		if !cfg.Preemption.Enabled || cfg.Preemption.PollInterval != 10*time.Second || cfg.Preemption.MinFreeMemMB != 1024 {
+			t.Errorf("Preemption defaults = %+v", cfg.Preemption)
+		}
+		if len(cfg.Preemption.CIProcessPatterns) != 3 || len(cfg.Preemption.CILockFiles) != 1 {
+			t.Errorf("Preemption slices = patterns:%v locks:%v", cfg.Preemption.CIProcessPatterns, cfg.Preemption.CILockFiles)
+		}
+	})
+
+	t.Run("full contract example parses cleanly", func(t *testing.T) {
+		fullYAML := `
+api_version: v1
+
+project:
+  name: my-web-app
+  repo: owner/my-web-app
+  default_branch: main
+  branch_prefix: factory/
+  trigger_label: factory
+  waiting_label: factory:waiting-human
+  risky_label: factory:needs-human
+
+sandbox:
+  devcontainer_dir: .devcontainer
+  image: ""
+  cpu_limit: "2.0"
+  memory_limit: "4g"
+  io_weight: 100
+  work_dir: /workspace
+  step_timeout: 30m
+  oauth_mount_path: ""
+
+verify:
+  build: "npm run build"
+  test: "npm test"
+  lint: "npm run lint"
+  custom:
+    - name: typecheck
+      command: "npx tsc --noEmit"
+
+crew:
+  max_rounds_per_tier: 2
+  planner:
+    plugin: builtin/planner
+    harness: claude-code
+    tiers:
+      - { model: claude-sonnet-4-6 }
+      - { model: claude-opus-4-6 }
+  coder:
+    plugin: builtin/coder
+    harness: claude-code
+    tiers:
+      - { model: claude-sonnet-4-6 }
+      - { model: claude-opus-4-6 }
+  reviewer:
+    plugin: builtin/reviewer
+    harness: claude-code
+    tiers:
+      - { model: claude-sonnet-4-6 }
+  release:
+    plugin: builtin/release
+    auto_merge: true
+    merge_method: squash
+
+risk_policy:
+  paths:
+    - "migrations/**"
+    - "src/auth/**"
+  labels:
+    - "security"
+    - "breaking-change"
+    - "risky"
+  max_files_changed: 25
+  max_lines_changed: 800
+  honor_agent_risk_flag: true
+
+retro:
+  enabled: true
+  plugin: builtin/retro
+  harness: claude-code
+  model: claude-sonnet-4-6
+  scan_cron: "0 2 * * *"
+  pr_cron: "0 3 * * 1"
+  max_prs_per_week: 3
+  min_occurrences: 3
+  core_repo: Ali4mini/software-factory
+
+preemption:
+  enabled: true
+  poll_interval: 10s
+  max_load_avg_ratio: 0.85
+  min_free_mem_mb: 1024
+  ci_process_patterns: ["Runner.Worker", "gitlab-runner", "actions-runner"]
+  ci_lock_files: ["/var/run/ci-active.lock"]
+
+plugins:
+  - name: github
+    source: builtin://github
+    config:
+      poll_interval: 20s
+`
+		p := writeTempFile(t, "factory.yaml", fullYAML)
+		cfg, err := Load(p)
+		if err != nil {
+			t.Fatalf("Load(full contract) unexpected error: %v", err)
+		}
+		if cfg.Verify.Build != "npm run build" || len(cfg.Verify.Custom) != 1 || cfg.Verify.Custom[0].Name != "typecheck" {
+			t.Errorf("Verify = %+v", cfg.Verify)
+		}
+		if len(cfg.Plugins) != 1 || cfg.Plugins[0].Name != "github" || cfg.Plugins[0].Source != "builtin://github" {
+			t.Errorf("Plugins = %+v", cfg.Plugins)
+		}
+	})
+
+	t.Run("explicit false and zero overrides are preserved", func(t *testing.T) {
+		yml := `
+api_version: v1
+project:
+  name: my-web-app
+  repo: owner/my-web-app
+verify:
+  test: "npm test"
+  lint: "npm run lint"
+crew:
+  max_rounds_per_tier: 3
+  planner:
+    tiers: [{ model: m1 }]
+  coder:
+    tiers: [{ model: m1 }]
+  reviewer:
+    tiers: [{ model: m1 }]
+  release:
+    auto_merge: false
+    merge_method: rebase
+risk_policy:
+  max_files_changed: 0
+  max_lines_changed: 0
+  honor_agent_risk_flag: false
+retro:
+  enabled: false
+preemption:
+  enabled: false
+  ci_process_patterns: []
+`
+		p := writeTempFile(t, "factory.yaml", yml)
+		cfg, err := Load(p)
+		if err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+		if cfg.Crew.Release.AutoMerge {
+			t.Errorf("expected AutoMerge=false")
+		}
+		if cfg.RiskPolicy.MaxFilesChanged != 0 || cfg.RiskPolicy.MaxLinesChanged != 0 || cfg.RiskPolicy.HonorAgentRiskFlag {
+			t.Errorf("expected explicit zero/false RiskPolicy overrides, got %+v", cfg.RiskPolicy)
+		}
+		if cfg.Retro.Enabled {
+			t.Errorf("expected Retro.Enabled=false")
+		}
+		if cfg.Preemption.Enabled || len(cfg.Preemption.CIProcessPatterns) != 0 {
+			t.Errorf("expected Preemption disabled with empty patterns, got %+v", cfg.Preemption)
+		}
+	})
+
+	invalidCases := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "missing api_version",
+			yaml: `
+project: { name: app, repo: owner/app }
+verify: { test: "go test ./...", lint: "golangci-lint run" }
+crew:
+  planner: { tiers: [{ model: m1 }] }
+  coder: { tiers: [{ model: m1 }] }
+  reviewer: { tiers: [{ model: m1 }] }
+`,
+		},
+		{
+			name: "wrong api_version",
+			yaml: `
+api_version: v2
+project: { name: app, repo: owner/app }
+verify: { test: "go test ./...", lint: "golangci-lint run" }
+crew:
+  planner: { tiers: [{ model: m1 }] }
+  coder: { tiers: [{ model: m1 }] }
+  reviewer: { tiers: [{ model: m1 }] }
+`,
+		},
+		{
+			name: "missing project.name",
+			yaml: `
+api_version: v1
+project: { repo: owner/app }
+verify: { test: "go test ./...", lint: "golangci-lint run" }
+crew:
+  planner: { tiers: [{ model: m1 }] }
+  coder: { tiers: [{ model: m1 }] }
+  reviewer: { tiers: [{ model: m1 }] }
+`,
+		},
+		{
+			name: "missing project.repo",
+			yaml: `
+api_version: v1
+project: { name: app }
+verify: { test: "go test ./...", lint: "golangci-lint run" }
+crew:
+  planner: { tiers: [{ model: m1 }] }
+  coder: { tiers: [{ model: m1 }] }
+  reviewer: { tiers: [{ model: m1 }] }
+`,
+		},
+		{
+			name: "missing verify.test",
+			yaml: `
+api_version: v1
+project: { name: app, repo: owner/app }
+verify: { lint: "golangci-lint run" }
+crew:
+  planner: { tiers: [{ model: m1 }] }
+  coder: { tiers: [{ model: m1 }] }
+  reviewer: { tiers: [{ model: m1 }] }
+`,
+		},
+		{
+			name: "missing verify.lint",
+			yaml: `
+api_version: v1
+project: { name: app, repo: owner/app }
+verify: { test: "go test ./..." }
+crew:
+  planner: { tiers: [{ model: m1 }] }
+  coder: { tiers: [{ model: m1 }] }
+  reviewer: { tiers: [{ model: m1 }] }
+`,
+		},
+		{
+			name: "empty tiers for coder",
+			yaml: `
+api_version: v1
+project: { name: app, repo: owner/app }
+verify: { test: "go test ./...", lint: "golangci-lint run" }
+crew:
+  planner: { tiers: [{ model: m1 }] }
+  coder: { tiers: [] }
+  reviewer: { tiers: [{ model: m1 }] }
+`,
+		},
+		{
+			name: "unknown YAML field fails",
+			yaml: minimalValidYAML + "\nunknown_top_level: true\n",
+		},
+		{
+			name: "invalid step_timeout duration fails",
+			yaml: minimalValidYAML + "\nsandbox:\n  step_timeout: bogus\n",
+		},
+		{
+			name: "non-positive step_timeout fails",
+			yaml: minimalValidYAML + "\nsandbox:\n  step_timeout: -1m\n",
+		},
+		{
+			name: "non-positive preemption poll_interval fails",
+			yaml: minimalValidYAML + "\npreemption:\n  enabled: true\n  poll_interval: 0s\n",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeTempFile(t, "factory.yaml", tc.yaml)
+			if _, err := Load(p); err == nil {
+				t.Fatalf("Load() expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestLoadConfig_InvalidMergeMethod(t *testing.T) {
+	for _, valid := range []string{"squash", "merge", "rebase"} {
+		yml := minimalValidYAML + "\n  release:\n    merge_method: " + valid + "\n"
+		p := writeTempFile(t, "factory.yaml", yml)
+		cfg, err := Load(p)
+		if err != nil {
+			t.Fatalf("Load() with merge_method=%s failed: %v", valid, err)
+		}
+		if cfg.Crew.Release.MergeMethod != valid {
+			t.Errorf("MergeMethod = %q, want %q", cfg.Crew.Release.MergeMethod, valid)
+		}
+	}
+
+	for _, invalid := range []string{"fast-forward", "ff-only", `""`} {
+		yml := minimalValidYAML + "\n  release:\n    merge_method: " + invalid + "\n"
+		p := writeTempFile(t, "factory.yaml", yml)
+		if _, err := Load(p); err == nil {
+			t.Fatalf("Load() expected error for merge_method=%s, got nil", invalid)
+		}
+	}
+}
+
+func TestLoadLock_ValidatesPinnedDigests(t *testing.T) {
+	validLock := `
+api_version: v1
+core_version: "0.1.0"
+plugins:
+  - name: open-code-review
+    source: https://github.com/agency/factory-plugin-open-code-review.git
+    version: "1.4.0"
+    commit: "9f3c2a1b4d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a"
+    image_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    manifest_sha256: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    api: "^1"
+    granted_permissions:
+      network: ["api.github.com"]
+      secrets: ["REVIEW_API_KEY"]
+      filesystem: "run-workspace-ro"
+`
+	p := writeTempFile(t, "factory.lock", validLock)
+	lock, err := LoadLock(p)
+	if err != nil {
+		t.Fatalf("LoadLock() unexpected error: %v", err)
+	}
+	if lock.APIVersion != "v1" || lock.CoreVersion != "0.1.0" {
+		t.Errorf("lock header = %+v", lock)
+	}
+	if len(lock.Plugins) != 1 {
+		t.Fatalf("len(Plugins) = %d, want 1", len(lock.Plugins))
+	}
+	got := lock.Plugins[0]
+	if got.API != "^1" || got.Commit != "9f3c2a1b4d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a" {
+		t.Errorf("plugin = %+v", got)
+	}
+	if got.ImageDigest == "" || got.ManifestSHA256 == "" {
+		t.Errorf("expected pinned digests, got %+v", got)
+	}
+	if got.GrantedPermissions.Filesystem != "run-workspace-ro" || len(got.GrantedPermissions.Network) != 1 {
+		t.Errorf("granted_permissions = %+v", got.GrantedPermissions)
+	}
+
+	invalidLocks := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "missing image_digest",
+			yaml: `
+api_version: v1
+core_version: "0.1.0"
+plugins:
+  - name: open-code-review
+    source: https://github.com/agency/factory-plugin-open-code-review.git
+    version: "1.4.0"
+    commit: "9f3c2a1b4d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a"
+    manifest_sha256: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    api: "^1"
+`,
+		},
+		{
+			name: "missing manifest_sha256",
+			yaml: `
+api_version: v1
+core_version: "0.1.0"
+plugins:
+  - name: open-code-review
+    source: https://github.com/agency/factory-plugin-open-code-review.git
+    version: "1.4.0"
+    commit: "9f3c2a1b4d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a"
+    image_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    api: "^1"
+`,
+		},
+		{
+			name: "incompatible api ^2",
+			yaml: `
+api_version: v1
+core_version: "0.1.0"
+plugins:
+  - name: open-code-review
+    source: https://github.com/agency/factory-plugin-open-code-review.git
+    version: "1.4.0"
+    commit: "9f3c2a1b4d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a"
+    image_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    manifest_sha256: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    api: "^2"
+`,
+		},
+		{
+			name: "unknown lock field",
+			yaml: validLock + "\nextra_field: bad\n",
+		},
+	}
+
+	for _, tc := range invalidLocks {
+		t.Run(tc.name, func(t *testing.T) {
+			lp := writeTempFile(t, "factory.lock", tc.yaml)
+			if _, err := LoadLock(lp); err == nil {
+				t.Fatalf("LoadLock() expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
