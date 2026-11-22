@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 // JSONRPCVersion is the supported JSON-RPC protocol version.
@@ -48,15 +50,50 @@ type Permissions struct {
 	Filesystem string   `json:"filesystem,omitempty" yaml:"filesystem,omitempty"`
 }
 
+// StringOrSlice accepts either a single scalar string or a string slice in YAML.
+type StringOrSlice []string
+
+// UnmarshalYAML decodes a scalar string or a sequence of strings.
+func (s *StringOrSlice) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.ScalarNode {
+		var single string
+		if err := value.Decode(&single); err != nil {
+			return err
+		}
+		if strings.TrimSpace(single) == "" {
+			*s = nil
+		} else {
+			*s = []string{single}
+		}
+		return nil
+	}
+	var list []string
+	if err := value.Decode(&list); err != nil {
+		return err
+	}
+	*s = list
+	return nil
+}
+
+// RuntimeConfig declares how an external or built-in plugin executes.
+type RuntimeConfig struct {
+	Type     string        `json:"type,omitempty" yaml:"type,omitempty"`
+	Image    string        `json:"image,omitempty" yaml:"image,omitempty"`
+	Protocol string        `json:"protocol,omitempty" yaml:"protocol,omitempty"`
+	Command  StringOrSlice `json:"command,omitempty" yaml:"command,omitempty"`
+}
+
 // Manifest describes a plugin's identity, API compatibility, capabilities,
 // requested permissions, and subscribed lifecycle hooks.
 type Manifest struct {
-	Name        string       `json:"name" yaml:"name"`
-	Version     string       `json:"version" yaml:"version"`
-	API         string       `json:"api" yaml:"api"`
-	Provides    []Capability `json:"provides" yaml:"provides"`
-	Permissions Permissions  `json:"permissions" yaml:"permissions"`
-	Hooks       []string     `json:"hooks,omitempty" yaml:"hooks,omitempty"`
+	Name        string         `json:"name" yaml:"name"`
+	Version     string         `json:"version" yaml:"version"`
+	API         string         `json:"api" yaml:"api"`
+	Provides    []Capability   `json:"provides" yaml:"provides"`
+	Runtime     *RuntimeConfig `json:"runtime,omitempty" yaml:"runtime,omitempty"`
+	Permissions Permissions    `json:"permissions" yaml:"permissions"`
+	Config      map[string]any `json:"config,omitempty" yaml:"config,omitempty"`
+	Hooks       []string       `json:"hooks,omitempty" yaml:"hooks,omitempty"`
 }
 
 // HealthStatus reports the liveness/readiness of a registered plugin.

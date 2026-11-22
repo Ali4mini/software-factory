@@ -72,6 +72,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		err = runWatch(args[1:], stdout, stderr)
 	case "doctor":
 		err = runDoctor(args[1:], stdout, stderr)
+	case "plugin":
+		err = runPlugin(args[1:], stdout, stderr)
 	case "stamp":
 		err = runStamp(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
@@ -102,6 +104,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  status   Show factory runs or details for a specific run ID")
 	_, _ = fmt.Fprintln(w, "  watch    Stream live SSE events for a run until completion")
 	_, _ = fmt.Fprintln(w, "  doctor   Verify GitHub bot/Hermes permissions, branch protection, and checkout isolation")
+	_, _ = fmt.Fprintln(w, "  plugin   Install, update, and test external plugins in factory.lock")
 	_, _ = fmt.Fprintln(w, "  stamp    Generate a per-project factory.yaml, docker-compose.yml, and README")
 	_, _ = fmt.Fprintln(w, "  version  Print the factory binary version")
 }

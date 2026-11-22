@@ -502,3 +502,70 @@ plugins:
 		})
 	}
 }
+
+func TestWriteLock_DeterministicRoundTrip(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "sub", "factory.lock")
+	lf := &Lockfile{
+		APIVersion:  "v1",
+		CoreVersion: "0.2.0",
+		Plugins: []LockedPlugin{
+			{
+				Name:           "zeta-plugin",
+				Source:         "https://example.com/zeta.git",
+				Version:        "1.0.0",
+				Commit:         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				ImageDigest:    "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+				ManifestSHA256: "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+				API:            "^1",
+				GrantedPermissions: GrantedPermissions{
+					Network:    []string{"b.example.com", "a.example.com"},
+					Secrets:    []string{"Z_KEY", "A_KEY"},
+					Filesystem: "none",
+				},
+			},
+			{
+				Name:           "alpha-plugin",
+				Source:         "https://example.com/alpha.git",
+				Version:        "2.1.0",
+				Commit:         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+				ImageDigest:    "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+				ManifestSHA256: "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+				API:            "^1",
+				GrantedPermissions: GrantedPermissions{
+					Filesystem: "run-workspace-ro",
+				},
+			},
+		},
+	}
+
+	if err := WriteLock(lockPath, lf); err != nil {
+		t.Fatalf("WriteLock() error = %v", err)
+	}
+	firstBytes, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := LoadLock(lockPath)
+	if err != nil {
+		t.Fatalf("LoadLock() error = %v", err)
+	}
+	if len(loaded.Plugins) != 2 || loaded.Plugins[0].Name != "alpha-plugin" || loaded.Plugins[1].Name != "zeta-plugin" {
+		t.Fatalf("expected sorted plugins [alpha-plugin, zeta-plugin], got %+v", loaded.Plugins)
+	}
+	if loaded.Plugins[1].GrantedPermissions.Network[0] != "a.example.com" || loaded.Plugins[1].GrantedPermissions.Secrets[0] != "A_KEY" {
+		t.Fatalf("expected sorted permissions, got %+v", loaded.Plugins[1].GrantedPermissions)
+	}
+
+	// Second write produces identical bytes.
+	if err := WriteLock(lockPath, lf); err != nil {
+		t.Fatalf("second WriteLock() error = %v", err)
+	}
+	secondBytes, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(firstBytes) != string(secondBytes) {
+		t.Fatalf("WriteLock not deterministic:\nfirst:\n%s\nsecond:\n%s", firstBytes, secondBytes)
+	}
+}

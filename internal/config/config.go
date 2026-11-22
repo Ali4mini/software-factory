@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -376,6 +379,80 @@ func LoadLock(path string) (*Lockfile, error) {
 	return &lock, nil
 }
 
+// WriteLock validates and writes a deterministic v1 factory.lock file atomically.
+func WriteLock(path string, lf *Lockfile) error {
+	if lf == nil {
+		return errors.New("lockfile must not be nil")
+	}
+
+	copyLF := Lockfile{
+		APIVersion:  lf.APIVersion,
+		CoreVersion: lf.CoreVersion,
+		Plugins:     make([]LockedPlugin, len(lf.Plugins)),
+	}
+	for i, p := range lf.Plugins {
+		cp := p
+		cp.GrantedPermissions.Network = slices.Clone(p.GrantedPermissions.Network)
+		cp.GrantedPermissions.Secrets = slices.Clone(p.GrantedPermissions.Secrets)
+		sort.Strings(cp.GrantedPermissions.Network)
+		sort.Strings(cp.GrantedPermissions.Secrets)
+		copyLF.Plugins[i] = cp
+	}
+	sort.Slice(copyLF.Plugins, func(i, j int) bool {
+		if copyLF.Plugins[i].Name != copyLF.Plugins[j].Name {
+			return copyLF.Plugins[i].Name < copyLF.Plugins[j].Name
+		}
+		return copyLF.Plugins[i].Source < copyLF.Plugins[j].Source
+	})
+
+	if err := copyLF.Validate(); err != nil {
+		return fmt.Errorf("validate lockfile %s: %w", path, err)
+	}
+
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&copyLF); err != nil {
+		return fmt.Errorf("encode lockfile %s: %w", path, err)
+	}
+	if err := enc.Close(); err != nil {
+		return fmt.Errorf("close lockfile encoder %s: %w", path, err)
+	}
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create lockfile directory %s: %w", dir, err)
+	}
+
+	tmpFile, err := os.CreateTemp(dir, ".factory.lock.*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp lockfile in %s: %w", dir, err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}
+
+	if _, err := tmpFile.Write(buf.Bytes()); err != nil {
+		cleanup()
+		return fmt.Errorf("write temp lockfile %s: %w", tmpPath, err)
+	}
+	if err := tmpFile.Chmod(0o644); err != nil {
+		cleanup()
+		return fmt.Errorf("chmod temp lockfile %s: %w", tmpPath, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("close temp lockfile %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("rename temp lockfile to %s: %w", path, err)
+	}
+	return nil
+}
+
 // Validate checks schema version and pinned plugin digests/API constraints in Lockfile.
 func (l *Lockfile) Validate() error {
 	if l.APIVersion != "v1" {
@@ -438,7 +515,16 @@ func isValidSHA256Digest(s string) bool {
 		return false
 	}
 	hexPart := strings.TrimPrefix(s, "sha256:")
-	return len(hexPart) > 0 && strings.TrimSpace(hexPart) == hexPart
+	if len(hexPart) != 64 {
+		return false
+	}
+	for i := 0; i < len(hexPart); i++ {
+		c := hexPart[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func isAPIv1Compatible(api string) bool {
