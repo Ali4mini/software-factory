@@ -3,12 +3,19 @@ package harness
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
 const codexHarnessName = "codex"
 
-// CodexAdapter implements Adapter for the OpenAI Codex CLI (`codex exec`).
+// Compile-time interface checks.
+var (
+	_ Adapter            = (*CodexAdapter)(nil)
+	_ CommandSpecAdapter = (*CodexAdapter)(nil)
+)
+
+// CodexAdapter implements Adapter and CommandSpecAdapter for the OpenAI Codex CLI (`codex exec`).
 type CodexAdapter struct{}
 
 // NewCodexAdapter returns a new Codex CLI harness adapter.
@@ -23,6 +30,21 @@ func (a *CodexAdapter) Name() string {
 
 // BuildCommand builds the headless `codex exec --model <model> --json` command slice.
 func (a *CodexAdapter) BuildCommand(inv Invocation) ([]string, error) {
+	spec, err := a.BuildCommandSpec(inv)
+	if err != nil {
+		return nil, err
+	}
+	return spec.Command, nil
+}
+
+// BuildCommandSpec builds the headless Codex CLI command and proxy/MCP environment.
+func (a *CodexAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) {
+	env, err := buildProxyEnvMap(inv, "")
+	if err != nil {
+		return CommandSpec{}, fmt.Errorf("codex adapter: %w", err)
+	}
+	env = withMCPConfigEnv(env, inv)
+
 	args := []string{"codex", "exec"}
 	if model := strings.TrimSpace(inv.Model); model != "" {
 		args = append(args, "--model", model)
@@ -32,11 +54,15 @@ func (a *CodexAdapter) BuildCommand(inv Invocation) ([]string, error) {
 		args = append(args, "--cd", workDir)
 	}
 
+	cmd := args
 	if promptFile := strings.TrimSpace(inv.PromptFile); promptFile != "" {
 		args = append(args, "-")
-		return wrapCommandWithPromptStdin(promptFile, args), nil
+		cmd = wrapCommandWithPromptStdin(promptFile, args)
 	}
-	return args, nil
+	return CommandSpec{
+		Command: cmd,
+		Env:     env,
+	}, nil
 }
 
 type codexUsage struct {

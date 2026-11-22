@@ -319,11 +319,12 @@ func TestAPI_HealthRunsAndRunDetail(t *testing.T) {
 	}
 
 	srv := NewServer(ServerDeps{
-		Config:    testConfig(),
-		Store:     st,
-		Scheduler: &fakeScheduler{},
-		Plugins:   plugins,
-		Version:   "0.1.0",
+		Config:        testConfig(),
+		Store:         st,
+		Scheduler:     &fakeScheduler{},
+		Plugins:       plugins,
+		OperatorsJSON: `{"test-op-tok": "alireza"}`,
+		Version:       "0.1.0",
 	})
 
 	// 1. Public GET /api/v1/health succeeds without auth.
@@ -419,6 +420,7 @@ func TestAPI_HealthRunsAndRunDetail(t *testing.T) {
 	// 3. GET /api/v1/runs with filters.
 	{
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/runs?status=held_for_human&risk_level=high&limit=5", nil)
+		req.Header.Set("Authorization", "Bearer test-op-tok")
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
 
@@ -437,6 +439,7 @@ func TestAPI_HealthRunsAndRunDetail(t *testing.T) {
 	// 4. GET /api/v1/runs/{id} returns run + steps + artifacts.
 	{
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/runs/run-2", nil)
+		req.Header.Set("Authorization", "Bearer test-op-tok")
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
 
@@ -455,6 +458,7 @@ func TestAPI_HealthRunsAndRunDetail(t *testing.T) {
 	// 5. GET /api/v1/runs/{id}/events supports ?after_id=.
 	{
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/runs/run-2/events?after_id="+jsonNumber(ev1ID), nil)
+		req.Header.Set("Authorization", "Bearer test-op-tok")
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
 
@@ -473,6 +477,7 @@ func TestAPI_HealthRunsAndRunDetail(t *testing.T) {
 	// 6. GET /api/v1/runs/does-not-exist returns 404.
 	{
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/runs/does-not-exist", nil)
+		req.Header.Set("Authorization", "Bearer test-op-tok")
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
 		if rec.Code != http.StatusNotFound {
@@ -483,6 +488,7 @@ func TestAPI_HealthRunsAndRunDetail(t *testing.T) {
 	// 7. Invalid query parameters and empty submit title return 400 Bad Request.
 	{
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/runs?limit=notanint", nil)
+		req.Header.Set("Authorization", "Bearer test-op-tok")
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
 		if rec.Code != http.StatusBadRequest {
@@ -491,6 +497,7 @@ func TestAPI_HealthRunsAndRunDetail(t *testing.T) {
 	}
 	{
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/runs/run-2/events?after_id=-5", nil)
+		req.Header.Set("Authorization", "Bearer test-op-tok")
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
 		if rec.Code != http.StatusBadRequest {

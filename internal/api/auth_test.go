@@ -471,3 +471,46 @@ func TestAuth_ContextInterop(t *testing.T) {
 		t.Fatalf("ActorFromContext from Operator failed: %+v, ok=%v", p, ok)
 	}
 }
+
+func TestAuth_AllAPIRoutesFailClosedWithoutCredentialsOrConfiguredAuth(t *testing.T) {
+	st := openTestStore(t)
+	srvNoAuth := NewServer(ServerDeps{
+		Config: testConfig(),
+		Store:  st,
+	})
+	srvWithAuth := NewServer(ServerDeps{
+		Config:        testConfig(),
+		Store:         st,
+		OperatorsJSON: `{"tok-op": {"actor_id": "alireza", "role": "operator"}}`,
+	})
+
+	protected := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/runs"},
+		{http.MethodGet, "/api/v1/runs/run-1"},
+		{http.MethodGet, "/api/v1/runs/run-1/events"},
+		{http.MethodGet, "/api/v1/events/stream"},
+		{http.MethodGet, "/api/v1/capacity"},
+	}
+
+	for _, tc := range protected {
+		for label, srv := range map[string]*Server{"no-auth-configured": srvNoAuth, "auth-configured": srvWithAuth} {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("%s %s (%s) without credentials: expected 401 Unauthorized, got %d: %s", tc.method, tc.path, label, rec.Code, rec.Body.String())
+			}
+		}
+	}
+
+	// /api/v1/health stays public even with auth configured.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	rec := httptest.NewRecorder()
+	srvWithAuth.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/health: expected 200, got %d", rec.Code)
+	}
+}

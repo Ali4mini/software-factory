@@ -51,6 +51,10 @@ crew:
 
 risk_policy:
   paths:
+    - "factory.yaml"
+    - "factory.lock"
+    - ".devcontainer/**"
+    - ".factory/**"
     - "migrations/**"
     - "src/auth/**"
   labels:

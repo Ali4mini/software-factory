@@ -58,6 +58,7 @@ func (a *OpenCodeAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) 
 	if err != nil {
 		return CommandSpec{}, fmt.Errorf("opencode adapter: %w", err)
 	}
+	env = withMCPConfigEnv(env, inv)
 
 	args := []string{"opencode", "run", "--model", model, "--format", "json", "--"}
 	var cmd []string

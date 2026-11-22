@@ -65,12 +65,24 @@ func NewDockerClient() (DockerAPI, error) {
 	return cli, nil
 }
 
+// RunnerConfig configures a sandbox Runner including optional DooD state directory mapping.
+type RunnerConfig struct {
+	Docker            DockerAPI
+	Sandbox           config.SandboxConfig
+	BaseWorkDir       string
+	ProjectName       string
+	ContainerStateDir string
+	HostStateDir      string
+}
+
 // Runner coordinates host-side git operations and sibling Docker devcontainer execution.
 type Runner struct {
-	docker      DockerAPI
-	cfg         config.SandboxConfig
-	baseWorkDir string
-	projectName string
+	docker            DockerAPI
+	cfg               config.SandboxConfig
+	baseWorkDir       string
+	projectName       string
+	ContainerStateDir string
+	HostStateDir      string
 }
 
 // NewRunner constructs a sandbox Runner using docker, cfg, and baseWorkDir.
@@ -82,10 +94,53 @@ func NewRunner(docker DockerAPI, cfg config.SandboxConfig, baseWorkDir string) *
 	}
 }
 
+// NewRunnerWithConfig constructs a sandbox Runner from cfg.
+func NewRunnerWithConfig(cfg RunnerConfig) *Runner {
+	return &Runner{
+		docker:            cfg.Docker,
+		cfg:               cfg.Sandbox,
+		baseWorkDir:       cfg.BaseWorkDir,
+		projectName:       strings.TrimSpace(cfg.ProjectName),
+		ContainerStateDir: strings.TrimSpace(cfg.ContainerStateDir),
+		HostStateDir:      strings.TrimSpace(cfg.HostStateDir),
+	}
+}
+
 // WithProject sets the default project name applied to container `factory.project` labels.
 func (r *Runner) WithProject(projectName string) *Runner {
 	r.projectName = strings.TrimSpace(projectName)
 	return r
+}
+
+// WithStateDirs configures Docker-outside-of-Docker path translation from containerDir
+// inside factory core to hostDir on the Docker host.
+func (r *Runner) WithStateDirs(containerDir, hostDir string) *Runner {
+	r.ContainerStateDir = strings.TrimSpace(containerDir)
+	r.HostStateDir = strings.TrimSpace(hostDir)
+	return r
+}
+
+func (r *Runner) translateBindSource(path string) string {
+	trimmed := strings.TrimSpace(path)
+	cDir := strings.TrimSpace(r.ContainerStateDir)
+	hDir := strings.TrimSpace(r.HostStateDir)
+	if trimmed == "" || cDir == "" || hDir == "" {
+		return trimmed
+	}
+	cleanContainer := filepath.Clean(cDir)
+	cleanHost := filepath.Clean(hDir)
+	cleanTarget := filepath.Clean(trimmed)
+	rel, err := filepath.Rel(cleanContainer, cleanTarget)
+	if err != nil {
+		return trimmed
+	}
+	if rel == "." {
+		return cleanHost
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return trimmed
+	}
+	return filepath.Join(cleanHost, rel)
 }
 
 // ExecRequest describes a single command execution inside a sibling devcontainer.
@@ -172,18 +227,18 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 	toolBridgeSocket := strings.TrimSpace(req.ToolBridgeSocket)
 	mcpConfigPath := strings.TrimSpace(req.MCPConfigPath)
 
-	binds := []string{fmt.Sprintf("%s:%s", req.WorkspaceDir, workDir)}
+	binds := []string{fmt.Sprintf("%s:%s", r.translateBindSource(req.WorkspaceDir), workDir)}
 	if oauthEnabled {
 		binds = append(binds, fmt.Sprintf("%s:%s:ro", oauthPath, OAuthReadOnlyMount))
 	}
 	if toolBinaryPath != "" {
-		binds = append(binds, fmt.Sprintf("%s:%s:ro", toolBinaryPath, ContainerToolBinaryPath))
+		binds = append(binds, fmt.Sprintf("%s:%s:ro", r.translateBindSource(toolBinaryPath), ContainerToolBinaryPath))
 	}
 	if toolBridgeSocket != "" {
-		binds = append(binds, fmt.Sprintf("%s:%s", toolBridgeSocket, ContainerToolSocketPath))
+		binds = append(binds, fmt.Sprintf("%s:%s", r.translateBindSource(toolBridgeSocket), ContainerToolSocketPath))
 	}
 	if mcpConfigPath != "" {
-		binds = append(binds, fmt.Sprintf("%s:%s:ro", mcpConfigPath, ContainerMCPConfigPath))
+		binds = append(binds, fmt.Sprintf("%s:%s:ro", r.translateBindSource(mcpConfigPath), ContainerMCPConfigPath))
 	}
 	for _, b := range req.ExtraBinds {
 		if trimmed := strings.TrimSpace(b); trimmed != "" {

@@ -162,6 +162,7 @@ func TestSSE_StreamsLiveEventsAndReplaysFromLastEventID(t *testing.T) {
 		Config:               testConfig(),
 		Store:                st,
 		Scheduler:            &fakeScheduler{},
+		OperatorsJSON:        `{"sse-tok": "alireza"}`,
 		SSEPollInterval:      15 * time.Millisecond,
 		SSEHeartbeatInterval: 200 * time.Millisecond,
 	})
@@ -174,6 +175,7 @@ func TestSSE_StreamsLiveEventsAndReplaysFromLastEventID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new sse request: %v", err)
 	}
+	req.Header.Set("Authorization", "Bearer sse-tok")
 	resp, err := ts.Client().Do(req)
 	if err != nil {
 		t.Fatalf("connect sse: %v", err)
@@ -237,6 +239,7 @@ func TestSSE_StreamsLiveEventsAndReplaysFromLastEventID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new reconnect request: %v", err)
 	}
+	reconnReq.Header.Set("Authorization", "Bearer sse-tok")
 	reconnReq.Header.Set("Last-Event-ID", fmt.Sprintf("%d", ev2ID))
 
 	reconnResp, err := ts.Client().Do(reconnReq)
@@ -299,13 +302,15 @@ func TestAPI_CapacityEndpointReturnsCapsActiveRunsAndPreemption(t *testing.T) {
 	}
 
 	srv := NewServer(ServerDeps{
-		Config:     cfg,
-		Store:      st,
-		Scheduler:  sched,
-		Preemption: mon,
+		Config:        cfg,
+		Store:         st,
+		Scheduler:     sched,
+		Preemption:    mon,
+		OperatorsJSON: `{"cap-tok": "alireza"}`,
 	})
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/capacity", nil)
+	req.Header.Set("Authorization", "Bearer cap-tok")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 
@@ -337,6 +342,7 @@ func TestSSE_HeartbeatAndBadLastEventID(t *testing.T) {
 		Config:               testConfig(),
 		Store:                st,
 		Scheduler:            &fakeScheduler{},
+		OperatorsJSON:        `{"sse-tok": "alireza"}`,
 		SSEPollInterval:      10 * time.Millisecond,
 		SSEHeartbeatInterval: 20 * time.Millisecond,
 	})
@@ -355,6 +361,7 @@ func TestSSE_HeartbeatAndBadLastEventID(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req, _ := http.NewRequest(http.MethodGet, ts.URL+tc.path, nil)
+			req.Header.Set("Authorization", "Bearer sse-tok")
 			if tc.header != "" {
 				req.Header.Set("Last-Event-ID", tc.header)
 			}
@@ -373,6 +380,7 @@ func TestSSE_HeartbeatAndBadLastEventID(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/events/stream", nil)
+	req.Header.Set("Authorization", "Bearer sse-tok")
 	resp, err := ts.Client().Do(req)
 	if err != nil {
 		t.Fatalf("connect sse: %v", err)

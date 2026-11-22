@@ -560,3 +560,97 @@ func TestStore_GetArtifactAndResetRunForRerun(t *testing.T) {
 		t.Fatalf("unexpected reset run: %+v", updated)
 	}
 }
+
+func TestStore_RunAggregatesStepTokensAndCost(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, err := store.Open(filepath.Join(t.TempDir(), "factory.db"))
+	if err != nil {
+		t.Fatalf("store.Open() failed: %v", err)
+	}
+	defer s.Close()
+
+	base := time.Now().UTC().Add(-1 * time.Minute)
+	if err := s.CreateRun(ctx, store.Run{
+		ID:          "run-agg-1",
+		IssueNumber: 101,
+		IssueTitle:  "With steps",
+		IssueURL:    "https://github.com/acme/repo/issues/101",
+		Branch:      "factory/issue-101",
+		Status:      "running",
+		CurrentStep: "build",
+		CreatedAt:   base,
+		UpdatedAt:   base,
+	}); err != nil {
+		t.Fatalf("CreateRun(run-agg-1) failed: %v", err)
+	}
+	if err := s.CreateRun(ctx, store.Run{
+		ID:          "run-agg-empty",
+		IssueNumber: 102,
+		IssueTitle:  "Without steps",
+		IssueURL:    "https://github.com/acme/repo/issues/102",
+		Branch:      "factory/issue-102",
+		Status:      "queued",
+		CurrentStep: "spec",
+		CreatedAt:   base.Add(time.Second),
+		UpdatedAt:   base.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("CreateRun(run-agg-empty) failed: %v", err)
+	}
+
+	if err := s.SaveStep(ctx, store.Step{
+		ID:               "st-1",
+		RunID:            "run-agg-1",
+		StepName:         "spec",
+		Status:           "completed",
+		TokensIn:         1200,
+		TokensOut:        300,
+		EstimatedCostUSD: 0.015,
+		StartedAt:        base,
+	}); err != nil {
+		t.Fatalf("SaveStep(st-1) failed: %v", err)
+	}
+	if err := s.SaveStep(ctx, store.Step{
+		ID:               "st-2",
+		RunID:            "run-agg-1",
+		StepName:         "build",
+		Status:           "completed",
+		TokensIn:         800,
+		TokensOut:        450,
+		EstimatedCostUSD: 0.025,
+		StartedAt:        base.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("SaveStep(st-2) failed: %v", err)
+	}
+
+	got, err := s.GetRun(ctx, "run-agg-1")
+	if err != nil {
+		t.Fatalf("GetRun(run-agg-1) failed: %v", err)
+	}
+	if got.TokensIn != 2000 || got.TokensOut != 750 || got.EstimatedCostUSD < 0.0399 || got.EstimatedCostUSD > 0.0401 {
+		t.Fatalf("GetRun totals = (in=%d out=%d cost=%v), want (2000, 750, 0.04)", got.TokensIn, got.TokensOut, got.EstimatedCostUSD)
+	}
+
+	byIssue, err := s.GetRunByIssue(ctx, 101)
+	if err != nil {
+		t.Fatalf("GetRunByIssue(101) failed: %v", err)
+	}
+	if byIssue.TokensIn != 2000 || byIssue.TokensOut != 750 || byIssue.EstimatedCostUSD < 0.0399 || byIssue.EstimatedCostUSD > 0.0401 {
+		t.Fatalf("GetRunByIssue totals = (in=%d out=%d cost=%v), want (2000, 750, 0.04)", byIssue.TokensIn, byIssue.TokensOut, byIssue.EstimatedCostUSD)
+	}
+
+	list, err := s.ListRuns(ctx, store.RunFilter{})
+	if err != nil {
+		t.Fatalf("ListRuns failed: %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("len(list) = %d, want 2", len(list))
+	}
+	if list[0].ID != "run-agg-empty" || list[0].TokensIn != 0 || list[0].TokensOut != 0 || list[0].EstimatedCostUSD != 0 {
+		t.Fatalf("expected empty run totals to be zero, got %+v", list[0])
+	}
+	if list[1].ID != "run-agg-1" || list[1].TokensIn != 2000 || list[1].TokensOut != 750 || list[1].EstimatedCostUSD < 0.0399 || list[1].EstimatedCostUSD > 0.0401 {
+		t.Fatalf("ListRuns totals for run-agg-1 = (in=%d out=%d cost=%v), want (2000, 750, 0.04)", list[1].TokensIn, list[1].TokensOut, list[1].EstimatedCostUSD)
+	}
+}
+

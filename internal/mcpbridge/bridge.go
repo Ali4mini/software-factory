@@ -87,6 +87,7 @@ type EventLogger func(eventType string, payload any)
 type Bridge struct {
 	host                    *pluginhost.Host
 	eventLogger             EventLogger
+	baseDir                 string
 	containerSocketPath     string
 	containerToolBinaryPath string
 }
@@ -103,6 +104,13 @@ func NewBridge(host *pluginhost.Host) *Bridge {
 // WithEventLogger configures a callback invoked when bridge events (e.g. tool_called) occur.
 func (b *Bridge) WithEventLogger(fn func(eventType string, payload any)) *Bridge {
 	b.eventLogger = fn
+	return b
+}
+
+// WithBaseDir overrides the parent directory under which per-run socket and MCP
+// config directories (fmb-*) are created (e.g. <state_dir>/bridges for DooD).
+func (b *Bridge) WithBaseDir(dir string) *Bridge {
+	b.baseDir = strings.TrimSpace(dir)
 	return b
 }
 
@@ -184,7 +192,15 @@ func (b *Bridge) StartForRun(ctx context.Context, runID string, toolPlugins []st
 		return RunBridgeHandle{}, err
 	}
 
-	runDir, err := os.MkdirTemp("", "fmb-")
+	var runDir string
+	if b.baseDir != "" {
+		if err := os.MkdirAll(b.baseDir, 0o755); err != nil {
+			return RunBridgeHandle{}, fmt.Errorf("mcpbridge: create bridge base dir %s: %w", b.baseDir, err)
+		}
+		runDir, err = os.MkdirTemp(b.baseDir, "fmb-")
+	} else {
+		runDir, err = os.MkdirTemp("", "fmb-")
+	}
 	if err != nil {
 		return RunBridgeHandle{}, fmt.Errorf("mcpbridge: create temp run dir: %w", err)
 	}

@@ -336,14 +336,14 @@ func NewServer(deps ServerDeps) *Server {
 func (s *Server) registerPhase0Routes() {
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	s.mux.Handle("POST /api/v1/submit", s.RequireAuth(http.HandlerFunc(s.handleSubmit)))
-	s.mux.Handle("GET /api/v1/runs", s.requireAuthIfConfigured(http.HandlerFunc(s.handleListRuns)))
-	s.mux.Handle("GET /api/v1/runs/{id}", s.requireAuthIfConfigured(http.HandlerFunc(s.handleGetRun)))
-	s.mux.Handle("GET /api/v1/runs/{id}/events", s.requireAuthIfConfigured(http.HandlerFunc(s.handleListRunEvents)))
+	s.mux.Handle("GET /api/v1/runs", s.RequireAuth(http.HandlerFunc(s.handleListRuns)))
+	s.mux.Handle("GET /api/v1/runs/{id}", s.RequireAuth(http.HandlerFunc(s.handleGetRun)))
+	s.mux.Handle("GET /api/v1/runs/{id}/events", s.RequireAuth(http.HandlerFunc(s.handleListRunEvents)))
 }
 
 func (s *Server) registerPhase1Routes() {
-	s.mux.Handle("GET /api/v1/events/stream", s.requireAuthIfConfigured(http.HandlerFunc(s.handleEventsStream)))
-	s.mux.Handle("GET /api/v1/capacity", s.requireAuthIfConfigured(http.HandlerFunc(s.handleCapacity)))
+	s.mux.Handle("GET /api/v1/events/stream", s.RequireAuth(http.HandlerFunc(s.handleEventsStream)))
+	s.mux.Handle("GET /api/v1/capacity", s.RequireAuth(http.HandlerFunc(s.handleCapacity)))
 }
 
 func (s *Server) registerPhase3Routes() {
@@ -385,13 +385,6 @@ func (s *Server) RequireAuth(next http.Handler) http.Handler {
 		return AuthMiddleware(AuthConfig{Logger: s.logger})(next)
 	}
 	return s.auth.middleware()(next)
-}
-
-func (s *Server) requireAuthIfConfigured(next http.Handler) http.Handler {
-	if s.auth != nil && s.auth.isConfigured() {
-		return s.RequireAuth(next)
-	}
-	return next
 }
 
 func extractBearerToken(header string) (string, bool) {

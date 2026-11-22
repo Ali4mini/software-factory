@@ -543,3 +543,57 @@ func TestBridge_CloseRemovesTempDirAndIsIdempotent(t *testing.T) {
 		t.Fatalf("expected runDir %s to be removed on Close, stat err=%v", runDir, err)
 	}
 }
+
+func TestBridge_WithBaseDirCreatesSocketAndConfigUnderBaseDir(t *testing.T) {
+	ctx := context.Background()
+	host := pluginhost.NewHost()
+	docsTransport := &fakeToolTransport{
+		manifest: pluginhost.Manifest{
+			Name:     "docs",
+			Version:  "1.0.0",
+			API:      "^1",
+			Provides: []pluginhost.Capability{{Kind: "tool"}},
+		},
+		tools: []ToolDefinition{{Name: "fetch"}},
+	}
+	_ = host.RegisterTransport("docs", docsTransport)
+	if err := host.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = host.Close() }()
+
+	rootDir, err := os.MkdirTemp("", "mcpb-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(rootDir) })
+
+	baseDir := filepath.Join(rootDir, "bridges")
+	bridge := NewBridge(host).WithBaseDir(baseDir)
+	handle, err := bridge.StartForRun(ctx, "run-basedir", []string{"docs"})
+	if err != nil {
+		t.Fatalf("StartForRun: %v", err)
+	}
+	defer func() { _ = handle.Close() }()
+
+	relSock, err := filepath.Rel(baseDir, handle.SocketPath)
+	if err != nil || strings.HasPrefix(relSock, "..") {
+		t.Fatalf("expected SocketPath %q under baseDir %q (rel=%q, err=%v)", handle.SocketPath, baseDir, relSock, err)
+	}
+	relMCP, err := filepath.Rel(baseDir, handle.MCPConfigPath)
+	if err != nil || strings.HasPrefix(relMCP, "..") {
+		t.Fatalf("expected MCPConfigPath %q under baseDir %q (rel=%q, err=%v)", handle.MCPConfigPath, baseDir, relMCP, err)
+	}
+
+	runDir := filepath.Dir(handle.SocketPath)
+	if err := handle.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := os.Stat(runDir); !os.IsNotExist(err) {
+		t.Fatalf("expected runDir %s removed after Close, stat err=%v", runDir, err)
+	}
+	if _, err := os.Stat(baseDir); err != nil {
+		t.Fatalf("expected baseDir %s to remain after Close: %v", baseDir, err)
+	}
+}
+

@@ -414,3 +414,69 @@ func TestOpenCodeAndPiAdapters_BuildCommandWithProxyBaseURL(t *testing.T) {
 		}
 	})
 }
+
+func TestAllAdapters_ForwardMCPConfigEnvInCommandSpec(t *testing.T) {
+	t.Run("codex implements CommandSpecAdapter and includes FACTORY_MCP_CONFIG when set", func(t *testing.T) {
+		codex := NewCodexAdapter()
+		var specAdapter CommandSpecAdapter = codex
+		spec, err := specAdapter.BuildCommandSpec(Invocation{
+			Model:         "gpt-5-codex",
+			PromptFile:    "/workspace/prompt.txt",
+			WorkDir:       "/workspace",
+			MCPConfigPath: "/run/factory/mcp.json",
+			ProxyBaseURL:  "http://127.0.0.1:8082",
+		})
+		if err != nil {
+			t.Fatalf("codex BuildCommandSpec() error = %v", err)
+		}
+		if spec.Env["FACTORY_MCP_CONFIG"] != "/run/factory/mcp.json" {
+			t.Fatalf("codex FACTORY_MCP_CONFIG = %q, want /run/factory/mcp.json", spec.Env["FACTORY_MCP_CONFIG"])
+		}
+		if spec.Env["OPENAI_BASE_URL"] != "http://127.0.0.1:8082/v1/openai" {
+			t.Fatalf("codex OPENAI_BASE_URL = %q, want http://127.0.0.1:8082/v1/openai", spec.Env["OPENAI_BASE_URL"])
+		}
+
+		noMCP, err := specAdapter.BuildCommandSpec(Invocation{
+			Model:      "gpt-5-codex",
+			PromptFile: "/workspace/prompt.txt",
+		})
+		if err != nil {
+			t.Fatalf("codex BuildCommandSpec(no mcp) error = %v", err)
+		}
+		if _, exists := noMCP.Env["FACTORY_MCP_CONFIG"]; exists {
+			t.Fatalf("expected no FACTORY_MCP_CONFIG when MCPConfigPath is empty, got %v", noMCP.Env)
+		}
+	})
+
+	t.Run("opencode and pi include FACTORY_MCP_CONFIG when MCPConfigPath is set", func(t *testing.T) {
+		adapters := []CommandSpecAdapter{
+			NewOpenCodeAdapter(),
+			NewPiAdapter(),
+		}
+		for _, a := range adapters {
+			spec, err := a.BuildCommandSpec(Invocation{
+				Model:         "deepseek-chat",
+				Prompt:        "check tools",
+				MCPConfigPath: "/run/factory/mcp.json",
+			})
+			if err != nil {
+				t.Fatalf("%s BuildCommandSpec() error = %v", a.Name(), err)
+			}
+			if spec.Env["FACTORY_MCP_CONFIG"] != "/run/factory/mcp.json" {
+				t.Fatalf("%s FACTORY_MCP_CONFIG = %q, want /run/factory/mcp.json", a.Name(), spec.Env["FACTORY_MCP_CONFIG"])
+			}
+
+			noMCP, err := a.BuildCommandSpec(Invocation{
+				Model:  "deepseek-chat",
+				Prompt: "check tools",
+			})
+			if err != nil {
+				t.Fatalf("%s BuildCommandSpec(no mcp) error = %v", a.Name(), err)
+			}
+			if _, exists := noMCP.Env["FACTORY_MCP_CONFIG"]; exists {
+				t.Fatalf("%s expected no FACTORY_MCP_CONFIG when MCPConfigPath is empty, got %v", a.Name(), noMCP.Env)
+			}
+		}
+	})
+}
+

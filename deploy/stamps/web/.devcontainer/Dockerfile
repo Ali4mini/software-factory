@@ -1,0 +1,22 @@
+# Web/Go devcontainer sandbox for {{.ProjectName}}
+# Baked Node.js 22 + Go/git toolchain with non-root dev user and zero secrets.
+FROM node:22-bookworm-slim
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    ca-certificates \
+    curl \
+    git \
+    golang-go \
+  && rm -rf /var/lib/apt/lists/*
+
+RUN deluser --remove-home node >/dev/null 2>&1 || true \
+  && groupadd --gid 1000 dev \
+  && useradd --uid 1000 --gid 1000 -m -s /bin/bash dev \
+  && mkdir -p /workspace \
+  && chown -R dev:dev /workspace
+
+USER dev
+WORKDIR /workspace

@@ -17,6 +17,8 @@ import (
 
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/harness"
+	"github.com/Ali4mini/software-factory/internal/llmproxy"
+	"github.com/Ali4mini/software-factory/internal/mcpbridge"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
 	"github.com/Ali4mini/software-factory/internal/risk"
 	"github.com/Ali4mini/software-factory/internal/sandbox"
@@ -76,12 +78,17 @@ type PluginCaller interface {
 	EmitHook(ctx context.Context, hook string, event any) error
 }
 
+type toolCapabilityLister interface {
+	PluginsWithCapability(kind string) []string
+}
+
 // Compile-time checks guaranteeing real implementations satisfy Engine interfaces.
 var (
-	_ SandboxRunner       = (*sandbox.Runner)(nil)
-	_ containerCleaner    = (*sandbox.Runner)(nil)
-	_ workingTreeResetter = (*sandbox.Runner)(nil)
-	_ PluginCaller        = (*pluginhost.Host)(nil)
+	_ SandboxRunner        = (*sandbox.Runner)(nil)
+	_ containerCleaner     = (*sandbox.Runner)(nil)
+	_ workingTreeResetter  = (*sandbox.Runner)(nil)
+	_ PluginCaller         = (*pluginhost.Host)(nil)
+	_ toolCapabilityLister = (*pluginhost.Host)(nil)
 )
 
 // CreateIssueParams mirrors plugins/github source.create_issue request parameters.
@@ -155,31 +162,41 @@ type AddLabelResult struct {
 
 // EngineDeps configures dependencies for the checkpointed run state machine.
 type EngineDeps struct {
-	Config       *config.Config
-	Store        *store.Store
-	Sandbox      SandboxRunner
-	Plugins      PluginCaller
-	Harnesses    *harness.Registry
-	ArtifactDir  string
-	GitHubToken  string
-	RepoHTTPS    string
-	GitHubPlugin string
-	Logger       *slog.Logger
+	Config         *config.Config
+	Store          *store.Store
+	Sandbox        SandboxRunner
+	Plugins        PluginCaller
+	Harnesses      *harness.Registry
+	ArtifactDir    string
+	GitHubToken    string
+	RepoHTTPS      string
+	GitHubPlugin   string
+	MCPBridge      *mcpbridge.Bridge
+	ToolBinaryPath string
+	LLMProxy       *llmproxy.Proxy
+	LLMProxyURL    string
+	LLMProxyBudget llmproxy.Budget
+	Logger         *slog.Logger
 }
 
 // Engine executes runs through the checkpointed state machine:
 // spec -> build -> verify -> review -> release.
 type Engine struct {
-	cfg          *config.Config
-	store        *store.Store
-	sandbox      SandboxRunner
-	plugins      PluginCaller
-	harnesses    *harness.Registry
-	artifactDir  string
-	githubToken  string
-	repoHTTPS    string
-	githubPlugin string
-	logger       *slog.Logger
+	cfg            *config.Config
+	store          *store.Store
+	sandbox        SandboxRunner
+	plugins        PluginCaller
+	harnesses      *harness.Registry
+	artifactDir    string
+	githubToken    string
+	repoHTTPS      string
+	githubPlugin   string
+	mcpBridge      *mcpbridge.Bridge
+	toolBinaryPath string
+	llmProxy       *llmproxy.Proxy
+	llmProxyURL    string
+	llmProxyBudget llmproxy.Budget
+	logger         *slog.Logger
 }
 
 // NewEngine constructs a checkpointed run state machine Engine.
@@ -203,17 +220,30 @@ func NewEngine(deps EngineDeps) *Engine {
 	}
 
 	return &Engine{
-		cfg:          deps.Config,
-		store:        deps.Store,
-		sandbox:      deps.Sandbox,
-		plugins:      deps.Plugins,
-		harnesses:    harnesses,
-		artifactDir:  artifactDir,
-		githubToken:  deps.GitHubToken,
-		repoHTTPS:    repoHTTPS,
-		githubPlugin: ghPlugin,
-		logger:       logger,
+		cfg:            deps.Config,
+		store:          deps.Store,
+		sandbox:        deps.Sandbox,
+		plugins:        deps.Plugins,
+		harnesses:      harnesses,
+		artifactDir:    artifactDir,
+		githubToken:    deps.GitHubToken,
+		repoHTTPS:      repoHTTPS,
+		githubPlugin:   ghPlugin,
+		mcpBridge:      deps.MCPBridge,
+		toolBinaryPath: strings.TrimSpace(deps.ToolBinaryPath),
+		llmProxy:       deps.LLMProxy,
+		llmProxyURL:    strings.TrimRight(strings.TrimSpace(deps.LLMProxyURL), "/"),
+		llmProxyBudget: deps.LLMProxyBudget,
+		logger:         logger,
 	}
+}
+
+type agentRuntimeOptions struct {
+	toolBinaryPath   string
+	toolBridgeSocket string
+	mcpConfigPath    string
+	llmProxyURL      string
+	llmProxyToken    string
 }
 
 type stepSummary struct {
@@ -410,6 +440,32 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 
 	projectRules := loadProjectRules(workspaceDir)
 
+	var agentRT agentRuntimeOptions
+	if e.mcpBridge != nil {
+		if lister, ok := e.plugins.(toolCapabilityLister); ok {
+			if toolPlugins := lister.PluginsWithCapability("tool"); len(toolPlugins) > 0 {
+				handle, bErr := e.mcpBridge.StartForRun(ctx, run.ID, toolPlugins)
+				if bErr != nil {
+					return e.failRun(ctx, run, nil, cleanupOnce, fmt.Sprintf("start mcp bridge failed: %v", bErr))
+				}
+				defer func() {
+					if cErr := handle.Close(); cErr != nil {
+						e.logger.Warn("failed to close mcp bridge", "run_id", run.ID, "error", cErr)
+					}
+				}()
+				agentRT.toolBinaryPath = e.toolBinaryPath
+				agentRT.toolBridgeSocket = handle.SocketPath
+				agentRT.mcpConfigPath = handle.MCPConfigPath
+			}
+		}
+	}
+	if e.llmProxy != nil {
+		tok, revoke := e.llmProxy.IssueRunToken(run.ID, e.llmProxyBudget)
+		defer revoke()
+		agentRT.llmProxyURL = e.llmProxyURL
+		agentRT.llmProxyToken = tok
+	}
+
 	// --- Step 1: spec (Planner) ---
 	specMarkdown := rctx.specMarkdown
 	plannerRiskFlag := rctx.plannerRiskFlag
@@ -459,7 +515,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			Harness:      plannerHarness,
 			Model:        plannerModel,
 			Round:        1,
-		})
+		}, agentRT)
 		if err != nil {
 			if ctx.Err() != nil {
 				return e.handleInterrupted(ctx, run, activeStep, cleanup)
@@ -753,7 +809,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						Harness:      coderHarness,
 						Model:        coderModel,
 						Round:        round,
-					})
+					}, agentRT)
 					if err != nil {
 						if ctx.Err() != nil {
 							return e.handleInterrupted(ctx, run, activeStep, cleanup)
@@ -1001,7 +1057,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 					Harness:       revHarness,
 					Model:         revModel,
 					Round:         round,
-				})
+				}, agentRT)
 				if err != nil {
 					if ctx.Err() != nil {
 						return e.handleInterrupted(ctx, run, activeStep, cleanup)
@@ -1381,6 +1437,7 @@ func (e *Engine) runAgentStep(
 	workspaceDir string,
 	pluginName string,
 	params pluginhost.AgentRunParams,
+	rt agentRuntimeOptions,
 ) (pluginhost.AgentRunResult, error) {
 	prepParams := params
 	prepParams.Mode = "prepare"
@@ -1410,10 +1467,17 @@ func (e *Engine) runAgentStep(
 		}
 	}
 
+	containerMCPConfigPath := ""
+	if strings.TrimSpace(rt.mcpConfigPath) != "" {
+		containerMCPConfigPath = sandbox.ContainerMCPConfigPath
+	}
+
 	inv := harness.Invocation{
-		PromptFile: containerPromptPath,
-		Model:      params.Model,
-		WorkDir:    containerWorkDir,
+		PromptFile:    containerPromptPath,
+		Model:         params.Model,
+		WorkDir:       containerWorkDir,
+		MCPConfigPath: containerMCPConfigPath,
+		ProxyBaseURL:  rt.llmProxyURL,
 	}
 	var (
 		cmd      []string
@@ -1435,12 +1499,17 @@ func (e *Engine) runAgentStep(
 	}
 
 	execRes, err := e.sandbox.RunInSandbox(ctx, sandbox.ExecRequest{
-		RunID:        run.ID,
-		Project:      e.cfg.Project.Name,
-		WorkspaceDir: workspaceDir,
-		Command:      cmd,
-		WorkDir:      containerWorkDir,
-		ExtraEnv:     extraEnv,
+		RunID:            run.ID,
+		Project:          e.cfg.Project.Name,
+		WorkspaceDir:     workspaceDir,
+		Command:          cmd,
+		WorkDir:          containerWorkDir,
+		ExtraEnv:         extraEnv,
+		ToolBridgeSocket: rt.toolBridgeSocket,
+		ToolBinaryPath:   rt.toolBinaryPath,
+		MCPConfigPath:    rt.mcpConfigPath,
+		LLMProxyURL:      rt.llmProxyURL,
+		LLMProxyToken:    rt.llmProxyToken,
 	})
 	if err != nil {
 		return pluginhost.AgentRunResult{}, fmt.Errorf("sandbox exec (%s/%s): %w", pluginName, params.Step, err)

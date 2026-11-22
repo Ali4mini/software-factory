@@ -288,6 +288,9 @@ func assertComposeWithCacheAndDashboard(t *testing.T, composePath, expectedName,
 	if !ok {
 		t.Fatalf("expected core service in %s", composePath)
 	}
+	if _, hasHostState := core.Environment["FACTORY_HOST_STATE_DIR"]; !hasHostState {
+		t.Fatalf("expected FACTORY_HOST_STATE_DIR in core environment of %s, got %+v", composePath, core.Environment)
+	}
 	dashboard, ok := parsed.Services["dashboard"]
 	if !ok {
 		t.Fatalf("expected dashboard service in %s", composePath)

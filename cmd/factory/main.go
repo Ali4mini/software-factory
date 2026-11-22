@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,6 +27,8 @@ import (
 	"github.com/Ali4mini/software-factory/internal/api"
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/harness"
+	"github.com/Ali4mini/software-factory/internal/llmproxy"
+	"github.com/Ali4mini/software-factory/internal/mcpbridge"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
 	"github.com/Ali4mini/software-factory/internal/preemption"
 	"github.com/Ali4mini/software-factory/internal/queue"
@@ -39,13 +42,14 @@ import (
 var Version = "dev"
 
 const (
-	defaultAPIURL       = "http://127.0.0.1:8080"
-	defaultStateDir     = "/data"
-	defaultPluginsDir   = "/usr/local/bin"
-	defaultBindAddr     = ":8080"
-	defaultPollInterval = 20 * time.Second
-	pluginStartTimeout  = 30 * time.Second
-	httpShutdownTimeout = 10 * time.Second
+	defaultAPIURL         = "http://127.0.0.1:8080"
+	defaultStateDir       = "/data"
+	defaultPluginsDir     = "/usr/local/bin"
+	defaultBindAddr       = ":8080"
+	defaultLLMProxyListen = "127.0.0.1:8082"
+	defaultPollInterval   = 20 * time.Second
+	pluginStartTimeout    = 30 * time.Second
+	httpShutdownTimeout   = 10 * time.Second
 )
 
 func main() {
@@ -148,7 +152,7 @@ func runServe(args []string, stderr io.Writer) error {
 	if lf, lfErr := config.LoadLock(lockPath); lfErr == nil {
 		lockfile = lf
 	} else if !errors.Is(lfErr, os.ErrNotExist) {
-		logger.Warn("failed to load factory.lock; continuing without lockfile view", "path", lockPath, "error", lfErr)
+		return fmt.Errorf("load lockfile %s: %w", lockPath, lfErr)
 	}
 
 	rawOperatorsJSON := os.Getenv("FACTORY_OPERATORS_JSON")
@@ -158,7 +162,8 @@ func runServe(args []string, stderr io.Writer) error {
 
 	workspacesDir := filepath.Join(*stateDir, "workspaces")
 	artifactsDir := filepath.Join(*stateDir, "artifacts")
-	for _, dir := range []string{*stateDir, workspacesDir, artifactsDir} {
+	bridgesDir := filepath.Join(*stateDir, "bridges")
+	for _, dir := range []string{*stateDir, workspacesDir, artifactsDir, bridgesDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return fmt.Errorf("create state directory %s: %w", dir, err)
 		}
@@ -175,7 +180,22 @@ func runServe(args []string, stderr io.Writer) error {
 		}
 	}()
 
+	dockerCli, err := sandbox.NewDockerClient()
+	if err != nil {
+		return fmt.Errorf("initialize docker client: %w", err)
+	}
+
 	host := pluginhost.NewHost().WithLogger(logger)
+	if pluginDocker, ok := dockerCli.(pluginhost.PluginDockerAPI); ok {
+		host.SetDockerClient(pluginDocker)
+	} else {
+		pluginDockerCli, pdErr := pluginhost.NewPluginDockerClient()
+		if pdErr != nil {
+			return fmt.Errorf("initialize plugin docker client: %w", pdErr)
+		}
+		host.SetDockerClient(pluginDockerCli)
+	}
+
 	ghEnv := []string{
 		"FACTORY_GITHUB_REPO=" + cfg.Project.Repo,
 	}
@@ -211,11 +231,15 @@ func runServe(args []string, stderr io.Writer) error {
 		host.RegisterBuiltin(bp.name, filepath.Join(*pluginsDir, bp.binary), bp.env)
 	}
 
+	if err := registerLockedPlugins(host, lockfile, filepath.Dir(*configPath), os.LookupEnv, os.Getenv("FACTORY_PLUGIN_EGRESS_NETWORK")); err != nil {
+		return fmt.Errorf("register external plugins: %w", err)
+	}
+
 	startCtx, startCancel := context.WithTimeout(context.Background(), pluginStartTimeout)
 	err = host.Start(startCtx)
 	startCancel()
 	if err != nil {
-		return fmt.Errorf("start built-in plugins: %w", err)
+		return fmt.Errorf("start plugins: %w", err)
 	}
 	defer func() {
 		if closeErr := host.Close(); closeErr != nil {
@@ -223,22 +247,48 @@ func runServe(args []string, stderr io.Writer) error {
 		}
 	}()
 
-	dockerCli, err := sandbox.NewDockerClient()
+	sbRunner := sandbox.NewRunner(dockerCli, cfg.Sandbox, workspacesDir).
+		WithProject(cfg.Project.Name).
+		WithStateDirs(*stateDir, os.Getenv("FACTORY_HOST_STATE_DIR"))
+
+	bridge := mcpbridge.NewBridge(host).WithBaseDir(bridgesDir)
+	toolBinaryPath := resolveToolBinaryPath(*pluginsDir, os.Getenv("FACTORY_TOOL_BINARY"))
+
+	llmProxy, llmProxyURL, llmProxyLoop, err := setupLLMProxy(os.Getenv, logger)
 	if err != nil {
-		return fmt.Errorf("initialize docker client: %w", err)
+		return fmt.Errorf("initialize llm proxy: %w", err)
 	}
-	sbRunner := sandbox.NewRunner(dockerCli, cfg.Sandbox, workspacesDir).WithProject(cfg.Project.Name)
+	if llmProxyLoop != nil {
+		// Ensure listener is closed if initialization fails before serveLifecycleAll starts background loops.
+		proxyLoopStarted := false
+		proxyCtx, proxyCancel := context.WithCancel(context.Background())
+		defer func() {
+			if !proxyLoopStarted {
+				proxyCancel()
+				llmProxyLoop(proxyCtx)
+			}
+		}()
+		origLoop := llmProxyLoop
+		llmProxyLoop = func(ctx context.Context) {
+			proxyLoopStarted = true
+			origLoop(ctx)
+		}
+	}
 
 	engine := statemachine.NewEngine(statemachine.EngineDeps{
-		Config:       cfg,
-		Store:        st,
-		Sandbox:      sbRunner,
-		Plugins:      host,
-		Harnesses:    harness.NewDefaultRegistry(),
-		ArtifactDir:  artifactsDir,
-		GitHubToken:  strings.TrimSpace(os.Getenv("FACTORY_GITHUB_TOKEN")),
-		GitHubPlugin: "github",
-		Logger:       logger,
+		Config:         cfg,
+		Store:          st,
+		Sandbox:        sbRunner,
+		Plugins:        host,
+		Harnesses:      harness.NewDefaultRegistry(),
+		ArtifactDir:    artifactsDir,
+		GitHubToken:    strings.TrimSpace(os.Getenv("FACTORY_GITHUB_TOKEN")),
+		GitHubPlugin:   "github",
+		MCPBridge:      bridge,
+		ToolBinaryPath: toolBinaryPath,
+		LLMProxy:       llmProxy,
+		LLMProxyURL:    llmProxyURL,
+		Logger:         logger,
 	})
 
 	scheduler := queue.NewScheduler(st, engine, queue.Config{
@@ -328,7 +378,182 @@ func runServe(args []string, stderr io.Writer) error {
 		"version", Version,
 	)
 
-	return serveLifecycleAll(sigCtx, httpSrv, scheduler.Start, []func(context.Context){poller.Run, retroSched.Start}, logger)
+	backgroundLoops := []func(context.Context){poller.Run, retroSched.Start}
+	if llmProxyLoop != nil {
+		backgroundLoops = append(backgroundLoops, llmProxyLoop)
+	}
+
+	return serveLifecycleAll(sigCtx, httpSrv, scheduler.Start, backgroundLoops, logger)
+}
+
+func registerLockedPlugins(
+	host *pluginhost.Host,
+	lockfile *config.Lockfile,
+	configDir string,
+	lookupEnv func(string) (string, bool),
+	egressNetwork string,
+) error {
+	if lockfile == nil || len(lockfile.Plugins) == 0 {
+		return nil
+	}
+	egressNetwork = strings.TrimSpace(egressNetwork)
+	if egressNetwork != "" {
+		host.SetEgressNetwork(egressNetwork)
+	}
+	for _, lp := range lockfile.Plugins {
+		resolvedSecrets := make(map[string]string, len(lp.GrantedPermissions.Secrets))
+		for _, rawName := range lp.GrantedPermissions.Secrets {
+			key := strings.TrimSpace(rawName)
+			if key == "" {
+				continue
+			}
+			if val, ok := lookupEnv(key); ok {
+				resolvedSecrets[key] = val
+			}
+		}
+
+		opts := pluginhost.ExternalPluginOptions{
+			ResolvedSecrets: resolvedSecrets,
+			EgressNetwork:   egressNetwork,
+		}
+		if rawManifest := loadLocalPluginManifest(configDir, lp); len(rawManifest) > 0 {
+			opts.RawManifest = rawManifest
+		}
+		if err := host.RegisterExternalWithOptions(lp, opts); err != nil {
+			return fmt.Errorf("plugin %q: %w", lp.Name, err)
+		}
+	}
+	return nil
+}
+
+func loadLocalPluginManifest(configDir string, lp config.LockedPlugin) []byte {
+	var candidates []string
+	if strings.TrimSpace(configDir) != "" && strings.TrimSpace(lp.Name) != "" {
+		candidates = append(candidates, filepath.Join(configDir, ".factory", "plugins", lp.Name, "plugin.yaml"))
+	}
+	if src := strings.TrimSpace(lp.Source); src != "" && !strings.Contains(src, "://") {
+		srcDir := src
+		if !filepath.IsAbs(srcDir) && strings.TrimSpace(configDir) != "" {
+			srcDir = filepath.Join(configDir, srcDir)
+		}
+		candidates = append(candidates, filepath.Join(srcDir, "plugin.yaml"))
+	}
+	for _, path := range candidates {
+		if raw, err := os.ReadFile(path); err == nil && len(raw) > 0 {
+			return raw
+		}
+	}
+	return nil
+}
+
+func resolveToolBinaryPath(pluginsDir, envOverride string) string {
+	if trimmed := strings.TrimSpace(envOverride); trimmed != "" {
+		return trimmed
+	}
+	candidates := []string{
+		filepath.Join(strings.TrimSpace(pluginsDir), "factory-tool"),
+		"/usr/local/bin/factory-tool",
+	}
+	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			return c
+		}
+	}
+	return ""
+}
+
+func setupLLMProxy(getenv func(string) string, logger *slog.Logger) (*llmproxy.Proxy, string, func(context.Context), error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	providers := buildLLMProxyProviders(getenv)
+	listenOverride := strings.TrimSpace(getenv("FACTORY_LLM_PROXY_LISTEN"))
+	if len(providers) == 0 && listenOverride == "" {
+		return nil, "", nil, nil
+	}
+
+	listenAddr := listenOverride
+	if listenAddr == "" {
+		listenAddr = defaultLLMProxyListen
+	}
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("listen %s: %w", listenAddr, err)
+	}
+
+	advertiseURL := strings.TrimRight(strings.TrimSpace(getenv("FACTORY_LLM_PROXY_ADVERTISE_URL")), "/")
+	if advertiseURL == "" {
+		advertiseURL = "http://" + ln.Addr().String()
+	}
+
+	proxy := llmproxy.NewProxy(providers)
+	srv := &http.Server{
+		Handler:           proxy.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	loop := func(ctx context.Context) {
+		errCh := make(chan error, 1)
+		go func() {
+			if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+				errCh <- serveErr
+			}
+			close(errCh)
+		}()
+
+		select {
+		case <-ctx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
+			if sErr := srv.Shutdown(shutdownCtx); sErr != nil && logger != nil {
+				logger.Warn("llm proxy shutdown error", "error", sErr)
+			}
+			cancel()
+		case serveErr := <-errCh:
+			if serveErr != nil && logger != nil {
+				logger.Error("llm proxy exited with error", "error", serveErr)
+			}
+		}
+		<-errCh
+	}
+
+	if logger != nil {
+		logger.Info("llm proxy initialized",
+			"listen", ln.Addr().String(),
+			"advertise_url", advertiseURL,
+			"providers", len(providers),
+		)
+	}
+	return proxy, advertiseURL, loop, nil
+}
+
+func buildLLMProxyProviders(getenv func(string) string) map[string]llmproxy.ProviderConfig {
+	providers := make(map[string]llmproxy.ProviderConfig)
+	addIfSet := func(name, keyEnv, baseURLEnv, defaultBaseURL string, extraHeaders map[string]string) {
+		apiKey := strings.TrimSpace(getenv(keyEnv))
+		if apiKey == "" {
+			return
+		}
+		baseURL := strings.TrimSpace(getenv(baseURLEnv))
+		if baseURL == "" {
+			baseURL = defaultBaseURL
+		}
+		providers[name] = llmproxy.ProviderConfig{
+			BaseURL:      baseURL,
+			APIKey:       apiKey,
+			ExtraHeaders: extraHeaders,
+		}
+	}
+
+	addIfSet("anthropic", "ANTHROPIC_API_KEY", "FACTORY_LLM_ANTHROPIC_BASE_URL", "https://api.anthropic.com", map[string]string{
+		"anthropic-version": "2023-06-01",
+	})
+	addIfSet("openai", "OPENAI_API_KEY", "FACTORY_LLM_OPENAI_BASE_URL", "https://api.openai.com/v1", nil)
+	addIfSet("openrouter", "OPENROUTER_API_KEY", "FACTORY_LLM_OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1", nil)
+	addIfSet("deepseek", "DEEPSEEK_API_KEY", "FACTORY_LLM_DEEPSEEK_BASE_URL", "https://api.deepseek.com", nil)
+	return providers
 }
 
 func isBuiltinRetroPlugin(configured string) bool {

@@ -47,12 +47,15 @@ type Run struct {
 	CurrentStep  string     `json:"current_step"`
 	CurrentTier  int        `json:"current_tier"`
 	AttemptCount int        `json:"attempt_count"`
-	RiskLevel    string     `json:"risk_level"`
-	RiskReasons  []string   `json:"risk_reasons"`
-	ParentRunID  string     `json:"parent_run_id,omitempty"`
-	CreatedAt    time.Time  `json:"created_at"`
-	UpdatedAt    time.Time  `json:"updated_at"`
-	FinishedAt   *time.Time `json:"finished_at,omitempty"`
+	RiskLevel        string     `json:"risk_level"`
+	RiskReasons      []string   `json:"risk_reasons"`
+	ParentRunID      string     `json:"parent_run_id,omitempty"`
+	TokensIn         int        `json:"tokens_in,omitempty"`
+	TokensOut        int        `json:"tokens_out,omitempty"`
+	EstimatedCostUSD float64    `json:"estimated_cost_usd,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
+	FinishedAt       *time.Time `json:"finished_at,omitempty"`
 }
 
 // RunFilter filters runs returned by ListRuns.
@@ -286,14 +289,25 @@ func (s *Store) CreateRun(ctx context.Context, run Run) error {
 	return nil
 }
 
+const runSelectWithTotalsQuery = `
+	SELECT runs.id, runs.issue_number, runs.issue_title, runs.issue_url, runs.branch,
+		runs.pr_number, runs.pr_url, runs.status, runs.current_step, runs.current_tier,
+		runs.attempt_count, runs.risk_level, runs.risk_reasons_json, runs.parent_run_id,
+		COALESCE(step_totals.tokens_in, 0), COALESCE(step_totals.tokens_out, 0), COALESCE(step_totals.estimated_cost_usd, 0.0),
+		runs.created_at, runs.updated_at, runs.finished_at
+	FROM runs
+	LEFT JOIN (
+		SELECT run_id,
+			COALESCE(SUM(tokens_in), 0) AS tokens_in,
+			COALESCE(SUM(tokens_out), 0) AS tokens_out,
+			COALESCE(SUM(estimated_cost_usd), 0.0) AS estimated_cost_usd
+		FROM steps
+		GROUP BY run_id
+	) step_totals ON step_totals.run_id = runs.id`
+
 // GetRun retrieves a run by ID.
 func (s *Store) GetRun(ctx context.Context, id string) (*Run, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT id, issue_number, issue_title, issue_url, branch,
-			pr_number, pr_url, status, current_step, current_tier,
-			attempt_count, risk_level, risk_reasons_json, parent_run_id,
-			created_at, updated_at, finished_at
-		FROM runs WHERE id = ?`, id)
+	row := s.db.QueryRowContext(ctx, runSelectWithTotalsQuery+` WHERE runs.id = ?`, id)
 	run, err := scanRun(row)
 	if err != nil {
 		return nil, err
@@ -303,12 +317,7 @@ func (s *Store) GetRun(ctx context.Context, id string) (*Run, error) {
 
 // GetRunByIssue retrieves a run by its GitHub issue number.
 func (s *Store) GetRunByIssue(ctx context.Context, issueNum int) (*Run, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT id, issue_number, issue_title, issue_url, branch,
-			pr_number, pr_url, status, current_step, current_tier,
-			attempt_count, risk_level, risk_reasons_json, parent_run_id,
-			created_at, updated_at, finished_at
-		FROM runs WHERE issue_number = ?`, issueNum)
+	row := s.db.QueryRowContext(ctx, runSelectWithTotalsQuery+` WHERE runs.issue_number = ?`, issueNum)
 	run, err := scanRun(row)
 	if err != nil {
 		return nil, err
@@ -322,24 +331,19 @@ func (s *Store) ListRuns(ctx context.Context, filter RunFilter) ([]Run, error) {
 	var args []any
 
 	if filter.Status != "" {
-		where = append(where, "status = ?")
+		where = append(where, "runs.status = ?")
 		args = append(args, filter.Status)
 	}
 	if filter.RiskLevel != "" {
-		where = append(where, "risk_level = ?")
+		where = append(where, "runs.risk_level = ?")
 		args = append(args, filter.RiskLevel)
 	}
 
-	query := `
-		SELECT id, issue_number, issue_title, issue_url, branch,
-			pr_number, pr_url, status, current_step, current_tier,
-			attempt_count, risk_level, risk_reasons_json, parent_run_id,
-			created_at, updated_at, finished_at
-		FROM runs`
+	query := runSelectWithTotalsQuery
 	if len(where) > 0 {
 		query += " WHERE " + strings.Join(where, " AND ")
 	}
-	query += " ORDER BY created_at DESC, id ASC"
+	query += " ORDER BY runs.created_at DESC, runs.id ASC"
 
 	if filter.Limit > 0 {
 		query += " LIMIT ?"
@@ -948,6 +952,9 @@ func scanRun(row rowScanner) (Run, error) {
 		&r.RiskLevel,
 		&reasonsJSON,
 		&parentRunID,
+		&r.TokensIn,
+		&r.TokensOut,
+		&r.EstimatedCostUSD,
 		&createdAtStr,
 		&updatedAtStr,
 		&finishedAtStr,

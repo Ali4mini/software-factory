@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -20,8 +21,13 @@ import (
 
 	"github.com/Ali4mini/software-factory/internal/api"
 	"github.com/Ali4mini/software-factory/internal/config"
+	"github.com/Ali4mini/software-factory/internal/llmproxy"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
 	"github.com/Ali4mini/software-factory/internal/store"
+	"github.com/docker/docker/api/types"
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/network"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"gopkg.in/yaml.v3"
 )
 
@@ -482,3 +488,254 @@ func TestServeLifecycle_GracefulShutdownReturnsNil(t *testing.T) {
 		t.Fatalf("expected nil on graceful shutdown, got %v", err)
 	}
 }
+
+func TestRunServe_FailsClosedOnInvalidLockfile(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "factory.yaml")
+	if err := os.WriteFile(cfgPath, []byte(`api_version: v1
+project:
+  name: demo
+  repo: acme/demo
+verify:
+  test: "true"
+  lint: "true"
+crew:
+  planner:
+    tiers:
+      - model: claude-sonnet-4-6
+  coder:
+    tiers:
+      - model: claude-sonnet-4-6
+  reviewer:
+    tiers:
+      - model: claude-sonnet-4-6
+`), 0o644); err != nil {
+		t.Fatalf("write factory.yaml: %v", err)
+	}
+
+	lockPath := filepath.Join(dir, "factory.lock")
+	if err := os.WriteFile(lockPath, []byte("api_version: invalid_lockfile\nnot: [valid"), 0o644); err != nil {
+		t.Fatalf("write factory.lock: %v", err)
+	}
+
+	var stderr bytes.Buffer
+	err := runServe([]string{"--config", cfgPath, "--state-dir", filepath.Join(dir, "state")}, &stderr)
+	if err == nil {
+		t.Fatal("expected runServe to fail closed when factory.lock is invalid, got nil")
+	}
+	if !strings.Contains(err.Error(), "lockfile") {
+		t.Fatalf("expected lockfile error, got %v", err)
+	}
+}
+
+type fakeMainPluginDocker struct {
+	mu           sync.Mutex
+	createdCtrCf []*container.Config
+	createdHost  []*container.HostConfig
+}
+
+func (f *fakeMainPluginDocker) ContainerCreate(_ context.Context, cfg *container.Config, hostCfg *container.HostConfig, _ *network.NetworkingConfig, _ *ocispec.Platform, _ string) (container.CreateResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.createdCtrCf = append(f.createdCtrCf, cfg)
+	f.createdHost = append(f.createdHost, hostCfg)
+	return container.CreateResponse{ID: "ctr-ext-1"}, nil
+}
+
+func (f *fakeMainPluginDocker) ContainerAttach(context.Context, string, container.AttachOptions) (types.HijackedResponse, error) {
+	c1, c2 := net.Pipe()
+	_ = c2.Close()
+	return types.HijackedResponse{
+		Conn:   c1,
+		Reader: bufio.NewReader(c1),
+	}, nil
+}
+func (f *fakeMainPluginDocker) ContainerStart(context.Context, string, container.StartOptions) error {
+	return nil
+}
+func (f *fakeMainPluginDocker) ContainerRemove(context.Context, string, container.RemoveOptions) error {
+	return nil
+}
+func (f *fakeMainPluginDocker) ContainerInspect(context.Context, string) (container.InspectResponse, error) {
+	return container.InspectResponse{}, nil
+}
+func (f *fakeMainPluginDocker) ContainerLogs(context.Context, string, container.LogsOptions) (io.ReadCloser, error) {
+	return io.NopCloser(strings.NewReader("")), nil
+}
+
+func TestRegisterLockedPlugins_EnforcesGrantedSecretsAndEgressNetwork(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	lf := &config.Lockfile{
+		APIVersion:  "v1",
+		CoreVersion: "0.1.0",
+		Plugins: []config.LockedPlugin{
+			{
+				Name:           "ext-tool",
+				Source:         "https://example.com/ext-tool.git",
+				Version:        "1.0.0",
+				Commit:         strings.Repeat("b", 40),
+				ImageDigest:    digest,
+				ManifestSHA256: "sha256:" + strings.Repeat("c", 64),
+				API:            "^1",
+				GrantedPermissions: config.GrantedPermissions{
+					Secrets: []string{"EXT_API_KEY"},
+					Network: []string{"api.example.com"},
+				},
+			},
+		},
+	}
+
+	envMap := map[string]string{
+		"EXT_API_KEY":               "secret-ext-value",
+		"UNGRANTED_ANTHROPIC_TOKEN": "should-never-pass",
+		"FACTORY_GITHUB_TOKEN":      "should-never-pass",
+	}
+	lookupEnv := func(k string) (string, bool) {
+		v, ok := envMap[k]
+		return v, ok
+	}
+
+	fakeDocker := &fakeMainPluginDocker{}
+	host := pluginhost.NewHost()
+	host.SetDockerClient(fakeDocker)
+
+	if err := registerLockedPlugins(host, lf, t.TempDir(), lookupEnv, "factory-egress-net"); err != nil {
+		t.Fatalf("registerLockedPlugins() error = %v", err)
+	}
+
+	// Verify plugin is registered and ContainerTransport validates granted secrets + egress network.
+	info := host.ListPlugins()
+	if len(info) != 1 || info[0].Name != "ext-tool" || info[0].Builtin {
+		t.Fatalf("unexpected plugin list after registerLockedPlugins: %+v", info)
+	}
+
+	// Starting host invokes ContainerCreate on fakeDocker (fails on ContainerAttach hijack, which is expected cleanly with empty HijackedResponse; inspect created container config!).
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_ = host.Start(ctx)
+
+	fakeDocker.mu.Lock()
+	defer fakeDocker.mu.Unlock()
+	if len(fakeDocker.createdCtrCf) != 1 {
+		t.Fatalf("expected 1 ContainerCreate call, got %d", len(fakeDocker.createdCtrCf))
+	}
+	ctrEnv := fakeDocker.createdCtrCf[0].Env
+	joined := strings.Join(ctrEnv, "\n")
+	if !strings.Contains(joined, "EXT_API_KEY=secret-ext-value") {
+		t.Fatalf("expected granted secret in container env, got %v", ctrEnv)
+	}
+	if strings.Contains(joined, "UNGRANTED_ANTHROPIC_TOKEN") || strings.Contains(joined, "FACTORY_GITHUB_TOKEN") {
+		t.Fatalf("ungranted host secret leaked into external plugin container env: %v", ctrEnv)
+	}
+	if string(fakeDocker.createdHost[0].NetworkMode) != "factory-egress-net" {
+		t.Fatalf("NetworkMode = %q, want factory-egress-net", fakeDocker.createdHost[0].NetworkMode)
+	}
+
+	// Missing granted secret must fail closed.
+	hostMissing := pluginhost.NewHost()
+	hostMissing.SetDockerClient(&fakeMainPluginDocker{})
+	if err := registerLockedPlugins(hostMissing, lf, t.TempDir(), func(string) (string, bool) { return "", false }, "factory-egress-net"); err == nil {
+		t.Fatal("expected error when granted secret is missing from host env")
+	}
+}
+
+func TestSetupLLMProxy_ConditionalAndShutdown(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// 1. Disabled when no provider keys and no listen override are configured.
+	p, urlStr, loop, err := setupLLMProxy(func(string) string { return "" }, logger)
+	if err != nil {
+		t.Fatalf("setupLLMProxy(disabled) unexpected error: %v", err)
+	}
+	if p != nil || urlStr != "" || loop != nil {
+		t.Fatalf("expected nil proxy when unconfigured, got p=%v url=%q loop=%v", p, urlStr, loop != nil)
+	}
+
+	// 2. Enabled when any provider key or FACTORY_LLM_PROXY_LISTEN is set; respects advertise URL override and shuts down cleanly.
+	env := map[string]string{
+		"OPENAI_API_KEY":             "sk-test-openai",
+		"ANTHROPIC_API_KEY":          "sk-test-anthropic",
+		"FACTORY_LLM_PROXY_LISTEN":   "127.0.0.1:0",
+	}
+	p, urlStr, loop, err = setupLLMProxy(func(k string) string { return env[k] }, logger)
+	if err != nil {
+		t.Fatalf("setupLLMProxy(enabled) error: %v", err)
+	}
+	if p == nil || !strings.HasPrefix(urlStr, "http://127.0.0.1:") || loop == nil {
+		t.Fatalf("expected active proxy, got p=%v url=%q loop=%v", p, urlStr, loop != nil)
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		loop(runCtx)
+		close(done)
+	}()
+
+	tok, revoke := p.IssueRunToken("run-proxy-smoke", llmproxy.Budget{})
+	defer revoke()
+
+	// Wait briefly until proxy accepts connections and returns 403 for unknown provider with valid auth or 401 without token.
+	req, _ := http.NewRequest(http.MethodGet, urlStr+"/unknown/path", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	var resp *http.Response
+	for i := 0; i < 20; i++ {
+		resp, err = http.DefaultClient.Do(req)
+		if err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
+		cancel()
+		<-done
+		t.Fatalf("proxy request failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		cancel()
+		<-done
+		t.Fatalf("expected 403 for unconfigured provider path on proxy, got %d", resp.StatusCode)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected llmproxy loop to shut down cleanly after context cancellation")
+	}
+
+	// 3. Advertise URL override takes precedence over listener URL.
+	env["FACTORY_LLM_PROXY_ADVERTISE_URL"] = "http://host.docker.internal:8082/"
+	p2, urlStr2, loop2, err := setupLLMProxy(func(k string) string { return env[k] }, logger)
+	if err != nil {
+		t.Fatalf("setupLLMProxy(advertise) error: %v", err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan struct{})
+	go func() {
+		loop2(ctx2)
+		close(done2)
+	}()
+	cancel2()
+	<-done2
+	if p2 == nil || urlStr2 != "http://host.docker.internal:8082" {
+		t.Fatalf("expected advertise URL http://host.docker.internal:8082, got %q", urlStr2)
+	}
+}
+
+func TestResolveToolBinaryPath(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "factory-tool")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write factory-tool: %v", err)
+	}
+	if got := resolveToolBinaryPath(dir, ""); got != bin {
+		t.Fatalf("resolveToolBinaryPath(dir, \"\") = %q, want %q", got, bin)
+	}
+	if got := resolveToolBinaryPath(dir, "/custom/factory-tool"); got != "/custom/factory-tool" {
+		t.Fatalf("resolveToolBinaryPath(dir, override) = %q, want /custom/factory-tool", got)
+	}
+}
+
+

@@ -34,12 +34,13 @@ const (
 
 	// KnobMaxPRsPerWeek is the runtime_knobs key overriding retro.max_prs_per_week within safe bounds.
 	KnobMaxPRsPerWeek = "retro_max_prs_per_week"
+	// MaxKnobWeeklyPRCap is the shared upper bound for the retro_max_prs_per_week runtime knob.
+	MaxKnobWeeklyPRCap = 20
 
 	defaultRiskyLabel    = "risky"
 	defaultGitHubPlugin  = "github"
 	defaultRetroPlugin   = "retro"
 	defaultRetroHarness  = "claude-code"
-	maxKnobWeeklyPRCap   = 20
 	retroCleanupTimeout  = 30 * time.Second
 	retroBranchMaxSuffix = 12
 )
@@ -933,7 +934,7 @@ func ResolveWeeklyPRCap(ctx context.Context, st *store.Store, cfg config.RetroCo
 		return capVal
 	}
 
-	maxBound := maxKnobWeeklyPRCap
+	maxBound := MaxKnobWeeklyPRCap
 	if capVal > maxBound {
 		maxBound = capVal
 	}
@@ -1549,13 +1550,28 @@ func (c *pluginRetroClassifier) Classify(ctx context.Context, req ClassifyReques
 	}
 	defer func() { _ = os.Remove(hostPromptPath) }()
 
-	cmd, err := adapter.BuildCommand(harness.Invocation{
+	inv := harness.Invocation{
 		PromptFile: containerPromptPath,
 		Model:      model,
 		WorkDir:    containerWorkDir,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("build retro harness command: %w", err)
+	}
+	var (
+		cmd      []string
+		extraEnv []string
+	)
+	if specAdapter, ok := adapter.(harness.CommandSpecAdapter); ok {
+		spec, buildErr := specAdapter.BuildCommandSpec(inv)
+		if buildErr != nil {
+			return nil, fmt.Errorf("build retro harness command: %w", buildErr)
+		}
+		cmd = spec.Command
+		extraEnv = harness.EnvMapToSortedSlice(spec.Env)
+	} else {
+		var buildErr error
+		cmd, buildErr = adapter.BuildCommand(inv)
+		if buildErr != nil {
+			return nil, fmt.Errorf("build retro harness command: %w", buildErr)
+		}
 	}
 
 	execRes, err := c.sandbox.RunInSandbox(ctx, sandbox.ExecRequest{
@@ -1564,6 +1580,7 @@ func (c *pluginRetroClassifier) Classify(ctx context.Context, req ClassifyReques
 		WorkspaceDir: wsDir,
 		Command:      cmd,
 		WorkDir:      containerWorkDir,
+		ExtraEnv:     extraEnv,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("run retro in sandbox: %w", err)

@@ -13,6 +13,7 @@ import (
 
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/queue"
+	"github.com/Ali4mini/software-factory/internal/retro"
 	"github.com/Ali4mini/software-factory/internal/store"
 )
 
@@ -27,7 +28,7 @@ const (
 	maxConcurrencyValue        = 4
 	defaultRetroMaxPRsValue    = 2
 	minRetroMaxPRsValue        = 0
-	maxRetroMaxPRsValue        = 10
+	maxRetroMaxPRsValue        = retro.MaxKnobWeeklyPRCap
 	maxKnobUpdateBodyBytes     = 16 * 1024
 )
 

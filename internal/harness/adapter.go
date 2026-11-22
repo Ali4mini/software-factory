@@ -254,6 +254,16 @@ func EnvMapToSortedSlice(env map[string]string) []string {
 	return out
 }
 
+func withMCPConfigEnv(env map[string]string, inv Invocation) map[string]string {
+	if mcp := strings.TrimSpace(inv.MCPConfigPath); mcp != "" {
+		if env == nil {
+			env = make(map[string]string, 1)
+		}
+		env["FACTORY_MCP_CONFIG"] = mcp
+	}
+	return env
+}
+
 func fallbackRawOutput(stdout, stderr []byte) Result {
 	if out := strings.TrimSpace(string(stdout)); out != "" {
 		return Result{Output: out}

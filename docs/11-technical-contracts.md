@@ -90,7 +90,7 @@ crew:
   max_rounds_per_tier: 2         # configurable; default 2 failed verify/review rounds per tier
   planner:
     plugin: builtin/planner
-    harness: claude-code         # claude-code | codex | opencode | pi | api
+    harness: claude-code         # claude-code | codex | opencode | pi (API-key mode routes through llmproxy)
     tiers:
       - { model: claude-sonnet-4-6 }
       - { model: claude-opus-4-6 }

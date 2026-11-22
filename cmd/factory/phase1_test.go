@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/Ali4mini/software-factory/internal/config"
+	"github.com/Ali4mini/software-factory/internal/risk"
 	"github.com/Ali4mini/software-factory/internal/store"
 	"gopkg.in/yaml.v3"
 )
@@ -57,6 +58,61 @@ func TestStamp_GeneratesValidWebFactoryConfigAndCompose(t *testing.T) {
 	if composeParsed["name"] != "factory-pilot-web" {
 		t.Fatalf("expected compose name factory-pilot-web, got %v", composeParsed["name"])
 	}
+
+	var composeStruct struct {
+		Services map[string]struct {
+			Ports       []string          `yaml:"ports"`
+			Volumes     []string          `yaml:"volumes"`
+			Environment map[string]string `yaml:"environment"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(composeBytes, &composeStruct); err != nil {
+		t.Fatalf("unmarshal compose struct: %v", err)
+	}
+	coreSvc, ok := composeStruct.Services["core"]
+	if !ok {
+		t.Fatalf("expected core service in stamped web docker-compose.yml")
+	}
+	if _, hasHostState := coreSvc.Environment["FACTORY_HOST_STATE_DIR"]; !hasHostState {
+		t.Fatalf("expected FACTORY_HOST_STATE_DIR in web core environment, got %+v", coreSvc.Environment)
+	}
+	dashSvc, ok := composeStruct.Services["dashboard"]
+	if !ok {
+		t.Fatalf("expected dashboard service in stamped web docker-compose.yml")
+	}
+	if len(dashSvc.Ports) == 0 {
+		t.Fatalf("expected dashboard service to expose a VPN-bound port")
+	}
+	for _, p := range dashSvc.Ports {
+		if !strings.Contains(p, "FACTORY_VPN_BIND_ADDR") && !strings.Contains(p, "127.0.0.1") {
+			t.Fatalf("expected web dashboard port %q to bind to VPN/localhost", p)
+		}
+	}
+
+	for _, riskyFile := range []string{
+		"factory.yaml",
+		"factory.lock",
+		".devcontainer/Dockerfile",
+		".factory/prompt.md",
+	} {
+		res := risk.Evaluate(cfg.RiskPolicy, risk.EvalInput{ChangedFiles: []string{riskyFile}})
+		if res.Level != "high" {
+			t.Fatalf("expected %q to trigger high risk under web risk_policy, got %+v", riskyFile, res)
+		}
+	}
+
+	dockerfilePath := filepath.Join(outDir, ".devcontainer", "Dockerfile")
+	dfBytes, err := os.ReadFile(dockerfilePath)
+	if err != nil {
+		t.Fatalf("read web .devcontainer/Dockerfile: %v", err)
+	}
+	dfText := string(dfBytes)
+	for _, want := range []string{"22", "git", "go", "USER dev"} {
+		if !strings.Contains(dfText, want) {
+			t.Fatalf("web Dockerfile missing %q:\n%s", want, dfText)
+		}
+	}
+	assertNoBakedSecrets(t, dockerfilePath, dfText)
 
 	readmePath := filepath.Join(outDir, "README.md")
 	readmeBytes, err := os.ReadFile(readmePath)

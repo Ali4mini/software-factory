@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Ali4mini/software-factory/internal/retro"
 	"github.com/Ali4mini/software-factory/internal/store"
 )
 
@@ -91,7 +92,7 @@ func TestKnobs_EnforcesAllowlistBoundsAndLogsActorEvent(t *testing.T) {
 			t.Fatalf("unexpected concurrency knob state: %+v", conc)
 		}
 		retroCap, ok := byKey[KnobRetroMaxPRsPerWeek]
-		if !ok || retroCap.Value != 3 || retroCap.Default != 3 || retroCap.Min != 0 || retroCap.Max != 10 {
+		if !ok || retroCap.Value != 3 || retroCap.Default != 3 || retroCap.Min != 0 || retroCap.Max != retro.MaxKnobWeeklyPRCap {
 			t.Fatalf("unexpected retro_max_prs_per_week knob state: %+v", retroCap)
 		}
 	}
@@ -105,6 +106,7 @@ func TestKnobs_EnforcesAllowlistBoundsAndLogsActorEvent(t *testing.T) {
 		{"concurrency too high", "concurrency", `{"value":999}`},
 		{"concurrency too low", "concurrency", `{"value":0}`},
 		{"concurrency negative", "concurrency", `{"value":-1}`},
+		{"retro cap just above max", "retro_max_prs_per_week", `{"value":21}`},
 		{"retro cap too high", "retro_max_prs_per_week", `{"value":100}`},
 		{"retro cap negative", "retro_max_prs_per_week", `{"value":-1}`},
 		{"unknown knob key", "unknown_knob", `{"value":1}`},
@@ -233,8 +235,8 @@ func TestKnobs_EnforcesAllowlistBoundsAndLogsActorEvent(t *testing.T) {
 		t.Fatalf("unexpected knob_updated payload: %+v", payload)
 	}
 
-	// 5. Boundary values for retro_max_prs_per_week (0 and 10) succeed and reflect in GET /api/v1/knobs & /api/v1/retro.
-	for _, val := range []int{0, 10} {
+	// 5. Boundary values for retro_max_prs_per_week (0 and 20) succeed and reflect in GET /api/v1/knobs & /api/v1/retro.
+	for _, val := range []int{0, 20} {
 		body, _ := json.Marshal(map[string]int{"value": val})
 		req := httptest.NewRequest(http.MethodPatch, "/api/v1/knobs/retro_max_prs_per_week", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
@@ -246,7 +248,7 @@ func TestKnobs_EnforcesAllowlistBoundsAndLogsActorEvent(t *testing.T) {
 		}
 	}
 
-	// GET /api/v1/retro observes the updated cap (10).
+	// GET /api/v1/retro observes the updated cap (20).
 	{
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/retro", nil)
 		req.Header.Set("Authorization", "Bearer tok-alireza")
@@ -259,8 +261,8 @@ func TestKnobs_EnforcesAllowlistBoundsAndLogsActorEvent(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &rs); err != nil {
 			t.Fatalf("decode retro status: %v", err)
 		}
-		if rs.MaxPRsPerWeek != 10 {
-			t.Fatalf("expected retro max_prs_per_week=10 after knob update, got %d", rs.MaxPRsPerWeek)
+		if rs.MaxPRsPerWeek != 20 {
+			t.Fatalf("expected retro max_prs_per_week=20 after knob update, got %d", rs.MaxPRsPerWeek)
 		}
 	}
 
@@ -281,7 +283,7 @@ func TestKnobs_EnforcesAllowlistBoundsAndLogsActorEvent(t *testing.T) {
 			if k.Key == "concurrency" && (k.Value != 4 || k.UpdatedBy != "alireza") {
 				t.Fatalf("unexpected concurrency after update: %+v", k)
 			}
-			if k.Key == "retro_max_prs_per_week" && (k.Value != 10 || k.UpdatedBy != "alireza") {
+			if k.Key == "retro_max_prs_per_week" && (k.Value != 20 || k.UpdatedBy != "alireza") {
 				t.Fatalf("unexpected retro_max_prs_per_week after update: %+v", k)
 			}
 		}

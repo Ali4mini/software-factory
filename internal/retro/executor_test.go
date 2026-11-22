@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Ali4mini/software-factory/internal/config"
+	"github.com/Ali4mini/software-factory/internal/harness"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
 	"github.com/Ali4mini/software-factory/internal/retro"
 	"github.com/Ali4mini/software-factory/internal/sandbox"
@@ -1232,8 +1233,9 @@ func (m *mockPluginCaller) Call(_ context.Context, _, method string, params, out
 }
 
 type mockSandboxBackend struct {
-	rootDir string
-	execRes sandbox.ExecResult
+	rootDir  string
+	execRes  sandbox.ExecResult
+	requests []sandbox.ExecRequest
 }
 
 func (m *mockSandboxBackend) PrepareWorkspace(_ context.Context, runID, _, _, _, _ string) (string, error) {
@@ -1244,7 +1246,8 @@ func (m *mockSandboxBackend) PrepareWorkspace(_ context.Context, runID, _, _, _,
 	return dir, nil
 }
 
-func (m *mockSandboxBackend) RunInSandbox(_ context.Context, _ sandbox.ExecRequest) (sandbox.ExecResult, error) {
+func (m *mockSandboxBackend) RunInSandbox(_ context.Context, req sandbox.ExecRequest) (sandbox.ExecResult, error) {
+	m.requests = append(m.requests, req)
 	return m.execRes, nil
 }
 
@@ -1304,4 +1307,84 @@ func TestExecutor_PluginClassifierSurfacesTimeoutAndNonZeroExit(t *testing.T) {
 		}
 	})
 }
+
+type fakeCommandSpecAdapter struct{}
+
+func (fakeCommandSpecAdapter) Name() string { return "spec-harness" }
+
+func (fakeCommandSpecAdapter) BuildCommand(inv harness.Invocation) ([]string, error) {
+	return []string{"spec-cli", "--model", inv.Model}, nil
+}
+
+func (fakeCommandSpecAdapter) BuildCommandSpec(inv harness.Invocation) (harness.CommandSpec, error) {
+	return harness.CommandSpec{
+		Command: []string{"spec-cli", "--spec", "--model", inv.Model},
+		Env: map[string]string{
+			"OPENAI_BASE_URL":    "http://127.0.0.1:8082/v1/openai",
+			"FACTORY_MCP_CONFIG": "/run/factory/mcp.json",
+		},
+	}, nil
+}
+
+func (fakeCommandSpecAdapter) ParseOutput(stdout, _ []byte) (harness.Result, error) {
+	return harness.Result{Output: string(stdout)}, nil
+}
+
+func TestExecutor_PluginClassifierForwardsCommandSpecEnv(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+
+	st := openRetroTestStore(t)
+	seedRecurringFailureCluster(t, st, "specenv", 700, "env forwarding", 3, now.Add(-2*time.Hour))
+
+	reg := harness.NewRegistry()
+	if err := reg.Register(fakeCommandSpecAdapter{}); err != nil {
+		t.Fatalf("Register fakeCommandSpecAdapter: %v", err)
+	}
+	cfg := testRetroConfig()
+	cfg.Retro.Harness = "spec-harness"
+	cfg.Retro.Model = "spec-model"
+
+	sb := &mockSandboxBackend{
+		rootDir: t.TempDir(),
+		execRes: sandbox.ExecResult{ExitCode: 0, Stdout: `{"proposals":[]}`},
+	}
+	executor := retro.NewExecutor(retro.ExecutorDeps{
+		Store:     st,
+		Config:    cfg,
+		Host:      &mockPluginCaller{preparePrompt: "analyze"},
+		Sandbox:   sb,
+		Harnesses: reg,
+		Repo:      &mockRepoActions{},
+	})
+
+	if _, err := executor.RunRetro(ctx, "alireza", "scan"); err != nil {
+		t.Fatalf("RunRetro(scan) error = %v", err)
+	}
+	if len(sb.requests) != 1 {
+		t.Fatalf("expected 1 RunInSandbox request, got %d", len(sb.requests))
+	}
+	req := sb.requests[0]
+	if len(req.Command) < 2 || req.Command[1] != "--spec" {
+		t.Fatalf("expected BuildCommandSpec command, got %v", req.Command)
+	}
+	wantEnv := []string{
+		"FACTORY_MCP_CONFIG=/run/factory/mcp.json",
+		"OPENAI_BASE_URL=http://127.0.0.1:8082/v1/openai",
+	}
+	for _, kv := range wantEnv {
+		found := false
+		for _, got := range req.ExtraEnv {
+			if got == kv {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected %q in ExtraEnv %v", kv, req.ExtraEnv)
+		}
+	}
+}
+
 

@@ -191,10 +191,6 @@ func compileAuthConfig(cfg AuthConfig) *compiledAuth {
 	}
 }
 
-func (a *compiledAuth) isConfigured() bool {
-	return a != nil && (len(a.tokens) > 0 || a.oauth != nil)
-}
-
 func (a *compiledAuth) githubOAuthEnabled() bool {
 	return a != nil && a.oauth != nil
 }

@@ -58,6 +58,7 @@ func (a *PiAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) {
 	if err != nil {
 		return CommandSpec{}, fmt.Errorf("pi adapter: %w", err)
 	}
+	env = withMCPConfigEnv(env, inv)
 
 	args := []string{"pi", "--print", "--model", model, "--output-format", "json", "--"}
 	var cmd []string

@@ -30,6 +30,7 @@ services:
       FACTORY_OPERATORS_JSON: "${FACTORY_OPERATORS_JSON:-{}}"
       FACTORY_BIND_ADDR: ":8080"
       FACTORY_GITHUB_BOT_LOGIN: "${FACTORY_GITHUB_BOT_LOGIN:-}"
+      FACTORY_HOST_STATE_DIR: "${FACTORY_HOST_STATE_DIR:-}"
     deploy:
       resources:
         limits:

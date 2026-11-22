@@ -4,11 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/harness"
+	"github.com/Ali4mini/software-factory/internal/llmproxy"
+	"github.com/Ali4mini/software-factory/internal/mcpbridge"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
 	"github.com/Ali4mini/software-factory/internal/sandbox"
 	"github.com/Ali4mini/software-factory/internal/store"
@@ -326,3 +332,250 @@ func TestEngine_FallsBackToRoleHarnessWhenTierHarnessOmitted(t *testing.T) {
 		t.Fatalf("expected build step with harness=pi, model=deepseek-chat; got %+v", steps)
 	}
 }
+
+type staticTransport struct {
+	manifest pluginhost.Manifest
+	fn       func(method string, params map[string]any) (any, *pluginhost.RPCError)
+}
+
+func (s *staticTransport) Start(context.Context) error { return nil }
+func (s *staticTransport) Close() error                { return nil }
+func (s *staticTransport) Call(_ context.Context, req pluginhost.RPCRequest) (pluginhost.RPCResponse, error) {
+	resp := pluginhost.RPCResponse{JSONRPC: pluginhost.JSONRPCVersion, ID: req.ID}
+	var out any
+	switch req.Method {
+	case pluginhost.MethodPluginManifest:
+		out = s.manifest
+	case pluginhost.MethodPluginHealth:
+		out = pluginhost.HealthStatus{OK: true}
+	default:
+		var pmap map[string]any
+		if raw, err := json.Marshal(req.Params); err == nil && len(raw) > 0 && string(raw) != "null" {
+			_ = json.Unmarshal(raw, &pmap)
+		}
+		var rpcErr *pluginhost.RPCError
+		out, rpcErr = s.fn(req.Method, pmap)
+		if rpcErr != nil {
+			resp.Error = rpcErr
+			return resp, nil
+		}
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return pluginhost.RPCResponse{}, err
+	}
+	resp.Result = raw
+	return resp, nil
+}
+
+func TestEngine_WiresMCPBridgeAndLLMProxyLifecycleAcrossSteps(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	cfg := testConfig()
+	cfg.Crew.MaxRoundsPerTier = 1
+	cfg.Crew.Planner.Harness = "claude-code"
+	cfg.Crew.Coder.Harness = "opencode"
+	cfg.Crew.Coder.Tiers = []config.ModelTier{
+		{Model: "deepseek-chat", Harness: "opencode"},
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	proxy := llmproxy.NewProxy(map[string]llmproxy.ProviderConfig{
+		"openai": {BaseURL: upstream.URL, APIKey: "sk-upstream-secret"},
+	})
+	proxySrv := httptest.NewServer(proxy.Handler())
+	defer proxySrv.Close()
+
+	host := pluginhost.NewHost()
+	agentHandler := func(role string) func(string, map[string]any) (any, *pluginhost.RPCError) {
+		return func(method string, params map[string]any) (any, *pluginhost.RPCError) {
+			switch role {
+			case "planner":
+				if params["mode"] == "prepare" {
+					return pluginhost.AgentRunResult{Status: "done", Prompt: "plan"}, nil
+				}
+				return pluginhost.AgentRunResult{Status: "done", Summary: "spec", SpecMarkdown: "# Spec"}, nil
+			case "coder":
+				if params["mode"] == "prepare" {
+					return pluginhost.AgentRunResult{Status: "done", Prompt: "code"}, nil
+				}
+				return pluginhost.AgentRunResult{Status: "done", Summary: "coded"}, nil
+			case "reviewer":
+				if params["mode"] == "prepare" {
+					return pluginhost.AgentRunResult{Status: "done", Prompt: "review"}, nil
+				}
+				return pluginhost.AgentRunResult{Status: "done", Summary: "LGTM"}, nil
+			case "release":
+				return pluginhost.AgentRunResult{Status: "done", PRTitle: "Fix", PRBody: "Closes #99"}, nil
+			case "github":
+				if method == MethodGitHubOpenPR {
+					return OpenPRResult{PRNumber: 99, URL: "https://github.com/acme/demo/pull/99"}, nil
+				}
+				if method == MethodGitHubMergePR {
+					return MergePRResult{Merged: true, SHA: "abc123"}, nil
+				}
+			}
+			return map[string]any{}, nil
+		}
+	}
+
+	for _, p := range []struct {
+		name string
+		caps []pluginhost.Capability
+	}{
+		{"planner", []pluginhost.Capability{{Kind: "agent", Role: "planner"}}},
+		{"coder", []pluginhost.Capability{{Kind: "agent", Role: "coder"}}},
+		{"reviewer", []pluginhost.Capability{{Kind: "agent", Role: "reviewer"}}},
+		{"release", []pluginhost.Capability{{Kind: "agent", Role: "release"}}},
+		{"github", []pluginhost.Capability{{Kind: "source"}, {Kind: "sink"}}},
+		{"docs", []pluginhost.Capability{{Kind: "tool"}}},
+	} {
+		fn := agentHandler(p.name)
+		if p.name == "docs" {
+			fn = func(method string, _ map[string]any) (any, *pluginhost.RPCError) {
+				if method == mcpbridge.MethodToolList {
+					return map[string]any{"tools": []mcpbridge.ToolDefinition{{Name: "fetch"}}}, nil
+				}
+				return map[string]any{}, nil
+			}
+		}
+		if err := host.RegisterTransport(p.name, &staticTransport{
+			manifest: pluginhost.Manifest{Name: p.name, Version: "1.0.0", API: "^1", Provides: p.caps},
+			fn:       fn,
+		}); err != nil {
+			t.Fatalf("RegisterTransport(%s): %v", p.name, err)
+		}
+	}
+	if err := host.Start(ctx); err != nil {
+		t.Fatalf("host.Start: %v", err)
+	}
+	defer func() { _ = host.Close() }()
+
+	bridgeBase, err := os.MkdirTemp("", "sm-b-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(bridgeBase) })
+	bridge := mcpbridge.NewBridge(host).WithBaseDir(bridgeBase)
+
+	var (
+		capturedSocketPath string
+		capturedMCPPath    string
+		capturedProxyToken string
+		sawTokenAuthorized bool
+		observedReqs       []sandbox.ExecRequest
+	)
+	sb := &fakeSandboxRunner{
+		wsBase: t.TempDir(),
+		onRunInSandbox: func(_ context.Context, req sandbox.ExecRequest, _ int) (sandbox.ExecResult, error) {
+			observedReqs = append(observedReqs, req)
+			capturedSocketPath = req.ToolBridgeSocket
+			capturedMCPPath = req.MCPConfigPath
+			capturedProxyToken = req.LLMProxyToken
+
+			if _, statErr := os.Stat(req.ToolBridgeSocket); statErr != nil {
+				return sandbox.ExecResult{}, fmt.Errorf("expected live tool socket %s: %w", req.ToolBridgeSocket, statErr)
+			}
+			if _, statErr := os.Stat(req.MCPConfigPath); statErr != nil {
+				return sandbox.ExecResult{}, fmt.Errorf("expected live mcp config %s: %w", req.MCPConfigPath, statErr)
+			}
+			if !sawTokenAuthorized {
+				httpReq, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/v1/openai/chat/completions", strings.NewReader(`{}`))
+				httpReq.Header.Set("Authorization", "Bearer "+req.LLMProxyToken)
+				resp, err := http.DefaultClient.Do(httpReq)
+				if err != nil {
+					return sandbox.ExecResult{}, err
+				}
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					return sandbox.ExecResult{}, fmt.Errorf("expected proxy token authorized during run, got %d", resp.StatusCode)
+				}
+				sawTokenAuthorized = true
+			}
+			return sandbox.ExecResult{
+				ExitCode: 0,
+				Stdout:   `{"result":"ok","usage":{"input_tokens":50,"output_tokens":20},"total_cost_usd":0.001}`,
+			}, nil
+		},
+	}
+
+	seedRun(t, st, store.Run{
+		ID:          "run-bridge-proxy",
+		IssueNumber: 99,
+		IssueTitle:  "Bridge and proxy wiring",
+		IssueURL:    "https://github.com/acme/demo/issues/99",
+		Branch:      "factory/issue-99",
+		Status:      "queued",
+		CurrentStep: "spec",
+	})
+
+	eng := NewEngine(EngineDeps{
+		Config:         cfg,
+		Store:          st,
+		Sandbox:        sb,
+		Plugins:        host,
+		Harnesses:      harness.NewDefaultRegistry(),
+		ArtifactDir:    t.TempDir(),
+		MCPBridge:      bridge,
+		ToolBinaryPath: "/usr/local/bin/factory-tool",
+		LLMProxy:       proxy,
+		LLMProxyURL:    proxySrv.URL,
+	})
+
+	if err := eng.ExecuteRun(ctx, "run-bridge-proxy"); err != nil {
+		t.Fatalf("ExecuteRun() error = %v", err)
+	}
+	if !sawTokenAuthorized {
+		t.Fatal("expected proxy token to be authorized during run")
+	}
+	if len(observedReqs) != 3 {
+		t.Fatalf("expected 3 sandbox exec requests (spec, build, review), got %d", len(observedReqs))
+	}
+
+	// Verify claude-code received --mcp-config /run/factory/mcp.json and opencode received proxy+mcp env.
+	if !slices.Contains(observedReqs[0].Command, sandbox.ContainerMCPConfigPath) {
+		t.Fatalf("expected spec claude command to include --mcp-config %s, got %v", sandbox.ContainerMCPConfigPath, observedReqs[0].Command)
+	}
+	for i, req := range observedReqs {
+		if req.ToolBinaryPath != "/usr/local/bin/factory-tool" {
+			t.Errorf("req[%d].ToolBinaryPath = %q, want /usr/local/bin/factory-tool", i, req.ToolBinaryPath)
+		}
+		if req.ToolBridgeSocket == "" || req.MCPConfigPath == "" {
+			t.Errorf("req[%d] missing bridge socket or mcp config: %+v", i, req)
+		}
+		if req.LLMProxyURL != proxySrv.URL || req.LLMProxyToken == "" || req.LLMProxyToken != capturedProxyToken {
+			t.Errorf("req[%d] missing or inconsistent LLMProxy fields: url=%q tok=%q", i, req.LLMProxyURL, req.LLMProxyToken)
+		}
+	}
+	if !slices.Contains(observedReqs[1].ExtraEnv, "OPENAI_BASE_URL="+proxySrv.URL+"/v1/openai") {
+		t.Fatalf("expected build opencode ExtraEnv to include proxy OPENAI_BASE_URL, got %v", observedReqs[1].ExtraEnv)
+	}
+	if !slices.Contains(observedReqs[1].ExtraEnv, "FACTORY_MCP_CONFIG="+sandbox.ContainerMCPConfigPath) {
+		t.Fatalf("expected build opencode ExtraEnv to include FACTORY_MCP_CONFIG, got %v", observedReqs[1].ExtraEnv)
+	}
+
+	// After ExecuteRun exits, bridge socket/config must be closed & cleaned up and proxy token revoked.
+	if _, statErr := os.Stat(capturedSocketPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected bridge socket %s removed after ExecuteRun, stat err=%v", capturedSocketPath, statErr)
+	}
+	if _, statErr := os.Stat(capturedMCPPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected mcp config %s removed after ExecuteRun, stat err=%v", capturedMCPPath, statErr)
+	}
+
+	postReq, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/v1/openai/chat/completions", strings.NewReader(`{}`))
+	postReq.Header.Set("Authorization", "Bearer "+capturedProxyToken)
+	postResp, err := http.DefaultClient.Do(postReq)
+	if err != nil {
+		t.Fatalf("post-run proxy request failed: %v", err)
+	}
+	postResp.Body.Close()
+	if postResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected revoked token to return 401 after ExecuteRun, got %d", postResp.StatusCode)
+	}
+}
+

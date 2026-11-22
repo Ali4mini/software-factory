@@ -221,3 +221,75 @@ func TestDocker_LLMProxyModeOmitsOAuthStripsRealKeysAndInjectsProxyEnv(t *testin
 		}
 	}
 }
+
+func TestDocker_TranslatesBindSourcesFromContainerStateDirToHostStateDir(t *testing.T) {
+	fake := &fakeDockerAPI{exitCodes: []int64{0, 0}}
+
+	runner := NewRunnerWithConfig(RunnerConfig{
+		Docker: fake,
+		Sandbox: config.SandboxConfig{
+			Image:          "golang:1.24",
+			WorkDir:        "/workspace",
+			OAuthMountPath: "/host/oauth",
+		},
+		BaseWorkDir:       "/data/workspaces",
+		ProjectName:       "demo",
+		ContainerStateDir: "/data/",
+		HostStateDir:      "/srv/factory/state/",
+	})
+
+	// Paths inside ContainerStateDir (/data/...) are translated to HostStateDir (/srv/factory/state/...).
+	// Paths outside ContainerStateDir (e.g. /usr/local/bin/factory-tool or /data-other/ws) remain untouched.
+	_, err := runner.RunInSandbox(context.Background(), ExecRequest{
+		RunID:            "run-dood-1",
+		WorkspaceDir:     "/data/workspaces/run-dood-1",
+		Command:          []string{"claude", "--print"},
+		ToolBinaryPath:   "/data/bin/factory-tool",
+		ToolBridgeSocket: "/data/bridges/fmb-1/tool.sock",
+		MCPConfigPath:    "/data/bridges/fmb-1/mcp.json",
+	})
+	if err != nil {
+		t.Fatalf("RunInSandbox case 1 failed: %v", err)
+	}
+
+	call1 := fake.createCalls[0]
+	wantBinds1 := []string{
+		"/srv/factory/state/workspaces/run-dood-1:/workspace",
+		"/host/oauth:" + OAuthReadOnlyMount + ":ro",
+		"/srv/factory/state/bin/factory-tool:" + ContainerToolBinaryPath + ":ro",
+		"/srv/factory/state/bridges/fmb-1/tool.sock:" + ContainerToolSocketPath,
+		"/srv/factory/state/bridges/fmb-1/mcp.json:" + ContainerMCPConfigPath + ":ro",
+	}
+	for _, wb := range wantBinds1 {
+		if !slices.Contains(call1.HostConfig.Binds, wb) {
+			t.Fatalf("case 1 missing translated bind %q in %v", wb, call1.HostConfig.Binds)
+		}
+	}
+
+	// Sibling prefix "/data-other/..." and "/usr/local/bin/factory-tool" must NOT match "/data".
+	_, err = runner.RunInSandbox(context.Background(), ExecRequest{
+		RunID:            "run-dood-2",
+		WorkspaceDir:     "/data-other/workspaces/run-dood-2",
+		Command:          []string{"claude", "--print"},
+		ToolBinaryPath:   "/usr/local/bin/factory-tool",
+		ToolBridgeSocket: "/tmp/fmb-2/tool.sock",
+		MCPConfigPath:    "/tmp/fmb-2/mcp.json",
+	})
+	if err != nil {
+		t.Fatalf("RunInSandbox case 2 failed: %v", err)
+	}
+
+	call2 := fake.createCalls[1]
+	wantBinds2 := []string{
+		"/data-other/workspaces/run-dood-2:/workspace",
+		"/usr/local/bin/factory-tool:" + ContainerToolBinaryPath + ":ro",
+		"/tmp/fmb-2/tool.sock:" + ContainerToolSocketPath,
+		"/tmp/fmb-2/mcp.json:" + ContainerMCPConfigPath + ":ro",
+	}
+	for _, wb := range wantBinds2 {
+		if !slices.Contains(call2.HostConfig.Binds, wb) {
+			t.Fatalf("case 2 expected untranslated bind %q in %v", wb, call2.HostConfig.Binds)
+		}
+	}
+}
+
