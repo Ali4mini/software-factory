@@ -90,21 +90,23 @@ func (r *Runner) WithProject(projectName string) *Runner {
 
 // ExecRequest describes a single command execution inside a sibling devcontainer.
 type ExecRequest struct {
-	RunID        string
-	Project      string
-	WorkspaceDir string
-	Image        string
-	Command      []string
-	WorkDir      string
-	Env          []string
-	ExtraEnv     []string
-	ExtraBinds   []string
-	Timeout      time.Duration
+	RunID            string
+	Project          string
+	WorkspaceDir     string
+	Image            string
+	Command          []string
+	WorkDir          string
+	Env              []string
+	ExtraEnv         []string
+	ExtraBinds       []string
+	Timeout          time.Duration
 	Labels           map[string]string
 	DisableOAuth     bool
 	ToolBridgeSocket string
 	ToolBinaryPath   string
 	MCPConfigPath    string
+	LLMProxyURL      string
+	LLMProxyToken    string
 }
 
 // ExecResult captures the outcome and streams of a sandboxed container step.
@@ -159,8 +161,12 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 		workDir = "/workspace"
 	}
 
+	llmProxyURL := strings.TrimSpace(req.LLMProxyURL)
+	llmProxyToken := strings.TrimSpace(req.LLMProxyToken)
+	proxyEnabled := llmProxyURL != "" && llmProxyToken != ""
+
 	oauthPath := strings.TrimSpace(r.cfg.OAuthMountPath)
-	oauthEnabled := oauthPath != "" && !req.DisableOAuth
+	oauthEnabled := oauthPath != "" && !req.DisableOAuth && !proxyEnabled
 
 	toolBinaryPath := strings.TrimSpace(req.ToolBinaryPath)
 	toolBridgeSocket := strings.TrimSpace(req.ToolBridgeSocket)
@@ -190,12 +196,27 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 		cmd = wrapCommandWithOAuthCopy(cmd)
 	}
 
-	env := sanitizeEnv(req.Env, req.ExtraEnv, oauthEnabled)
+	env := sanitizeEnv(req.Env, req.ExtraEnv, oauthEnabled, proxyEnabled)
 	if toolBridgeSocket != "" {
 		env = append(env, "FACTORY_TOOL_SOCKET="+ContainerToolSocketPath)
 	}
 	if mcpConfigPath != "" {
 		env = append(env, "FACTORY_MCP_CONFIG="+ContainerMCPConfigPath)
+	}
+	if proxyEnabled {
+		trimmed := strings.TrimRight(llmProxyURL, "/")
+		env = append(env,
+			"FACTORY_LLM_TOKEN="+llmProxyToken,
+			"FACTORY_LLM_PROXY_URL="+trimmed,
+			"ANTHROPIC_BASE_URL="+trimmed+"/v1/anthropic",
+			"ANTHROPIC_API_KEY="+llmProxyToken,
+			"OPENAI_BASE_URL="+trimmed+"/v1/openai",
+			"OPENAI_API_KEY="+llmProxyToken,
+			"OPENROUTER_BASE_URL="+trimmed+"/v1/openrouter",
+			"OPENROUTER_API_KEY="+llmProxyToken,
+			"DEEPSEEK_BASE_URL="+trimmed+"/v1/deepseek",
+			"DEEPSEEK_API_KEY="+llmProxyToken,
+		)
 	}
 
 	project := strings.TrimSpace(req.Project)
@@ -445,7 +466,7 @@ func wrapCommandWithOAuthCopy(command []string) []string {
 	return wrapped
 }
 
-func sanitizeEnv(base []string, extra []string, oauthEnabled bool) []string {
+func sanitizeEnv(base []string, extra []string, oauthEnabled, proxyEnabled bool) []string {
 	type envEntry struct {
 		key string
 		val string
@@ -463,7 +484,7 @@ func sanitizeEnv(base []string, extra []string, oauthEnabled bool) []string {
 			return
 		}
 		upper := strings.ToUpper(key)
-		if isForbiddenEnvKey(upper) {
+		if isForbiddenEnvKey(upper) || (proxyEnabled && isProxyManagedEnvKey(upper)) {
 			return
 		}
 		if _, exists := values[key]; !exists {
@@ -497,6 +518,22 @@ func isForbiddenEnvKey(upperKey string) bool {
 	return strings.HasPrefix(upperKey, "FACTORY_") ||
 		strings.HasPrefix(upperKey, "GITHUB_") ||
 		upperKey == "GH_TOKEN"
+}
+
+func isProxyManagedEnvKey(upperKey string) bool {
+	switch upperKey {
+	case "ANTHROPIC_API_KEY",
+		"OPENAI_API_KEY",
+		"OPENROUTER_API_KEY",
+		"DEEPSEEK_API_KEY",
+		"ANTHROPIC_BASE_URL",
+		"OPENAI_BASE_URL",
+		"OPENROUTER_BASE_URL",
+		"DEEPSEEK_BASE_URL":
+		return true
+	default:
+		return false
+	}
 }
 
 func (r *Runner) resolveImage(req ExecRequest) (string, error) {

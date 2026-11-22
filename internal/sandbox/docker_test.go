@@ -135,3 +135,89 @@ func TestDocker_ToolBridgeWithDisableOAuthAndOmitted(t *testing.T) {
 		t.Fatalf("expected stripped env when ToolBridge omitted, got %v", call2.Config.Env)
 	}
 }
+
+func TestDocker_LLMProxyModeOmitsOAuthStripsRealKeysAndInjectsProxyEnv(t *testing.T) {
+	baseWorkDir := t.TempDir()
+	wsDir := t.TempDir()
+	fake := &fakeDockerAPI{exitCodes: []int64{0}}
+
+	runner := NewRunner(fake, config.SandboxConfig{
+		Image:          "golang:1.24",
+		WorkDir:        "/workspace",
+		OAuthMountPath: "/host/oauth",
+	}, baseWorkDir)
+
+	_, err := runner.RunInSandbox(context.Background(), ExecRequest{
+		RunID:         "run-proxy-1",
+		WorkspaceDir:  wsDir,
+		Command:       []string{"opencode", "run"},
+		LLMProxyURL:   "http://host.docker.internal:8081/",
+		LLMProxyToken: "flm_ephemeral_tok_123",
+		Env: []string{
+			"SAFE_VAR=keep",
+			"ANTHROPIC_API_KEY=sk-ant-real-leak",
+			"OPENAI_API_KEY=sk-oai-real-leak",
+		},
+		ExtraEnv: []string{
+			"OPENROUTER_API_KEY=sk-or-real-leak",
+			"DEEPSEEK_API_KEY=sk-ds-real-leak",
+			"FACTORY_LLM_TOKEN=spoofed",
+			"ANTHROPIC_BASE_URL=http://evil.example",
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunInSandbox failed: %v", err)
+	}
+
+	if len(fake.createCalls) != 1 {
+		t.Fatalf("expected 1 container create call, got %d", len(fake.createCalls))
+	}
+	call := fake.createCalls[0]
+
+	// OAuth dir must NOT be mounted and Tmpfs must NOT be set for OAuth.
+	for _, b := range call.HostConfig.Binds {
+		if strings.Contains(b, OAuthReadOnlyMount) {
+			t.Fatalf("expected OAuth mount omitted in proxy mode, got %v", call.HostConfig.Binds)
+		}
+	}
+	if len(call.HostConfig.Tmpfs) != 0 {
+		t.Fatalf("expected no OAuth tmpfs in proxy mode, got %v", call.HostConfig.Tmpfs)
+	}
+
+	// Command must NOT be wrapped with OAuth copy script.
+	if len(call.Config.Cmd) != 2 || call.Config.Cmd[0] != "opencode" {
+		t.Fatalf("expected unwrapped command in proxy mode, got %v", call.Config.Cmd)
+	}
+
+	envMap := make(map[string]string, len(call.Config.Env))
+	for _, kv := range call.Config.Env {
+		k, v, _ := strings.Cut(kv, "=")
+		envMap[k] = v
+	}
+
+	if envMap["SAFE_VAR"] != "keep" {
+		t.Fatalf("SAFE_VAR missing: %v", call.Config.Env)
+	}
+	wantEnv := map[string]string{
+		"FACTORY_LLM_TOKEN":     "flm_ephemeral_tok_123",
+		"FACTORY_LLM_PROXY_URL": "http://host.docker.internal:8081",
+		"ANTHROPIC_BASE_URL":    "http://host.docker.internal:8081/v1/anthropic",
+		"ANTHROPIC_API_KEY":     "flm_ephemeral_tok_123",
+		"OPENAI_BASE_URL":       "http://host.docker.internal:8081/v1/openai",
+		"OPENAI_API_KEY":        "flm_ephemeral_tok_123",
+		"OPENROUTER_BASE_URL":   "http://host.docker.internal:8081/v1/openrouter",
+		"OPENROUTER_API_KEY":    "flm_ephemeral_tok_123",
+		"DEEPSEEK_BASE_URL":     "http://host.docker.internal:8081/v1/deepseek",
+		"DEEPSEEK_API_KEY":      "flm_ephemeral_tok_123",
+	}
+	for k, want := range wantEnv {
+		if got := envMap[k]; got != want {
+			t.Errorf("%s = %q, want %q", k, got, want)
+		}
+	}
+	for _, kv := range call.Config.Env {
+		if strings.Contains(kv, "real-leak") || strings.Contains(kv, "spoofed") || strings.Contains(kv, "evil.example") {
+			t.Fatalf("real key or spoofed env leaked into container: %q", kv)
+		}
+	}
+}
