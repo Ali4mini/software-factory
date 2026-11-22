@@ -8,7 +8,9 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	pathpkg "path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"text/template"
 
@@ -30,7 +32,8 @@ func runStamp(args []string, stdout, stderr io.Writer) error {
 	fsFlags := flag.NewFlagSet("stamp", flag.ContinueOnError)
 	fsFlags.SetOutput(stderr)
 
-	tmplName := fsFlags.String("template", "web", "project stamp template name (e.g. web)")
+	available := stamps.AvailableTemplates()
+	tmplName := fsFlags.String("template", "web", fmt.Sprintf("project stamp template name (%s)", strings.Join(available, "|")))
 	projectName := fsFlags.String("project", "", "project name (required)")
 	repo := fsFlags.String("repo", "", "GitHub repository in owner/repo format (required)")
 	outDir := fsFlags.String("out", "", "output directory for stamped files (required)")
@@ -45,7 +48,10 @@ func runStamp(args []string, stdout, stderr io.Writer) error {
 
 	selectedTemplate := strings.TrimSpace(*tmplName)
 	if selectedTemplate == "" {
-		return errors.New("--template is required")
+		return fmt.Errorf("--template is required (available: %s)", strings.Join(available, ", "))
+	}
+	if !slices.Contains(available, selectedTemplate) {
+		return fmt.Errorf("unknown stamp template %q (available: %s)", selectedTemplate, strings.Join(available, ", "))
 	}
 	if strings.TrimSpace(*projectName) == "" {
 		return errors.New("--project is required")
@@ -58,9 +64,8 @@ func runStamp(args []string, stdout, stderr io.Writer) error {
 		return errors.New("--out is required")
 	}
 
-	entries, err := fs.ReadDir(stamps.FS, selectedTemplate)
-	if err != nil {
-		return fmt.Errorf("unknown stamp template %q: %w", selectedTemplate, err)
+	if _, err := fs.Stat(stamps.FS, selectedTemplate); err != nil {
+		return fmt.Errorf("unknown stamp template %q (available: %s): %w", selectedTemplate, strings.Join(available, ", "), err)
 	}
 
 	targetDir := strings.TrimSpace(*outDir)
@@ -76,18 +81,26 @@ func runStamp(args []string, stdout, stderr io.Writer) error {
 		OAuthMountPath: strings.TrimSpace(*oauthMount),
 	}
 
-	written := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
+	var written []string
+	err := fs.WalkDir(stamps.FS, selectedTemplate, func(srcPath string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
-		srcPath := selectedTemplate + "/" + entry.Name()
+		if d.IsDir() {
+			return nil
+		}
+
+		rel := strings.TrimPrefix(srcPath, selectedTemplate+"/")
+		if rel == "" || rel == srcPath {
+			return fmt.Errorf("unexpected template path %s", srcPath)
+		}
+
 		raw, err := fs.ReadFile(stamps.FS, srcPath)
 		if err != nil {
 			return fmt.Errorf("read embedded template %s: %w", srcPath, err)
 		}
 
-		tmpl, err := template.New(entry.Name()).Option("missingkey=error").Parse(string(raw))
+		tmpl, err := template.New(pathpkg.Base(srcPath)).Option("missingkey=error").Parse(string(raw))
 		if err != nil {
 			return fmt.Errorf("parse template %s: %w", srcPath, err)
 		}
@@ -97,16 +110,23 @@ func runStamp(args []string, stdout, stderr io.Writer) error {
 			return fmt.Errorf("render template %s: %w", srcPath, err)
 		}
 
-		destPath := filepath.Join(targetDir, entry.Name())
+		destPath := filepath.Join(targetDir, filepath.FromSlash(rel))
 		if !*force {
 			if _, statErr := os.Stat(destPath); statErr == nil {
 				return fmt.Errorf("refusing to overwrite existing %s (pass --force to overwrite)", destPath)
 			}
 		}
+		if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+			return fmt.Errorf("create directory for %s: %w", destPath, err)
+		}
 		if err := os.WriteFile(destPath, rendered.Bytes(), 0o644); err != nil {
 			return fmt.Errorf("write %s: %w", destPath, err)
 		}
 		written = append(written, destPath)
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 
 	factoryYAMLPath := filepath.Join(targetDir, "factory.yaml")

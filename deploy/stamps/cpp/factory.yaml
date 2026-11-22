@@ -1,0 +1,97 @@
+api_version: v1
+
+project:
+  name: "{{.ProjectName}}"
+  repo: "{{.Repo}}"
+  default_branch: "{{if .DefaultBranch}}{{.DefaultBranch}}{{else}}main{{end}}"
+  branch_prefix: "factory/"
+  trigger_label: "factory"
+  waiting_label: "factory:waiting-human"
+  risky_label: "factory:needs-human"
+
+sandbox:
+  devcontainer_dir: ".devcontainer"
+  image: "factory-{{.ProjectName}}-cpp-sandbox:latest"
+  cpu_limit: "4.0"
+  memory_limit: "6g"
+  io_weight: 100
+  work_dir: "/workspace"
+  step_timeout: 30m
+{{- if .OAuthMountPath }}
+  oauth_mount_path: "{{.OAuthMountPath}}"
+{{- end }}
+
+verify:
+  build: "cmake -S . -B build -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON && cmake --build build"
+  test: "ctest --test-dir build --output-on-failure"
+  lint: "find . -path ./build -prune -o -path ./build-san -prune -o -type f \\( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' \\) -print0 | xargs -0 -r clang-tidy -p build"
+  custom:
+    - name: sanitizers
+      command: 'cmake -S . -B build-san -G Ninja -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" && cmake --build build-san && ctest --test-dir build-san --output-on-failure'
+
+crew:
+  max_rounds_per_tier: 2
+  planner:
+    plugin: builtin/planner
+    harness: claude-code
+    tiers:
+      - { model: claude-sonnet-4-6 }
+      - { model: claude-opus-4-6 }
+  coder:
+    plugin: builtin/coder
+    harness: claude-code
+    tiers:
+      - { model: claude-sonnet-4-6 }
+      - { model: claude-opus-4-6 }
+  reviewer:
+    plugin: builtin/reviewer
+    harness: claude-code
+    tiers:
+      - { model: claude-sonnet-4-6 }
+  release:
+    plugin: builtin/release
+    auto_merge: true
+    merge_method: squash
+
+risk_policy:
+  paths:
+    - "factory.yaml"
+    - "factory.lock"
+    - ".devcontainer/**"
+    - ".factory/**"
+    - "CMakeLists.txt"
+    - "**/*.cmake"
+    - "**/security/**"
+    - "**/crypto/**"
+  labels:
+    - "security"
+    - "breaking-change"
+    - "risky"
+  max_files_changed: 25
+  max_lines_changed: 800
+  honor_agent_risk_flag: true
+
+retro:
+  enabled: true
+  plugin: builtin/retro
+  harness: claude-code
+  model: claude-sonnet-4-6
+  scan_cron: "0 2 * * *"
+  pr_cron: "0 3 * * 1"
+  max_prs_per_week: 3
+  min_occurrences: 3
+  core_repo: Ali4mini/software-factory
+
+preemption:
+  enabled: true
+  poll_interval: 10s
+  max_load_avg_ratio: 0.85
+  min_free_mem_mb: 1024
+  ci_process_patterns: ["Runner.Worker", "gitlab-runner", "actions-runner"]
+  ci_lock_files: ["/var/run/ci-active.lock"]
+
+plugins:
+  - name: github
+    source: builtin://github
+    config:
+      poll_interval: 20s
