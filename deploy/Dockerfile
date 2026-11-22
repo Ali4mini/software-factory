@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1
+
+FROM golang:alpine AS builder
+
+ARG VERSION=dev
+ENV CGO_ENABLED=0 \
+    GOOS=linux \
+    GOTOOLCHAIN=auto
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+
+RUN mkdir -p /out && \
+    go build -trimpath -ldflags "-s -w -X main.Version=${VERSION}" -o /out/factory ./cmd/factory && \
+    go build -trimpath -ldflags "-s -w" -o /out/factory-plugin-github ./plugins/github && \
+    go build -trimpath -ldflags "-s -w" -o /out/factory-plugin-planner ./plugins/planner && \
+    go build -trimpath -ldflags "-s -w" -o /out/factory-plugin-coder ./plugins/coder && \
+    go build -trimpath -ldflags "-s -w" -o /out/factory-plugin-reviewer ./plugins/reviewer && \
+    go build -trimpath -ldflags "-s -w" -o /out/factory-plugin-release ./plugins/release
+
+FROM alpine:3.21
+
+RUN apk add --no-cache git ca-certificates tzdata && \
+    mkdir -p /data /etc/factory
+
+COPY --from=builder /out/factory /usr/local/bin/factory
+COPY --from=builder /out/factory-plugin-github /usr/local/bin/factory-plugin-github
+COPY --from=builder /out/factory-plugin-planner /usr/local/bin/factory-plugin-planner
+COPY --from=builder /out/factory-plugin-coder /usr/local/bin/factory-plugin-coder
+COPY --from=builder /out/factory-plugin-reviewer /usr/local/bin/factory-plugin-reviewer
+COPY --from=builder /out/factory-plugin-release /usr/local/bin/factory-plugin-release
+
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/local/bin/factory"]
+CMD ["serve", "--config", "/etc/factory/factory.yaml", "--state-dir", "/data", "--plugins-dir", "/usr/local/bin"]

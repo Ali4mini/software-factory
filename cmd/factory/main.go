@@ -1,0 +1,810 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"github.com/Ali4mini/software-factory/internal/api"
+	"github.com/Ali4mini/software-factory/internal/config"
+	"github.com/Ali4mini/software-factory/internal/harness"
+	"github.com/Ali4mini/software-factory/internal/pluginhost"
+	"github.com/Ali4mini/software-factory/internal/queue"
+	"github.com/Ali4mini/software-factory/internal/sandbox"
+	"github.com/Ali4mini/software-factory/internal/statemachine"
+	"github.com/Ali4mini/software-factory/internal/store"
+)
+
+// Version is overridden at build time via -ldflags "-X main.Version=<version>".
+var Version = "dev"
+
+const (
+	defaultAPIURL       = "http://127.0.0.1:8080"
+	defaultStateDir     = "/data"
+	defaultPluginsDir   = "/usr/local/bin"
+	defaultBindAddr     = ":8080"
+	defaultPollInterval = 20 * time.Second
+	pluginStartTimeout  = 30 * time.Second
+	httpShutdownTimeout = 10 * time.Second
+)
+
+func main() {
+	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func runCLI(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		printUsage(stderr)
+		return 2
+	}
+
+	var err error
+	switch args[0] {
+	case "version", "-v", "--version":
+		_, _ = fmt.Fprintf(stdout, "factory %s\n", Version)
+		return 0
+	case "serve":
+		err = runServe(args[1:], stderr)
+	case "submit":
+		err = runSubmit(args[1:], stdout, stderr)
+	case "status":
+		err = runStatus(args[1:], stdout, stderr)
+	case "help", "-h", "--help":
+		printUsage(stdout)
+		return 0
+	default:
+		_, _ = fmt.Fprintf(stderr, "unknown subcommand %q\n\n", args[0])
+		printUsage(stderr)
+		return 2
+	}
+
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func printUsage(w io.Writer) {
+	_, _ = fmt.Fprintln(w, "Usage: factory <command> [flags]")
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "Commands:")
+	_, _ = fmt.Fprintln(w, "  serve    Start the factory core daemon, plugins, poller, scheduler, and HTTP API")
+	_, _ = fmt.Fprintln(w, "  submit   Create a backing GitHub issue and enqueue a factory run")
+	_, _ = fmt.Fprintln(w, "  status   Show factory runs or details for a specific run ID")
+	_, _ = fmt.Fprintln(w, "  version  Print the factory binary version")
+}
+
+func runServe(args []string, stderr io.Writer) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	configPath := fs.String("config", envOrDefault("FACTORY_CONFIG", ""), "path to factory.yaml")
+	stateDir := fs.String("state-dir", envOrDefault("FACTORY_STATE_DIR", defaultStateDir), "state directory for SQLite DB, workspaces, and artifacts")
+	pluginsDir := fs.String("plugins-dir", envOrDefault("FACTORY_PLUGINS_DIR", defaultPluginsDir), "directory containing built-in factory-plugin-* binaries")
+	bindAddr := fs.String("bind", envOrDefault("FACTORY_BIND_ADDR", defaultBindAddr), "HTTP listen address")
+	concurrency := fs.Int("concurrency", 1, "maximum number of concurrent runs")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*configPath) == "" {
+		return errors.New("--config is required")
+	}
+	if *concurrency < 1 {
+		return fmt.Errorf("--concurrency must be >= 1, got %d", *concurrency)
+	}
+
+	logger := slog.New(slog.NewTextHandler(stderr, nil))
+
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	operators, err := api.ParseOperatorsJSON(os.Getenv("FACTORY_OPERATORS_JSON"))
+	if err != nil {
+		return fmt.Errorf("parse FACTORY_OPERATORS_JSON: %w", err)
+	}
+
+	workspacesDir := filepath.Join(*stateDir, "workspaces")
+	artifactsDir := filepath.Join(*stateDir, "artifacts")
+	for _, dir := range []string{*stateDir, workspacesDir, artifactsDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("create state directory %s: %w", dir, err)
+		}
+	}
+
+	dbPath := filepath.Join(*stateDir, "factory.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return fmt.Errorf("open store %s: %w", dbPath, err)
+	}
+	defer func() {
+		if closeErr := st.Close(); closeErr != nil {
+			logger.Warn("failed to close store cleanly", "error", closeErr)
+		}
+	}()
+
+	host := pluginhost.NewHost().WithLogger(logger)
+	ghEnv := []string{
+		"FACTORY_GITHUB_REPO=" + cfg.Project.Repo,
+	}
+	if tok := strings.TrimSpace(os.Getenv("FACTORY_GITHUB_TOKEN")); tok != "" {
+		ghEnv = append(ghEnv, "FACTORY_GITHUB_TOKEN="+tok)
+	}
+	if apiURL := strings.TrimSpace(os.Getenv("FACTORY_GITHUB_API_URL")); apiURL != "" {
+		ghEnv = append(ghEnv, "FACTORY_GITHUB_API_URL="+apiURL)
+	}
+	if botLogin := strings.TrimSpace(os.Getenv("FACTORY_GITHUB_BOT_LOGIN")); botLogin != "" {
+		ghEnv = append(ghEnv, "FACTORY_GITHUB_BOT_LOGIN="+botLogin)
+	}
+
+	builtinPlugins := []struct {
+		name   string
+		binary string
+		env    []string
+	}{
+		{name: "github", binary: "factory-plugin-github", env: ghEnv},
+		{name: "planner", binary: "factory-plugin-planner"},
+		{name: "coder", binary: "factory-plugin-coder"},
+		{name: "reviewer", binary: "factory-plugin-reviewer"},
+		{name: "release", binary: "factory-plugin-release"},
+	}
+	for _, bp := range builtinPlugins {
+		host.RegisterBuiltin(bp.name, filepath.Join(*pluginsDir, bp.binary), bp.env)
+	}
+
+	startCtx, startCancel := context.WithTimeout(context.Background(), pluginStartTimeout)
+	err = host.Start(startCtx)
+	startCancel()
+	if err != nil {
+		return fmt.Errorf("start built-in plugins: %w", err)
+	}
+	defer func() {
+		if closeErr := host.Close(); closeErr != nil {
+			logger.Warn("failed to close plugin host cleanly", "error", closeErr)
+		}
+	}()
+
+	dockerCli, err := sandbox.NewDockerClient()
+	if err != nil {
+		return fmt.Errorf("initialize docker client: %w", err)
+	}
+	sbRunner := sandbox.NewRunner(dockerCli, cfg.Sandbox, workspacesDir).WithProject(cfg.Project.Name)
+
+	engine := statemachine.NewEngine(statemachine.EngineDeps{
+		Config:       cfg,
+		Store:        st,
+		Sandbox:      sbRunner,
+		Plugins:      host,
+		Harnesses:    harness.NewDefaultRegistry(),
+		ArtifactDir:  artifactsDir,
+		GitHubToken:  strings.TrimSpace(os.Getenv("FACTORY_GITHUB_TOKEN")),
+		GitHubPlugin: "github",
+		Logger:       logger,
+	})
+
+	scheduler := queue.NewScheduler(st, engine, queue.Config{
+		Concurrency: *concurrency,
+		Logger:      logger,
+	})
+
+	apiSrv := api.NewServer(api.ServerDeps{
+		Config:       cfg,
+		Store:        st,
+		Scheduler:    scheduler,
+		Plugins:      host,
+		GitHubPlugin: "github",
+		Operators:    operators,
+		Version:      Version,
+		Logger:       logger,
+	})
+
+	poller := &githubPoller{
+		cfg:          cfg,
+		store:        st,
+		plugins:      host,
+		resumer:      engine,
+		scheduler:    scheduler,
+		githubPlugin: "github",
+		botLogin:     strings.TrimSpace(os.Getenv("FACTORY_GITHUB_BOT_LOGIN")),
+		interval:     resolvePollInterval(cfg),
+		logger:       logger,
+	}
+
+	httpSrv := &http.Server{
+		Addr:              *bindAddr,
+		Handler:           apiSrv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+
+	runCtx, cancelRun := context.WithCancel(sigCtx)
+	defer cancelRun()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		if err := scheduler.Start(runCtx); err != nil {
+			logger.Error("scheduler exited with error", "error", err)
+			cancelRun()
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		poller.Run(runCtx)
+	}()
+
+	httpErrCh := make(chan error, 1)
+	go func() {
+		logger.Info("factory core serving HTTP API",
+			"project", cfg.Project.Name,
+			"repo", cfg.Project.Repo,
+			"bind", *bindAddr,
+			"poll_interval", poller.interval.String(),
+			"version", Version,
+		)
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			httpErrCh <- err
+			cancelRun()
+		}
+		close(httpErrCh)
+	}()
+
+	var serveErr error
+	select {
+	case <-runCtx.Done():
+	case err := <-httpErrCh:
+		if err != nil {
+			serveErr = fmt.Errorf("http server: %w", err)
+		}
+	}
+
+	logger.Info("shutting down factory core")
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil && serveErr == nil {
+		logger.Warn("http server shutdown error", "error", err)
+	}
+	shutdownCancel()
+
+	cancelRun()
+	wg.Wait()
+	return serveErr
+}
+
+// --- Outbound GitHub ETag poller ---
+
+type pollCaller interface {
+	Call(ctx context.Context, pluginName, method string, params, out any) error
+}
+
+type waitingHumanResumer interface {
+	ResumeWaitingHuman(ctx context.Context, runID, answer, actorID string) error
+}
+
+type runEnqueuer interface {
+	Enqueue(ctx context.Context, runID string) error
+}
+
+type githubPollConfig struct {
+	Repo          string `json:"repo"`
+	TriggerLabel  string `json:"trigger_label"`
+	WaitingLabel  string `json:"waiting_label"`
+	WaitingIssues []int  `json:"waiting_issues"`
+	BotLogin      string `json:"bot_login,omitempty"`
+}
+
+type githubPollParams struct {
+	ETag   string           `json:"etag"`
+	Cursor string           `json:"cursor"`
+	Config githubPollConfig `json:"config"`
+}
+
+type githubSourceEvent struct {
+	Type        string   `json:"type"`
+	IssueNumber int      `json:"issue_number"`
+	Title       string   `json:"title,omitempty"`
+	Body        string   `json:"body,omitempty"`
+	URL         string   `json:"url,omitempty"`
+	Labels      []string `json:"labels,omitempty"`
+	Author      string   `json:"author,omitempty"`
+	CommentID   int64    `json:"comment_id,omitempty"`
+	CreatedAt   string   `json:"created_at,omitempty"`
+	UpdatedAt   string   `json:"updated_at,omitempty"`
+}
+
+type githubPollResult struct {
+	ETag   string              `json:"etag"`
+	Cursor string              `json:"cursor"`
+	Events []githubSourceEvent `json:"events"`
+}
+
+type githubPoller struct {
+	cfg          *config.Config
+	store        *store.Store
+	plugins      pollCaller
+	resumer      waitingHumanResumer
+	scheduler    runEnqueuer
+	githubPlugin string
+	botLogin     string
+	interval     time.Duration
+	logger       *slog.Logger
+}
+
+func (p *githubPoller) Run(ctx context.Context) {
+	interval := p.interval
+	if interval <= 0 {
+		interval = defaultPollInterval
+	}
+	logger := p.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	if err := p.pollOnce(ctx); err != nil && ctx.Err() == nil {
+		logger.Warn("initial github poll failed", "error", err)
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := p.pollOnce(ctx); err != nil && ctx.Err() == nil {
+				logger.Warn("github poll failed", "error", err)
+			}
+		}
+	}
+}
+
+func (p *githubPoller) pollOnce(ctx context.Context) error {
+	if p.cfg == nil || p.store == nil || p.plugins == nil {
+		return errors.New("poller dependencies not initialized")
+	}
+	logger := p.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	pluginName := strings.TrimSpace(p.githubPlugin)
+	if pluginName == "" {
+		pluginName = "github"
+	}
+
+	var etag, cursor string
+	if state, err := p.store.GetPollState(ctx, pluginName); err == nil {
+		etag = state.ETag
+		cursor = state.LastCursor
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("load poll state: %w", err)
+	}
+
+	waitingRuns, err := p.store.ListRuns(ctx, store.RunFilter{Status: "waiting_human"})
+	if err != nil {
+		return fmt.Errorf("list waiting_human runs: %w", err)
+	}
+	waitingIssues := make([]int, 0, len(waitingRuns))
+	for _, r := range waitingRuns {
+		if r.IssueNumber > 0 {
+			waitingIssues = append(waitingIssues, r.IssueNumber)
+		}
+	}
+
+	params := githubPollParams{
+		ETag:   etag,
+		Cursor: cursor,
+		Config: githubPollConfig{
+			Repo:          p.cfg.Project.Repo,
+			TriggerLabel:  p.cfg.Project.TriggerLabel,
+			WaitingLabel:  p.cfg.Project.WaitingLabel,
+			WaitingIssues: waitingIssues,
+			BotLogin:      p.botLogin,
+		},
+	}
+
+	var result githubPollResult
+	if err := p.plugins.Call(ctx, pluginName, pluginhost.MethodSourcePoll, params, &result); err != nil {
+		return fmt.Errorf("github source.poll: %w", err)
+	}
+
+	branchPrefix := strings.TrimSpace(p.cfg.Project.BranchPrefix)
+	if branchPrefix == "" {
+		branchPrefix = "factory/"
+	}
+
+	for _, ev := range result.Events {
+		switch ev.Type {
+		case "issue_labeled":
+			if ev.IssueNumber <= 0 {
+				continue
+			}
+			now := time.Now().UTC()
+			runID := generateRunID()
+			run := store.Run{
+				ID:          runID,
+				IssueNumber: ev.IssueNumber,
+				IssueTitle:  ev.Title,
+				IssueURL:    ev.URL,
+				Branch:      fmt.Sprintf("%sissue-%d", branchPrefix, ev.IssueNumber),
+				Status:      "queued",
+				CurrentStep: "spec",
+				RiskLevel:   "low",
+				RiskReasons: []string{},
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			}
+			if err := p.store.CreateRun(ctx, run); err != nil {
+				if errors.Is(err, store.ErrDuplicateIssue) {
+					continue
+				}
+				logger.Warn("failed to create polled run", "issue", ev.IssueNumber, "error", err)
+				continue
+			}
+
+			actorID := strings.TrimSpace(ev.Author)
+			if actorID == "" {
+				actorID = "github"
+			}
+			payload, _ := json.Marshal(map[string]any{
+				"source":       "github",
+				"issue_number": ev.IssueNumber,
+				"issue_body":   ev.Body,
+				"issue_labels": ev.Labels,
+				"author":       ev.Author,
+			})
+			if _, err := p.store.AppendEvent(ctx, store.Event{
+				RunID:       runID,
+				EventType:   "issue_triggered",
+				ActorType:   "plugin",
+				ActorID:     actorID,
+				PayloadJSON: string(payload),
+				CreatedAt:   now,
+			}); err != nil {
+				logger.Warn("failed to append issue_triggered event", "run_id", runID, "error", err)
+			}
+
+			if p.scheduler != nil {
+				if err := p.scheduler.Enqueue(ctx, runID); err != nil {
+					logger.Warn("failed to enqueue polled run", "run_id", runID, "error", err)
+				}
+			}
+
+		case "human_reply":
+			if ev.IssueNumber <= 0 || strings.TrimSpace(ev.Body) == "" || p.resumer == nil {
+				continue
+			}
+			run, err := p.store.GetRunByIssue(ctx, ev.IssueNumber)
+			if err != nil {
+				if !errors.Is(err, store.ErrNotFound) {
+					logger.Warn("failed to look up run for human_reply", "issue", ev.IssueNumber, "error", err)
+				}
+				continue
+			}
+			if run.Status != "waiting_human" {
+				continue
+			}
+			if err := p.resumer.ResumeWaitingHuman(ctx, run.ID, ev.Body, ev.Author); err != nil {
+				logger.Warn("failed to resume waiting_human run", "run_id", run.ID, "issue", ev.IssueNumber, "error", err)
+				continue
+			}
+			if p.scheduler != nil {
+				if err := p.scheduler.Enqueue(ctx, run.ID); err != nil {
+					logger.Warn("failed to re-enqueue resumed run", "run_id", run.ID, "error", err)
+				}
+			}
+		}
+	}
+
+	nextETag := result.ETag
+	if nextETag == "" {
+		nextETag = etag
+	}
+	nextCursor := result.Cursor
+	if nextCursor == "" {
+		nextCursor = cursor
+	}
+
+	if err := p.store.SavePollState(ctx, store.PollState{
+		SourceName: pluginName,
+		ETag:       nextETag,
+		LastCursor: nextCursor,
+		UpdatedAt:  time.Now().UTC(),
+	}); err != nil {
+		return fmt.Errorf("save poll state: %w", err)
+	}
+
+	return nil
+}
+
+func resolvePollInterval(cfg *config.Config) time.Duration {
+	if cfg == nil {
+		return defaultPollInterval
+	}
+	for _, p := range cfg.Plugins {
+		if strings.EqualFold(strings.TrimSpace(p.Name), "github") && p.Config != nil {
+			if raw, ok := p.Config["poll_interval"]; ok {
+				switch v := raw.(type) {
+				case string:
+					if d, err := time.ParseDuration(strings.TrimSpace(v)); err == nil && d > 0 {
+						return d
+					}
+				case int:
+					if v > 0 {
+						return time.Duration(v) * time.Second
+					}
+				}
+			}
+		}
+	}
+	return defaultPollInterval
+}
+
+// --- Client CLI subcommands: submit & status ---
+
+func runSubmit(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("submit", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	apiURL := fs.String("api", envOrDefault("FACTORY_API_URL", defaultAPIURL), "factory core API base URL")
+	token := fs.String("token", os.Getenv("FACTORY_TOKEN"), "operator Bearer token (or FACTORY_TOKEN env)")
+	title := fs.String("title", "", "issue/task title (required)")
+	body := fs.String("body", "", "issue/task description")
+	labelsCSV := fs.String("labels", "", "comma-separated GitHub labels")
+	asJSON := fs.Bool("json", false, "output raw JSON response")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*title) == "" {
+		return errors.New("--title is required")
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(*apiURL), "/")
+	if baseURL == "" {
+		return errors.New("--api is required")
+	}
+
+	var labels []string
+	for _, part := range strings.Split(*labelsCSV, ",") {
+		if l := strings.TrimSpace(part); l != "" {
+			labels = append(labels, l)
+		}
+	}
+
+	payload, err := json.Marshal(api.SubmitRequest{
+		Title:  strings.TrimSpace(*title),
+		Body:   *body,
+		Labels: labels,
+	})
+	if err != nil {
+		return fmt.Errorf("encode submit request: %w", err)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/api/v1/submit", bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("build submit request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if tok := strings.TrimSpace(*token); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("submit request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return fmt.Errorf("read submit response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return formatAPIError(resp.StatusCode, rawResp)
+	}
+
+	var result api.SubmitResponse
+	if err := json.Unmarshal(rawResp, &result); err != nil {
+		return fmt.Errorf("decode submit response: %w", err)
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(result)
+	}
+
+	_, _ = fmt.Fprintf(stdout, "Run ID:    %s\nIssue:     #%d\nIssue URL: %s\n",
+		result.RunID, result.IssueNumber, result.IssueURL)
+	return nil
+}
+
+func runStatus(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	apiURL := fs.String("api", envOrDefault("FACTORY_API_URL", defaultAPIURL), "factory core API base URL")
+	token := fs.String("token", os.Getenv("FACTORY_TOKEN"), "operator Bearer token (or FACTORY_TOKEN env)")
+	statusFilter := fs.String("status", "", "filter runs by status")
+	riskFilter := fs.String("risk-level", "", "filter runs by risk level (low|high)")
+	limit := fs.Int("limit", 0, "maximum number of runs to return")
+	asJSON := fs.Bool("json", false, "output JSON")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(*apiURL), "/")
+	if baseURL == "" {
+		return errors.New("--api is required")
+	}
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	doGET := func(endpoint string) ([]byte, error) {
+		req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, err
+		}
+		if tok := strings.TrimSpace(*token); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, formatAPIError(resp.StatusCode, raw)
+		}
+		return raw, nil
+	}
+
+	if fs.NArg() > 0 {
+		runID := strings.TrimSpace(fs.Arg(0))
+		raw, err := doGET(baseURL + "/api/v1/runs/" + url.PathEscape(runID))
+		if err != nil {
+			return err
+		}
+		var detail api.RunDetailResponse
+		if err := json.Unmarshal(raw, &detail); err != nil {
+			return fmt.Errorf("decode run detail: %w", err)
+		}
+		if *asJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(detail)
+		}
+		printRunDetail(stdout, detail)
+		return nil
+	}
+
+	q := url.Values{}
+	if s := strings.TrimSpace(*statusFilter); s != "" {
+		q.Set("status", s)
+	}
+	if r := strings.TrimSpace(*riskFilter); r != "" {
+		q.Set("risk_level", r)
+	}
+	if *limit > 0 {
+		q.Set("limit", strconv.Itoa(*limit))
+	}
+	endpoint := baseURL + "/api/v1/runs"
+	if encoded := q.Encode(); encoded != "" {
+		endpoint += "?" + encoded
+	}
+
+	raw, err := doGET(endpoint)
+	if err != nil {
+		return err
+	}
+	var list api.ListRunsResponse
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return fmt.Errorf("decode runs list: %w", err)
+	}
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(list)
+	}
+	printRunsTable(stdout, list.Runs)
+	return nil
+}
+
+func printRunsTable(w io.Writer, runs []store.Run) {
+	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "ID\tISSUE\tSTATUS\tSTEP\tRISK\tTITLE")
+	for _, r := range runs {
+		_, _ = fmt.Fprintf(tw, "%s\t#%d\t%s\t%s\t%s\t%s\n",
+			r.ID, r.IssueNumber, r.Status, r.CurrentStep, r.RiskLevel, r.IssueTitle)
+	}
+	_ = tw.Flush()
+}
+
+func printRunDetail(w io.Writer, detail api.RunDetailResponse) {
+	r := detail.Run
+	_, _ = fmt.Fprintf(w, "Run ID:   %s\n", r.ID)
+	_, _ = fmt.Fprintf(w, "Issue:    #%d %s\n", r.IssueNumber, r.IssueTitle)
+	if r.IssueURL != "" {
+		_, _ = fmt.Fprintf(w, "URL:      %s\n", r.IssueURL)
+	}
+	_, _ = fmt.Fprintf(w, "Status:   %s\n", r.Status)
+	_, _ = fmt.Fprintf(w, "Step:     %s (tier %d, attempts %d)\n", r.CurrentStep, r.CurrentTier, r.AttemptCount)
+	_, _ = fmt.Fprintf(w, "Risk:     %s\n", r.RiskLevel)
+	if r.PRURL != "" {
+		_, _ = fmt.Fprintf(w, "PR:       #%d %s\n", r.PRNumber, r.PRURL)
+	}
+	if len(r.RiskReasons) > 0 {
+		_, _ = fmt.Fprintf(w, "Reasons:  %s\n", strings.Join(r.RiskReasons, "; "))
+	}
+	if len(detail.Steps) > 0 {
+		_, _ = fmt.Fprintln(w)
+		tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+		_, _ = fmt.Fprintln(tw, "STEP\tSTATUS\tTIER\tROUND\tMODEL")
+		for _, st := range detail.Steps {
+			_, _ = fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\n",
+				st.StepName, st.Status, st.TierIndex, st.Round, st.Model)
+		}
+		_ = tw.Flush()
+	}
+	if len(detail.Artifacts) > 0 {
+		_, _ = fmt.Fprintf(w, "\nArtifacts: %d\n", len(detail.Artifacts))
+	}
+}
+
+func formatAPIError(statusCode int, raw []byte) error {
+	var apiErr struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &apiErr); err == nil && strings.TrimSpace(apiErr.Error) != "" {
+		return fmt.Errorf("API error (%d): %s", statusCode, apiErr.Error)
+	}
+	return fmt.Errorf("API error (%d): %s", statusCode, strings.TrimSpace(string(raw)))
+}
+
+func envOrDefault(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func generateRunID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("run-%d", time.Now().UTC().UnixNano())
+	}
+	return "run-" + hex.EncodeToString(b[:])
+}

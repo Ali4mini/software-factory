@@ -4,10 +4,10 @@ dist/
 *.db
 *.db-wal
 *.db-shm
-factory
-factory-tool
-factory-overview
-factory-plugin-*
+/factory
+/factory-tool
+/factory-overview
+/factory-plugin-*
 web/node_modules/
 web/dist/
 .env
