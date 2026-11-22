@@ -1,0 +1,744 @@
+export const OPERATOR_TOKEN_STORAGE_KEY = "factory_operator_token";
+
+export interface Principal {
+  actor_type: string;
+  actor_id: string;
+  role: string;
+}
+
+export interface SQLiteHealth {
+  ok: boolean;
+  error?: string;
+}
+
+export interface PluginHealthStatus {
+  ok: boolean;
+  detail?: string;
+  error?: string;
+}
+
+export interface HealthResponse {
+  ok: boolean;
+  status: string;
+  version?: string;
+  sqlite: SQLiteHealth;
+  plugins: Record<string, PluginHealthStatus>;
+}
+
+export interface Run {
+  id: string;
+  issue_number: number;
+  issue_title: string;
+  issue_url: string;
+  branch: string;
+  pr_number?: number;
+  pr_url?: string;
+  status: string;
+  current_step: string;
+  current_tier: number;
+  attempt_count: number;
+  risk_level: string;
+  risk_reasons: string[];
+  parent_run_id?: string;
+  created_at: string;
+  updated_at: string;
+  finished_at?: string | null;
+}
+
+export interface Step {
+  id: string;
+  run_id: string;
+  step_name: string;
+  tier_index: number;
+  round: number;
+  status: string;
+  harness: string;
+  model: string;
+  tokens_in: number;
+  tokens_out: number;
+  estimated_cost_usd: number;
+  started_at: string;
+  finished_at?: string | null;
+  summary_json: string;
+}
+
+export interface Artifact {
+  id: string;
+  run_id: string;
+  step_id?: string;
+  kind: string;
+  content_path: string;
+  sha256: string;
+  metadata_json: string;
+  created_at: string;
+}
+
+export interface FactoryEvent {
+  id: number;
+  run_id?: string;
+  step_id?: string;
+  event_type: string;
+  actor_type: string;
+  actor_id: string;
+  payload_json: string;
+  created_at: string;
+}
+
+export interface ListRunsParams {
+  status?: string;
+  risk_level?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ListRunsResponse {
+  runs: Run[];
+}
+
+export interface RunDetailResponse {
+  run: Run;
+  steps: Step[];
+  artifacts: Artifact[];
+}
+
+export interface RunEventsResponse {
+  run_id: string;
+  events: FactoryEvent[];
+}
+
+export interface QueuePauseResponse {
+  paused: boolean;
+}
+
+export interface TenantCaps {
+  cpu_limit: string;
+  memory_limit: string;
+  io_weight: number;
+  step_timeout?: string;
+}
+
+export interface PreemptionStatus {
+  admitting: boolean;
+  preempted: boolean;
+  reason?: string;
+  load_avg_ratio: number;
+  free_mem_mb: number;
+  active_ci_process?: string;
+  active_lock_file?: string;
+  healthy_streak: number;
+  checked_at: string;
+}
+
+export interface CapacityResponse {
+  project?: string;
+  tenant_caps: TenantCaps;
+  active_runs: number;
+  active_run_ids: string[];
+  queue_paused: boolean;
+  preemption: PreemptionStatus;
+}
+
+export interface KnobState {
+  key: string;
+  value: number;
+  default: number;
+  min: number;
+  max: number;
+  description: string;
+  updated_by?: string;
+  updated_at?: string;
+}
+
+export interface ListKnobsResponse {
+  knobs: KnobState[];
+}
+
+export interface ProjectConfig {
+  name: string;
+  repo: string;
+  default_branch: string;
+  branch_prefix: string;
+  trigger_label: string;
+  waiting_label: string;
+  risky_label: string;
+}
+
+export interface SandboxConfig {
+  devcontainer_dir: string;
+  image?: string;
+  cpu_limit: string;
+  memory_limit: string;
+  io_weight: number;
+  work_dir: string;
+  step_timeout: number | string;
+  oauth_mount_path?: string;
+}
+
+export interface VerifyCustomCheck {
+  name: string;
+  command: string;
+}
+
+export interface VerifyConfig {
+  build?: string;
+  test: string;
+  lint: string;
+  custom?: VerifyCustomCheck[];
+}
+
+export interface ModelTier {
+  model: string;
+  harness?: string;
+}
+
+export interface RoleConfig {
+  plugin: string;
+  harness?: string;
+  tiers?: ModelTier[];
+  auto_merge?: boolean;
+  merge_method?: string;
+}
+
+export interface CrewConfig {
+  max_rounds_per_tier: number;
+  planner: RoleConfig;
+  coder: RoleConfig;
+  reviewer: RoleConfig;
+  release: RoleConfig;
+}
+
+export interface RiskPolicy {
+  paths: string[];
+  labels: string[];
+  max_files_changed: number;
+  max_lines_changed: number;
+  honor_agent_risk_flag: boolean;
+}
+
+export interface RetroConfig {
+  enabled: boolean;
+  plugin: string;
+  harness: string;
+  model: string;
+  scan_cron: string;
+  pr_cron: string;
+  max_prs_per_week: number;
+  min_occurrences: number;
+  core_repo: string;
+}
+
+export interface PreemptionConfig {
+  enabled: boolean;
+  poll_interval: number | string;
+  max_load_avg_ratio: number;
+  min_free_mem_mb: number;
+  ci_process_patterns: string[];
+  ci_lock_files: string[];
+}
+
+export interface PluginDecl {
+  name: string;
+  source: string;
+  config?: Record<string, unknown>;
+}
+
+export interface FactoryConfig {
+  api_version: string;
+  project: ProjectConfig;
+  sandbox: SandboxConfig;
+  verify: VerifyConfig;
+  crew: CrewConfig;
+  risk_policy: RiskPolicy;
+  retro: RetroConfig;
+  preemption: PreemptionConfig;
+  plugins: PluginDecl[];
+}
+
+export interface GrantedPermissions {
+  network?: string[];
+  secrets?: string[];
+  filesystem?: string;
+}
+
+export interface LockedPlugin {
+  name: string;
+  source: string;
+  version: string;
+  commit: string;
+  image_digest: string;
+  manifest_sha256: string;
+  api: string;
+  granted_permissions: GrantedPermissions;
+}
+
+export interface FactoryLockfile {
+  api_version: string;
+  core_version: string;
+  plugins: LockedPlugin[];
+}
+
+export interface ConfigResponse {
+  read_only: boolean;
+  config: FactoryConfig | null;
+  lock: FactoryLockfile | null;
+}
+
+export interface PluginCapability {
+  kind: string;
+  role?: string;
+}
+
+export interface PluginPermissions {
+  network?: string[];
+  secrets?: string[];
+  filesystem?: string;
+}
+
+export interface PluginInfo {
+  name: string;
+  builtin: boolean;
+  started: boolean;
+  version?: string;
+  api?: string;
+  source?: string;
+  commit?: string;
+  image_digest?: string;
+  manifest_sha256?: string;
+  provides: PluginCapability[];
+  hooks: string[];
+  permissions: PluginPermissions;
+  health: PluginHealthStatus;
+}
+
+export interface PluginsResponse {
+  plugins: PluginInfo[];
+}
+
+export interface WidgetPanel {
+  plugin: string;
+  title?: string;
+  kind?: string;
+  data?: unknown;
+  error?: string;
+}
+
+export interface WidgetsResponse {
+  widgets: WidgetPanel[];
+}
+
+export interface RetroAction {
+  id: string;
+  pattern_hash: string;
+  occurrences: number;
+  action_type: string;
+  target_url: string;
+  created_at: string;
+}
+
+export interface RetroStatusResponse {
+  enabled: boolean;
+  scan_cron: string;
+  pr_cron: string;
+  core_repo: string;
+  max_prs_per_week: number;
+  prs_used_last_7d: number;
+  cap_remaining: number;
+  actions: RetroAction[];
+  running: boolean;
+}
+
+export interface RetroCluster {
+  pattern_hash: string;
+  category: string;
+  signature: string;
+  occurrences: number;
+  run_ids?: string[];
+  sample_logs?: string[];
+  prefer_deterministic_check?: boolean;
+}
+
+export interface RetroFileChange {
+  path: string;
+  content?: string;
+  delete?: boolean;
+}
+
+export interface RetroProposal {
+  pattern_hash: string;
+  action_type: string;
+  title: string;
+  body: string;
+  target_repo: string;
+  files?: RetroFileChange[];
+  patch?: string;
+  summary?: string;
+}
+
+export interface RetroActionOutcome {
+  pattern_hash: string;
+  action_type: string;
+  target_repo: string;
+  target_url?: string;
+  outcome: string;
+  error?: string;
+}
+
+export interface RetroSummary {
+  run_id: string;
+  mode: string;
+  trigger_actor: string;
+  clusters_found: number;
+  weekly_pr_cap: number;
+  weekly_prs_used: number;
+  weekly_prs_remaining: number;
+  prs_opened: number;
+  project_issues_filed: number;
+  core_issues_filed: number;
+  downgraded_to_issue: number;
+  verify_failures: number;
+  skipped_duplicates: number;
+  clusters?: RetroCluster[];
+  proposals?: RetroProposal[];
+  results?: RetroActionOutcome[];
+}
+
+export class APIError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly details?: unknown;
+
+  constructor(
+    status: number,
+    message: string,
+    options?: { code?: string; details?: unknown }
+  ) {
+    super(message);
+    this.name = "APIError";
+    this.status = status;
+    this.code = options?.code;
+    this.details = options?.details;
+  }
+}
+
+let inMemoryToken: string | null = null;
+
+export function getOperatorToken(): string | null {
+  if (inMemoryToken !== null) {
+    return inMemoryToken;
+  }
+  try {
+    if (
+      typeof window !== "undefined" &&
+      window.localStorage &&
+      typeof window.localStorage.getItem === "function"
+    ) {
+      const stored = window.localStorage.getItem(OPERATOR_TOKEN_STORAGE_KEY);
+      if (stored && stored.trim() !== "") {
+        inMemoryToken = stored.trim();
+        return inMemoryToken;
+      }
+    }
+  } catch {
+    // Ignore storage access errors in restricted environments.
+  }
+  return null;
+}
+
+export function setOperatorToken(token: string | null): void {
+  const clean = token?.trim() ?? "";
+  inMemoryToken = clean === "" ? null : clean;
+  try {
+    if (
+      typeof window !== "undefined" &&
+      window.localStorage &&
+      typeof window.localStorage.setItem === "function" &&
+      typeof window.localStorage.removeItem === "function"
+    ) {
+      if (inMemoryToken === null) {
+        window.localStorage.removeItem(OPERATOR_TOKEN_STORAGE_KEY);
+      } else {
+        window.localStorage.setItem(OPERATOR_TOKEN_STORAGE_KEY, inMemoryToken);
+      }
+    }
+  } catch {
+    // Ignore storage access errors in restricted environments.
+  }
+}
+
+export interface FactoryAPIClientOptions {
+  baseUrl?: string;
+  token?: string | null;
+  getToken?: () => string | null;
+  fetchImpl?: typeof fetch;
+}
+
+export class FactoryAPIClient {
+  private readonly baseUrl: string;
+  private readonly staticToken?: string | null;
+  private readonly getTokenFn: () => string | null;
+  private readonly fetchImpl?: typeof fetch;
+
+  constructor(options: FactoryAPIClientOptions = {}) {
+    this.baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
+    this.staticToken = options.token;
+    this.getTokenFn = options.getToken ?? getOperatorToken;
+    this.fetchImpl = options.fetchImpl;
+  }
+
+  private resolveToken(): string | null {
+    if (this.staticToken !== undefined) {
+      const clean = this.staticToken?.trim() ?? "";
+      return clean === "" ? null : clean;
+    }
+    return this.getTokenFn();
+  }
+
+  private async request<T>(
+    path: string,
+    init: RequestInit = {},
+    responseType: "json" | "text" = "json"
+  ): Promise<T> {
+    const fetchFn = this.fetchImpl ?? globalThis.fetch;
+    const headers: Record<string, string> = {};
+
+    if (init.headers) {
+      const incoming = new Headers(init.headers);
+      incoming.forEach((value, key) => {
+        headers[key] = value;
+      });
+    }
+
+    const token = this.resolveToken();
+    if (token && !headers["Authorization"]) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
+
+    if (init.body !== undefined && !headers["Content-Type"]) {
+      headers["Content-Type"] = "application/json";
+    }
+
+    const response = await fetchFn(`${this.baseUrl}${path}`, {
+      ...init,
+      headers,
+      credentials: "include",
+    });
+
+    if (!response.ok) {
+      throw await parseAPIError(response);
+    }
+
+    if (responseType === "text") {
+      return (await response.text()) as T;
+    }
+
+    const rawText = await response.text();
+    if (rawText.trim() === "") {
+      return {} as T;
+    }
+    return JSON.parse(rawText) as T;
+  }
+
+  fetchMe(): Promise<Principal> {
+    return this.request<Principal>("/api/v1/me");
+  }
+
+  fetchHealth(): Promise<HealthResponse> {
+    return this.request<HealthResponse>("/api/v1/health");
+  }
+
+  fetchRuns(params?: ListRunsParams): Promise<ListRunsResponse> {
+    const query = new URLSearchParams();
+    if (params?.status) {
+      query.set("status", params.status);
+    }
+    if (params?.risk_level) {
+      query.set("risk_level", params.risk_level);
+    }
+    if (params?.limit !== undefined) {
+      query.set("limit", String(params.limit));
+    }
+    if (params?.offset !== undefined) {
+      query.set("offset", String(params.offset));
+    }
+    const qs = query.toString();
+    return this.request<ListRunsResponse>(`/api/v1/runs${qs ? `?${qs}` : ""}`);
+  }
+
+  fetchRunDetail(runId: string): Promise<RunDetailResponse> {
+    return this.request<RunDetailResponse>(
+      `/api/v1/runs/${encodeURIComponent(runId)}`
+    );
+  }
+
+  fetchRunEvents(runId: string, afterId?: number): Promise<RunEventsResponse> {
+    const query =
+      afterId !== undefined ? `?after_id=${encodeURIComponent(String(afterId))}` : "";
+    return this.request<RunEventsResponse>(
+      `/api/v1/runs/${encodeURIComponent(runId)}/events${query}`
+    );
+  }
+
+  fetchRunArtifact(runId: string, artifactId: string): Promise<string> {
+    return this.request<string>(
+      `/api/v1/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}`,
+      {},
+      "text"
+    );
+  }
+
+  cancelRun(runId: string): Promise<Run> {
+    return this.request<Run>(
+      `/api/v1/runs/${encodeURIComponent(runId)}/cancel`,
+      { method: "POST" }
+    );
+  }
+
+  rerunRun(runId: string, startTier?: number): Promise<Run> {
+    const payload = startTier !== undefined ? { start_tier: startTier } : {};
+    return this.request<Run>(
+      `/api/v1/runs/${encodeURIComponent(runId)}/rerun`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  }
+
+  answerGate(runId: string, answer: string): Promise<Run> {
+    return this.request<Run>(
+      `/api/v1/runs/${encodeURIComponent(runId)}/answer`,
+      {
+        method: "POST",
+        body: JSON.stringify({ answer }),
+      }
+    );
+  }
+
+  pauseQueue(): Promise<QueuePauseResponse> {
+    return this.request<QueuePauseResponse>("/api/v1/queue/pause", {
+      method: "POST",
+    });
+  }
+
+  resumeQueue(): Promise<QueuePauseResponse> {
+    return this.request<QueuePauseResponse>("/api/v1/queue/resume", {
+      method: "POST",
+    });
+  }
+
+  fetchCapacity(): Promise<CapacityResponse> {
+    return this.request<CapacityResponse>("/api/v1/capacity");
+  }
+
+  fetchKnobs(): Promise<ListKnobsResponse> {
+    return this.request<ListKnobsResponse>("/api/v1/knobs");
+  }
+
+  updateKnob(key: string, value: number): Promise<KnobState> {
+    return this.request<KnobState>(
+      `/api/v1/knobs/${encodeURIComponent(key)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ value }),
+      }
+    );
+  }
+
+  fetchConfig(): Promise<ConfigResponse> {
+    return this.request<ConfigResponse>("/api/v1/config");
+  }
+
+  fetchPlugins(): Promise<PluginsResponse> {
+    return this.request<PluginsResponse>("/api/v1/plugins");
+  }
+
+  fetchWidgets(range?: string): Promise<WidgetsResponse> {
+    const qs = range ? `?range=${encodeURIComponent(range)}` : "";
+    return this.request<WidgetsResponse>(`/api/v1/widgets${qs}`);
+  }
+
+  fetchRetro(): Promise<RetroStatusResponse> {
+    return this.request<RetroStatusResponse>("/api/v1/retro");
+  }
+
+  triggerRetro(mode?: "scan" | "apply"): Promise<RetroSummary> {
+    const payload = mode ? { mode } : {};
+    return this.request<RetroSummary>("/api/v1/retro/run", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  logout(): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>("/api/v1/auth/logout", {
+      method: "POST",
+    });
+  }
+}
+
+async function parseAPIError(response: Response): Promise<APIError> {
+  const status = response.status;
+  const fallback = response.statusText || `HTTP ${status}`;
+
+  try {
+    const text = await response.text();
+    if (!text.trim()) {
+      return new APIError(status, fallback);
+    }
+    try {
+      const parsed = JSON.parse(text) as {
+        error?: unknown;
+        message?: unknown;
+        code?: unknown;
+        details?: unknown;
+      };
+      const message =
+        typeof parsed.error === "string" && parsed.error.trim() !== ""
+          ? parsed.error
+          : typeof parsed.message === "string" && parsed.message.trim() !== ""
+            ? parsed.message
+            : text;
+      const code = typeof parsed.code === "string" ? parsed.code : undefined;
+      return new APIError(status, message, {
+        code,
+        details: parsed.details ?? parsed,
+      });
+    } catch {
+      return new APIError(status, text.trim());
+    }
+  } catch {
+    return new APIError(status, fallback);
+  }
+}
+
+export const defaultAPIClient = new FactoryAPIClient();
+
+export const fetchMe = () => defaultAPIClient.fetchMe();
+export const fetchHealth = () => defaultAPIClient.fetchHealth();
+export const fetchRuns = (params?: ListRunsParams) =>
+  defaultAPIClient.fetchRuns(params);
+export const fetchRunDetail = (runId: string) =>
+  defaultAPIClient.fetchRunDetail(runId);
+export const fetchRunEvents = (runId: string, afterId?: number) =>
+  defaultAPIClient.fetchRunEvents(runId, afterId);
+export const fetchRunArtifact = (runId: string, artifactId: string) =>
+  defaultAPIClient.fetchRunArtifact(runId, artifactId);
+export const cancelRun = (runId: string) => defaultAPIClient.cancelRun(runId);
+export const rerunRun = (runId: string, startTier?: number) =>
+  defaultAPIClient.rerunRun(runId, startTier);
+export const answerGate = (runId: string, answer: string) =>
+  defaultAPIClient.answerGate(runId, answer);
+export const pauseQueue = () => defaultAPIClient.pauseQueue();
+export const resumeQueue = () => defaultAPIClient.resumeQueue();
+export const fetchCapacity = () => defaultAPIClient.fetchCapacity();
+export const fetchKnobs = () => defaultAPIClient.fetchKnobs();
+export const updateKnob = (key: string, value: number) =>
+  defaultAPIClient.updateKnob(key, value);
+export const fetchConfig = () => defaultAPIClient.fetchConfig();
+export const fetchPlugins = () => defaultAPIClient.fetchPlugins();
+export const fetchWidgets = (range?: string) =>
+  defaultAPIClient.fetchWidgets(range);
+export const fetchRetro = () => defaultAPIClient.fetchRetro();
+export const triggerRetro = (mode?: "scan" | "apply") =>
+  defaultAPIClient.triggerRetro(mode);
+export const logout = () => defaultAPIClient.logout();
