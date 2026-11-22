@@ -19,18 +19,21 @@ import (
 
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
+	"github.com/Ali4mini/software-factory/internal/preemption"
 	"github.com/Ali4mini/software-factory/internal/queue"
 	"github.com/Ali4mini/software-factory/internal/statemachine"
 	"github.com/Ali4mini/software-factory/internal/store"
 )
 
 const (
-	defaultGitHubPlugin = "github"
-	defaultTriggerLabel = "factory"
-	defaultBranchPrefix = "factory/"
-	defaultOperatorRole = "operator"
-	maxSubmitBodyBytes  = 1 << 20 // 1 MiB
-	healthCheckTimeout  = 5 * time.Second
+	defaultGitHubPlugin         = "github"
+	defaultTriggerLabel         = "factory"
+	defaultBranchPrefix         = "factory/"
+	defaultOperatorRole         = "operator"
+	maxSubmitBodyBytes          = 1 << 20 // 1 MiB
+	healthCheckTimeout          = 5 * time.Second
+	defaultSSEPollInterval      = 50 * time.Millisecond
+	defaultSSEHeartbeatInterval = 15 * time.Second
 )
 
 // PluginClient abstracts the subset of *pluginhost.Host consumed by the HTTP API.
@@ -44,10 +47,23 @@ type RunEnqueuer interface {
 	Enqueue(ctx context.Context, runID string) error
 }
 
+// QueueInspector abstracts read-only scheduler state consumed by /api/v1/capacity.
+type QueueInspector interface {
+	ActiveRunIDs() []string
+	IsPaused() bool
+}
+
+// PreemptionStatusProvider abstracts host preemption snapshots consumed by /api/v1/capacity.
+type PreemptionStatusProvider interface {
+	Status() preemption.CapacityStatus
+}
+
 // Compile-time interface satisfaction checks.
 var (
-	_ PluginClient = (*pluginhost.Host)(nil)
-	_ RunEnqueuer  = (*queue.Scheduler)(nil)
+	_ PluginClient             = (*pluginhost.Host)(nil)
+	_ RunEnqueuer              = (*queue.Scheduler)(nil)
+	_ QueueInspector           = (*queue.Scheduler)(nil)
+	_ PreemptionStatusProvider = (*preemption.Monitor)(nil)
 )
 
 // Operator represents an authenticated API actor resolved from a Bearer token.
@@ -71,29 +87,35 @@ type tokenEntry struct {
 
 // ServerDeps configures the dependencies for the core HTTP API Server.
 type ServerDeps struct {
-	Config        *config.Config
-	Store         *store.Store
-	Scheduler     RunEnqueuer
-	Plugins       PluginClient
-	GitHubPlugin  string
-	Operators     map[string]Operator
-	OperatorsJSON string
-	Version       string
-	Logger        *slog.Logger
+	Config               *config.Config
+	Store                *store.Store
+	Scheduler            RunEnqueuer
+	Preemption           PreemptionStatusProvider
+	Plugins              PluginClient
+	GitHubPlugin         string
+	Operators            map[string]Operator
+	OperatorsJSON        string
+	Version              string
+	Logger               *slog.Logger
+	SSEPollInterval      time.Duration
+	SSEHeartbeatInterval time.Duration
 }
 
 // Server serves the /api/v1 HTTP endpoints and provides clean route/middleware
 // hooks for Phase 1–4 extensions (SSE, capacity, retro, full control plane).
 type Server struct {
-	cfg          *config.Config
-	store        *store.Store
-	scheduler    RunEnqueuer
-	plugins      PluginClient
-	githubPlugin string
-	version      string
-	logger       *slog.Logger
-	tokens       []tokenEntry
-	mux          *http.ServeMux
+	cfg                  *config.Config
+	store                *store.Store
+	scheduler            RunEnqueuer
+	preemption           PreemptionStatusProvider
+	plugins              PluginClient
+	githubPlugin         string
+	version              string
+	logger               *slog.Logger
+	tokens               []tokenEntry
+	mux                  *http.ServeMux
+	ssePollInterval      time.Duration
+	sseHeartbeatInterval time.Duration
 }
 
 // SQLiteHealth reports the SQLite database liveness check result.
@@ -258,18 +280,31 @@ func NewServer(deps ServerDeps) *Server {
 		})
 	}
 
+	ssePoll := deps.SSEPollInterval
+	if ssePoll <= 0 {
+		ssePoll = defaultSSEPollInterval
+	}
+	sseHeartbeat := deps.SSEHeartbeatInterval
+	if sseHeartbeat <= 0 {
+		sseHeartbeat = defaultSSEHeartbeatInterval
+	}
+
 	s := &Server{
-		cfg:          deps.Config,
-		store:        deps.Store,
-		scheduler:    deps.Scheduler,
-		plugins:      deps.Plugins,
-		githubPlugin: ghPlugin,
-		version:      strings.TrimSpace(deps.Version),
-		logger:       logger,
-		tokens:       tokens,
-		mux:          http.NewServeMux(),
+		cfg:                  deps.Config,
+		store:                deps.Store,
+		scheduler:            deps.Scheduler,
+		preemption:           deps.Preemption,
+		plugins:              deps.Plugins,
+		githubPlugin:         ghPlugin,
+		version:              strings.TrimSpace(deps.Version),
+		logger:               logger,
+		tokens:               tokens,
+		mux:                  http.NewServeMux(),
+		ssePollInterval:      ssePoll,
+		sseHeartbeatInterval: sseHeartbeat,
 	}
 	s.registerPhase0Routes()
+	s.registerPhase1Routes()
 	return s
 }
 
@@ -279,6 +314,11 @@ func (s *Server) registerPhase0Routes() {
 	s.mux.HandleFunc("GET /api/v1/runs", s.handleListRuns)
 	s.mux.HandleFunc("GET /api/v1/runs/{id}", s.handleGetRun)
 	s.mux.HandleFunc("GET /api/v1/runs/{id}/events", s.handleListRunEvents)
+}
+
+func (s *Server) registerPhase1Routes() {
+	s.mux.HandleFunc("GET /api/v1/events/stream", s.handleEventsStream)
+	s.mux.HandleFunc("GET /api/v1/capacity", s.handleCapacity)
 }
 
 // Handle registers an additional route on the server mux (extension hook for Phases 1–4).

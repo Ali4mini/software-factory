@@ -1,0 +1,44 @@
+name: factory-{{.ProjectName}}
+
+services:
+  core:
+    image: {{if .Image}}{{.Image}}{{else}}software-factory:latest{{end}}
+    container_name: factory-{{.ProjectName}}-core
+    restart: unless-stopped
+    command:
+      - serve
+      - --config
+      - /etc/factory/factory.yaml
+      - --state-dir
+      - /data
+      - --plugins-dir
+      - /usr/local/bin
+    ports:
+      - "${FACTORY_BIND_ADDR:-127.0.0.1:8080}:8080"
+    volumes:
+      - ./factory.yaml:/etc/factory/factory.yaml:ro
+      - ./state:/data
+      - /var/run/docker.sock:/var/run/docker.sock
+{{- if .OAuthMountPath }}
+      # Read-only host OAuth credentials mount (never writable by sandboxes)
+      - {{.OAuthMountPath}}:/run/factory-oauth-ro:ro
+{{- end }}
+    environment:
+      FACTORY_GITHUB_TOKEN: "${FACTORY_GITHUB_TOKEN:?FACTORY_GITHUB_TOKEN is required}"
+      FACTORY_OPERATORS_JSON: "${FACTORY_OPERATORS_JSON:-{}}"
+      FACTORY_BIND_ADDR: ":8080"
+      FACTORY_GITHUB_BOT_LOGIN: "${FACTORY_GITHUB_BOT_LOGIN:-}"
+    deploy:
+      resources:
+        limits:
+          cpus: "{{if .CoreCPULimit}}{{.CoreCPULimit}}{{else}}1.0{{end}}"
+          memory: "{{if .CoreMemoryLimit}}{{.CoreMemoryLimit}}{{else}}1g{{end}}"
+    labels:
+      factory.project: "{{.ProjectName}}"
+      factory.role: "core"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/api/v1/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

@@ -68,6 +68,12 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		err = runSubmit(args[1:], stdout, stderr)
 	case "status":
 		err = runStatus(args[1:], stdout, stderr)
+	case "watch":
+		err = runWatch(args[1:], stdout, stderr)
+	case "doctor":
+		err = runDoctor(args[1:], stdout, stderr)
+	case "stamp":
+		err = runStamp(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
 		printUsage(stdout)
 		return 0
@@ -94,6 +100,9 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  serve    Start the factory core daemon, plugins, poller, scheduler, and HTTP API")
 	_, _ = fmt.Fprintln(w, "  submit   Create a backing GitHub issue and enqueue a factory run")
 	_, _ = fmt.Fprintln(w, "  status   Show factory runs or details for a specific run ID")
+	_, _ = fmt.Fprintln(w, "  watch    Stream live SSE events for a run until completion")
+	_, _ = fmt.Fprintln(w, "  doctor   Verify GitHub bot/Hermes permissions, branch protection, and checkout isolation")
+	_, _ = fmt.Fprintln(w, "  stamp    Generate a per-project factory.yaml, docker-compose.yml, and README")
 	_, _ = fmt.Fprintln(w, "  version  Print the factory binary version")
 }
 
@@ -226,6 +235,7 @@ func runServe(args []string, stderr io.Writer) error {
 		Config:       cfg,
 		Store:        st,
 		Scheduler:    scheduler,
+		Preemption:   preemptMonitor,
 		Plugins:      host,
 		GitHubPlugin: "github",
 		Operators:    operators,
