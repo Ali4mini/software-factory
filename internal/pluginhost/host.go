@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"slices"
@@ -17,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Ali4mini/software-factory/internal/config"
 )
 
 const (
@@ -362,15 +365,37 @@ func (t *StdioTransport) Close() error {
 type pluginEntry struct {
 	name      string
 	transport Transport
+	locked    *config.LockedPlugin
 	regErr    error
 	started   bool
 	manifest  Manifest
+}
+
+// ExternalPluginOptions configures registration of a locked external container plugin.
+type ExternalPluginOptions struct {
+	ResolvedSecrets map[string]string
+	WorkspaceDir    string
+	Manifest        *Manifest
+	RawManifest     []byte
+	Image           string
+	Protocol        string
+	Command         []string
+	EgressNetwork   string
+	CPULimit        string
+	MemoryLimit     string
+	HTTPPort        string
+	HTTPEndpoint    string
+	HTTPClient      *http.Client
+	RemoveTimeout   time.Duration
+	RPCTimeout      time.Duration
+	Docker          PluginDockerAPI
 }
 
 // Host manages registered plugins, enforces strict api: ^1 compatibility at
 // startup, indexes capabilities and hooks, and dispatches JSON-RPC 2.0 calls.
 type Host struct {
 	logger *slog.Logger
+	docker PluginDockerAPI
 	nextID atomic.Int64
 
 	mu        sync.RWMutex
@@ -396,6 +421,14 @@ func (h *Host) WithLogger(logger *slog.Logger) *Host {
 	if logger != nil {
 		h.logger = logger
 	}
+	return h
+}
+
+// SetDockerClient configures the Docker Engine client used for external container plugins.
+func (h *Host) SetDockerClient(docker PluginDockerAPI) *Host {
+	h.mu.Lock()
+	h.docker = docker
+	h.mu.Unlock()
 	return h
 }
 
@@ -457,6 +490,79 @@ func (h *Host) RegisterTransport(name string, t Transport) error {
 	return nil
 }
 
+// RegisterExternal registers a lockfile-pinned external container plugin with
+// host-resolved secrets and workspace directory.
+func (h *Host) RegisterExternal(locked config.LockedPlugin, resolvedSecrets map[string]string, workspaceDir string) error {
+	return h.RegisterExternalWithOptions(locked, ExternalPluginOptions{
+		ResolvedSecrets: resolvedSecrets,
+		WorkspaceDir:    workspaceDir,
+	})
+}
+
+// RegisterExternalWithOptions registers a lockfile-pinned external container
+// plugin with optional manifest verification, image/protocol overrides, and Docker client.
+func (h *Host) RegisterExternalWithOptions(locked config.LockedPlugin, opts ExternalPluginOptions) error {
+	name := strings.TrimSpace(locked.Name)
+	if name == "" {
+		return errors.New("locked plugin name must not be empty")
+	}
+
+	h.mu.RLock()
+	defaultDocker := h.docker
+	logger := h.logger
+	h.mu.RUnlock()
+
+	docker := opts.Docker
+	if docker == nil {
+		docker = defaultDocker
+	}
+
+	tr, err := NewContainerTransport(docker, ContainerTransportConfig{
+		Locked:          locked,
+		Manifest:        opts.Manifest,
+		RawManifest:     opts.RawManifest,
+		ResolvedSecrets: opts.ResolvedSecrets,
+		WorkspaceDir:    opts.WorkspaceDir,
+		Image:           opts.Image,
+		Protocol:        opts.Protocol,
+		Command:         opts.Command,
+		EgressNetwork:   opts.EgressNetwork,
+		CPULimit:        opts.CPULimit,
+		MemoryLimit:     opts.MemoryLimit,
+		HTTPPort:        opts.HTTPPort,
+		HTTPEndpoint:    opts.HTTPEndpoint,
+		HTTPClient:      opts.HTTPClient,
+		RemoveTimeout:   opts.RemoveTimeout,
+		RPCTimeout:      opts.RPCTimeout,
+		Logger:          logger,
+	})
+	if err != nil {
+		return err
+	}
+
+	lockedCopy := locked
+	lockedCopy.GrantedPermissions.Network = slices.Clone(locked.GrantedPermissions.Network)
+	lockedCopy.GrantedPermissions.Secrets = slices.Clone(locked.GrantedPermissions.Secrets)
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.started {
+		return fmt.Errorf("cannot register external plugin %q after host started", name)
+	}
+	if _, exists := h.plugins[name]; exists {
+		return fmt.Errorf("plugin %q already registered", name)
+	}
+
+	h.order = append(h.order, name)
+	h.plugins[name] = &pluginEntry{
+		name:      name,
+		transport: tr,
+		locked:    &lockedCopy,
+	}
+	return nil
+}
+
 // Start launches all registered plugins, performs the plugin.manifest handshake,
 // enforces api: ^1 compatibility, and builds capability and hook indices.
 // If any plugin fails to start or declares an incompatible API, all started
@@ -498,6 +604,24 @@ func (h *Host) Start(ctx context.Context) error {
 		if err := checkAPIv1(manifest.API); err != nil {
 			_ = h.Close()
 			return fmt.Errorf("plugin %q incompatible api %q: %w", entry.name, manifest.API, err)
+		}
+		if entry.locked != nil {
+			if err := ValidateManifest(manifest); err != nil {
+				_ = h.Close()
+				return fmt.Errorf("plugin %q invalid live manifest: %w", entry.name, err)
+			}
+			if strings.TrimSpace(manifest.Name) != strings.TrimSpace(entry.locked.Name) {
+				_ = h.Close()
+				return fmt.Errorf("plugin %q live manifest name mismatch: got %q, want %q", entry.name, manifest.Name, entry.locked.Name)
+			}
+			if lockVer := strings.TrimSpace(entry.locked.Version); lockVer != "" && strings.TrimSpace(manifest.Version) != lockVer {
+				_ = h.Close()
+				return fmt.Errorf("plugin %q live manifest version mismatch: got %q, want %q", entry.name, manifest.Version, lockVer)
+			}
+			if err := CheckPermissions(manifest.Permissions, entry.locked.GrantedPermissions); err != nil {
+				_ = h.Close()
+				return fmt.Errorf("plugin %q live manifest permission check failed: %w", entry.name, err)
+			}
 		}
 
 		h.mu.Lock()
