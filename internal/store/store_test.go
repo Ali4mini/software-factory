@@ -504,3 +504,59 @@ func TestStore_PollStateAndKnobs(t *testing.T) {
 		t.Fatalf("unexpected knobs list: %+v", knobs)
 	}
 }
+
+func TestStore_GetArtifactAndResetRunForRerun(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, err := store.Open(filepath.Join(t.TempDir(), "factory.db"))
+	if err != nil {
+		t.Fatalf("store.Open() failed: %v", err)
+	}
+	defer s.Close()
+
+	now := time.Now().UTC()
+	if err := s.CreateRun(ctx, store.Run{
+		ID:          "run-rerun-1",
+		IssueNumber: 91,
+		IssueTitle:  "Test rerun",
+		IssueURL:    "https://github.com/acme/repo/issues/91",
+		Branch:      "factory/issue-91",
+		Status:      "failed",
+		CurrentStep: "review",
+		CurrentTier: 0,
+		FinishedAt:  &now,
+	}); err != nil {
+		t.Fatalf("CreateRun failed: %v", err)
+	}
+
+	if _, err := s.GetArtifact(ctx, "missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing artifact, got %v", err)
+	}
+	if err := s.SaveArtifact(ctx, store.Artifact{
+		ID:          "art-lookup-1",
+		RunID:       "run-rerun-1",
+		Kind:        "spec",
+		ContentPath: "/tmp/artifacts/run-rerun-1/spec.md",
+		SHA256:      "deadbeef",
+	}); err != nil {
+		t.Fatalf("SaveArtifact failed: %v", err)
+	}
+	art, err := s.GetArtifact(ctx, "art-lookup-1")
+	if err != nil {
+		t.Fatalf("GetArtifact failed: %v", err)
+	}
+	if art.RunID != "run-rerun-1" || art.ContentPath != "/tmp/artifacts/run-rerun-1/spec.md" {
+		t.Fatalf("unexpected artifact: %+v", art)
+	}
+
+	if _, err := s.ResetRunForRerun(ctx, "missing", 0); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing run reset, got %v", err)
+	}
+	updated, err := s.ResetRunForRerun(ctx, "run-rerun-1", 1)
+	if err != nil {
+		t.Fatalf("ResetRunForRerun failed: %v", err)
+	}
+	if updated.Status != "queued" || updated.CurrentStep != "spec" || updated.CurrentTier != 1 || updated.FinishedAt != nil {
+		t.Fatalf("unexpected reset run: %+v", updated)
+	}
+}

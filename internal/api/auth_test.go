@@ -47,12 +47,6 @@ func TestAuth_SeparatesOperatorAndHermesRoles(t *testing.T) {
 		}`,
 	})
 
-	// Register an operator-only queue pause route to verify RequireRole("operator") middleware directly.
-	srv.Handle("POST /api/v1/queue/pause", srv.RequireAuth(RequireRole(RoleOperator)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p, _ := ActorFromContext(r.Context())
-		writeJSON(w, http.StatusOK, map[string]any{"paused": true, "actor_id": p.ActorID})
-	}))))
-
 	// 1. Public health endpoint succeeds without credentials.
 	{
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)

@@ -140,6 +140,14 @@ func runServe(args []string, stderr io.Writer) error {
 		return fmt.Errorf("load config: %w", err)
 	}
 
+	lockPath := filepath.Join(filepath.Dir(*configPath), "factory.lock")
+	var lockfile *config.Lockfile
+	if lf, lfErr := config.LoadLock(lockPath); lfErr == nil {
+		lockfile = lf
+	} else if !errors.Is(lfErr, os.ErrNotExist) {
+		logger.Warn("failed to load factory.lock; continuing without lockfile view", "path", lockPath, "error", lfErr)
+	}
+
 	rawOperatorsJSON := os.Getenv("FACTORY_OPERATORS_JSON")
 	if _, err := api.ParseOperatorsJSON(rawOperatorsJSON); err != nil {
 		return fmt.Errorf("parse FACTORY_OPERATORS_JSON: %w", err)
@@ -273,6 +281,8 @@ func runServe(args []string, stderr io.Writer) error {
 
 	apiSrv := api.NewServer(api.ServerDeps{
 		Config:             cfg,
+		Lockfile:           lockfile,
+		ArtifactsDir:       artifactsDir,
 		Store:              st,
 		Scheduler:          scheduler,
 		Preemption:         preemptMonitor,

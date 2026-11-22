@@ -766,6 +766,51 @@ func (h *Host) Manifest(pluginName string) (Manifest, bool) {
 	return entry.manifest, true
 }
 
+// PluginInfo describes a registered plugin's manifest, lock metadata (if external), and runtime state.
+type PluginInfo struct {
+	Name     string               `json:"name"`
+	Builtin  bool                 `json:"builtin"`
+	Started  bool                 `json:"started"`
+	Manifest Manifest             `json:"manifest"`
+	Locked   *config.LockedPlugin `json:"locked,omitempty"`
+}
+
+// ListPlugins returns metadata for all registered plugins in deterministic registration order.
+func (h *Host) ListPlugins() []PluginInfo {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	out := make([]PluginInfo, 0, len(h.order))
+	for _, key := range h.order {
+		entry := h.plugins[key]
+		if entry == nil || strings.TrimSpace(entry.name) == "" {
+			continue
+		}
+		manifestCopy := entry.manifest
+		manifestCopy.Provides = slices.Clone(entry.manifest.Provides)
+		manifestCopy.Hooks = slices.Clone(entry.manifest.Hooks)
+		manifestCopy.Permissions.Network = slices.Clone(entry.manifest.Permissions.Network)
+		manifestCopy.Permissions.Secrets = slices.Clone(entry.manifest.Permissions.Secrets)
+
+		var lockedCopy *config.LockedPlugin
+		if entry.locked != nil {
+			cp := *entry.locked
+			cp.GrantedPermissions.Network = slices.Clone(entry.locked.GrantedPermissions.Network)
+			cp.GrantedPermissions.Secrets = slices.Clone(entry.locked.GrantedPermissions.Secrets)
+			lockedCopy = &cp
+		}
+
+		out = append(out, PluginInfo{
+			Name:     entry.name,
+			Builtin:  entry.locked == nil,
+			Started:  entry.started,
+			Manifest: manifestCopy,
+			Locked:   lockedCopy,
+		})
+	}
+	return out
+}
+
 // Health queries plugin.health across all registered plugins.
 func (h *Host) Health(ctx context.Context) map[string]HealthStatus {
 	h.mu.RLock()

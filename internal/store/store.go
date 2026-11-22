@@ -431,6 +431,41 @@ func (s *Store) UpdateRun(ctx context.Context, run Run) error {
 	return nil
 }
 
+// ResetRunForRerun resets a run to queued with the given startTier, clears finished_at,
+// sets current_step back to "spec", and returns the updated Run.
+func (s *Store) ResetRunForRerun(ctx context.Context, id string, startTier int) (*Run, error) {
+	if strings.TrimSpace(id) == "" {
+		return nil, errors.New("store: run id is required")
+	}
+	if startTier < 0 {
+		return nil, errors.New("store: start_tier must be >= 0")
+	}
+
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE runs SET
+			status = 'queued',
+			current_step = 'spec',
+			current_tier = ?,
+			updated_at = ?,
+			finished_at = NULL
+		WHERE id = ?`,
+		startTier,
+		formatTime(time.Now()),
+		id,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store: reset run for rerun: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("store: reset run rows affected: %w", err)
+	}
+	if affected == 0 {
+		return nil, fmt.Errorf("%w: %w", ErrNotFound, sql.ErrNoRows)
+	}
+	return s.GetRun(ctx, id)
+}
+
 // SaveStep inserts or updates a step checkpoint for a run.
 func (s *Store) SaveStep(ctx context.Context, step Step) error {
 	if step.ID == "" {
@@ -712,6 +747,41 @@ func (s *Store) ListArtifacts(ctx context.Context, runID string) ([]Artifact, er
 		return nil, fmt.Errorf("store: iterate artifacts: %w", err)
 	}
 	return artifacts, nil
+}
+
+// GetArtifact retrieves a single artifact by its unique ID.
+func (s *Store) GetArtifact(ctx context.Context, id string) (*Artifact, error) {
+	if strings.TrimSpace(id) == "" {
+		return nil, fmt.Errorf("%w: artifact id is empty", ErrNotFound)
+	}
+	var art Artifact
+	var stepIDNull sql.NullString
+	var createdAtStr string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, run_id, step_id, kind, content_path, sha256, metadata_json, created_at
+		FROM artifacts
+		WHERE id = ?`, id).Scan(
+		&art.ID,
+		&art.RunID,
+		&stepIDNull,
+		&art.Kind,
+		&art.ContentPath,
+		&art.SHA256,
+		&art.MetadataJSON,
+		&createdAtStr,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: %w", ErrNotFound, sql.ErrNoRows)
+		}
+		return nil, fmt.Errorf("store: get artifact: %w", err)
+	}
+	art.StepID = stepIDNull.String
+	art.CreatedAt, err = parseTime(createdAtStr)
+	if err != nil {
+		return nil, fmt.Errorf("store: parse artifact created_at: %w", err)
+	}
+	return &art, nil
 }
 
 // GetPollState retrieves persisted polling state for a source plugin.

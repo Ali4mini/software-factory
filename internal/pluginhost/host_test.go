@@ -529,6 +529,10 @@ func TestHost_RegisterTransportAndValidationErrors(t *testing.T) {
 	if got := host.PluginsWithCapability("gate"); !reflect.DeepEqual(got, []string{"container-plugin"}) {
 		t.Fatalf("PluginsWithCapability(gate) = %v, want [container-plugin]", got)
 	}
+	listed := host.ListPlugins()
+	if len(listed) != 1 || listed[0].Name != "container-plugin" || !listed[0].Builtin || !listed[0].Started || listed[0].Manifest.Version != "0.2.0" {
+		t.Fatalf("ListPlugins() = %+v", listed)
+	}
 	if err := host.EmitHook(ctx, "on_step_finished", map[string]any{"step": "verify"}); err != nil {
 		t.Fatalf("EmitHook error = %v", err)
 	}

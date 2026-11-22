@@ -89,6 +89,8 @@ func OperatorFromContext(ctx context.Context) (Operator, bool) {
 // ServerDeps configures the dependencies for the core HTTP API Server.
 type ServerDeps struct {
 	Config               *config.Config
+	Lockfile             *config.Lockfile
+	ArtifactsDir         string
 	Store                *store.Store
 	Scheduler            RunEnqueuer
 	Preemption           PreemptionStatusProvider
@@ -112,6 +114,8 @@ type ServerDeps struct {
 // hooks for Phase 1–4 extensions (SSE, capacity, retro, full control plane).
 type Server struct {
 	cfg                  *config.Config
+	lockfile             *config.Lockfile
+	artifactsDir         string
 	store                *store.Store
 	scheduler            RunEnqueuer
 	preemption           PreemptionStatusProvider
@@ -304,6 +308,8 @@ func NewServer(deps ServerDeps) *Server {
 
 	s := &Server{
 		cfg:                  deps.Config,
+		lockfile:             deps.Lockfile,
+		artifactsDir:         strings.TrimSpace(deps.ArtifactsDir),
 		store:                deps.Store,
 		scheduler:            deps.Scheduler,
 		preemption:           deps.Preemption,
@@ -349,6 +355,7 @@ func (s *Server) registerPhase4Routes() {
 	s.mux.Handle("GET /api/v1/me", s.RequireAuth(http.HandlerFunc(s.handleMe)))
 	s.mux.Handle("GET /api/v1/knobs", s.RequireAuth(http.HandlerFunc(s.handleListKnobs)))
 	s.mux.Handle("PATCH /api/v1/knobs/{key}", s.RequireAuth(RequireRole(RoleOperator)(http.HandlerFunc(s.handlePatchKnob))))
+	s.registerControlPlaneRoutes()
 	if s.auth != nil && s.auth.githubOAuthEnabled() {
 		s.mux.HandleFunc("GET /api/v1/auth/github/login", s.handleGitHubLogin)
 		s.mux.HandleFunc("GET /api/v1/auth/github/callback", s.handleGitHubCallback)

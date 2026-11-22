@@ -1483,7 +1483,7 @@ func (e *Engine) loadRunContext(ctx context.Context, runID string) (runContextDa
 					}
 				}
 			}
-		case "human_answer":
+		case "human_answer", "human_answered":
 			if ans, ok := payload["answer"].(string); ok && strings.TrimSpace(ans) != "" {
 				data.humanAnswers = append(data.humanAnswers, strings.TrimSpace(ans))
 			}

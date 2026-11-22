@@ -88,6 +88,9 @@ func (f *fakeScheduler) Enqueue(_ context.Context, runID string) error {
 	return nil
 }
 
+func (f *fakeScheduler) Pause(_ string)  {}
+func (f *fakeScheduler) Resume(_ string) {}
+
 func (f *fakeScheduler) ids() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
