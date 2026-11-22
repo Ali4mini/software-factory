@@ -77,6 +77,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		err = runPlugin(args[1:], stdout, stderr)
 	case "retro":
 		err = runRetro(args[1:], stdout, stderr)
+	case "bench":
+		err = runBench(args[1:], stdout, stderr)
 	case "stamp":
 		err = runStamp(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
@@ -109,6 +111,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  doctor   Verify GitHub bot/Hermes permissions, branch protection, and checkout isolation")
 	_, _ = fmt.Fprintln(w, "  plugin   Install, update, and test external plugins in factory.lock")
 	_, _ = fmt.Fprintln(w, "  retro    Trigger or inspect scheduled retrospective analysis and PRs")
+	_, _ = fmt.Fprintln(w, "  bench    Replay historical runs offline to benchmark candidate models per role")
 	_, _ = fmt.Fprintln(w, "  stamp    Generate a per-project factory.yaml, docker-compose.yml, and README")
 	_, _ = fmt.Fprintln(w, "  version  Print the factory binary version")
 }
