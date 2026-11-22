@@ -6,106 +6,133 @@ Friday by installing a plugin, without touching the core.
 
 ## Rules of the system
 
-1. **Plugins live in their own repos.** One plugin = one repo = one versioned
-   package. The core repo contains no plugins beyond reference examples.
-2. **Projects install plugins by config.** The project config lists plugins;
-   `factory.lock` pins exact versions. Installing, upgrading, or removing a
-   plugin is a config PR.
-3. **The core dogfoods the API.** Built-in behaviours (GitHub source, the
-   default agents, the retro agent) are implemented as plugins against the
-   same public API. If the API is painful, we find out first.
-4. **The API is small and versioned.** A manifest plus a handful of hooks.
-   Breaking changes bump the plugin-API major version; the host supports the
-   current and previous major so plugins are not forced to move in lockstep.
-5. **Plugins are sandboxed.** A plugin runs with declared permissions only
-   (see manifest), inside the run's sandbox or as a scoped service — never
-   with ambient access to host secrets.
+1. **Hybrid packaging & repo layout.**
+   - **First-party built-in plugins** (GitHub source/sink, default planner,
+     coder, reviewer, release, retro) live in `plugins/` inside this core repo
+     and compile as bundled **Go binaries** speaking the exact same public
+     JSON-RPC stdio API. This gives true API dogfooding without multi-repo
+     release churn in Phase 0.
+   - **External / third-party plugins** live in **their own separate repos**
+     (one repo per plugin) and execute as **Docker containers** (built from the
+     plugin repo's `Dockerfile` or pulled from an OCI registry), letting
+     plugins use any language (TypeScript, Python, Go, Rust, …) with zero
+     runtime bloat in the Go core container.
+2. **Projects install plugins by config.** `factory.yaml` lists plugins and
+   their config; `factory.lock` pins exact versions (git commit SHA / OCI image
+   digest). Installing, upgrading, or removing a plugin is a config PR.
+3. **The core dogfoods the API.** Built-in behaviours speak the same public
+   plugin protocol as external plugins. If the API is painful, we feel it
+   first.
+4. **Simple, strict API versioning (`api: ^1`).** The host enforces `api: ^1`
+   at load time and rejects incompatible plugins loudly before a run starts.
+   Dual-major compatibility (supporting N and N-1 simultaneously) is
+   deliberately deferred until an API v2 ever exists.
+5. **Sandboxed execution (never inside the project devcontainer).** External
+   plugins run in **their own scoped Docker containers** — never inside the
+   project's untrusted devcontainer and never with ambient access to host
+   secrets. Docker enforces declared `filesystem`, `secrets`, and `network`
+   permissions.
 
-## Plugin kinds
+## Plugin capabilities (multi-capability allowed)
 
-| Kind | Provides | Examples |
+A single plugin may declare **one or more** capabilities in `provides`, so one
+integration repo (e.g. GitHub, Linear, Telegram) can share a single API client,
+credential, and rate-limiter instead of splitting into multiple repos.
+
+| Capability | Provides | Examples |
 | --- | --- | --- |
-| `agent` | A crew role (planner, coder, reviewer, retro, custom) | open-code-review as reviewer; a research agent |
-| `tool` | A capability an agent can call during a step | a screenshot tester; a docs fetcher |
-| `gate` | A pass/fail check in the pipeline | a licence scanner; a coverage threshold |
-| `source` | Run triggers | GitHub issues (labels); **Linear** (future) |
+| `agent` | A crew role (planner, coder, reviewer, retro, custom) | `open-code-review` as reviewer; research agent |
+| `tool` | A capability an agent can call during a step | screenshot tester; docs fetcher; mesh delegation helper |
+| `gate` | A pass/fail check in the pipeline | licence scanner; coverage threshold |
+| `source` | Run triggers | GitHub issues (outbound ETag polling); **Linear** (future) |
 | `sink` | Notifications / outputs | PR comments; **internal chat** (future); Telegram |
-| `widget` | A dashboard panel in the control plane | cost per run; retro findings |
-
-A plugin declares one kind. Composition (a source + a sink together) is done
-by installing two plugins, not by multi-kind plugins.
+| `widget` | A declarative dashboard panel in the control plane | run metrics; retro findings |
 
 ## Manifest (draft schema)
 
 ```yaml
-# plugin.yaml — at the root of every plugin repo
+# plugin.yaml — at the root of every plugin repo (or built-in plugin dir)
 name: open-code-review
 version: 1.4.0
-kind: agent
-api: ^1            # plugin API major this plugin targets
+api: ^1                      # strict plugin API major check at load time
 provides:
-  role: reviewer   # for kind: agent
-entrypoint: ./dist/index.js   # or a container image reference
+  - kind: agent
+    role: reviewer
+  - kind: sink               # multi-capability example (optional)
+runtime:
+  type: container            # builtin-stdio | container
+  image: ghcr.io/agency/plugin-open-code-review:1.4.0  # or Dockerfile build ref
+  protocol: jsonrpc-stdio    # jsonrpc-stdio | http | mcp
 permissions:
-  network: [api.github.com]   # hosts it may reach, [] = none
-  secrets: [REVIEW_API_KEY]   # named secrets, injected scoped — never ambient
-  filesystem: run-workspace   # none | run-workspace | project-read
-config:                       # keys the project config may set for this plugin
+  network: [api.github.com]  # hosts it may reach, [] = --network=none
+  secrets: [REVIEW_API_KEY]  # named secrets injected scoped — never ambient
+  filesystem: run-workspace  # none | run-workspace-ro | run-workspace-rw
+config:                      # schema validated before a run starts
   mode: { type: string, enum: [delegation, api], default: delegation }
   max_comments: { type: int, default: 20 }
 hooks: [on_run_started, on_step_finished, on_pr_opened]
 ```
 
 Field notes:
-- `permissions` are enforced by the host, not trusted. A plugin that asks for
-  more than the project granted fails to load, loudly.
-- `config` is a schema; the project config supplies values, the host
-  validates before the run starts.
+- `permissions` are enforced by the host via Docker container flags, not
+  trusted. A plugin requesting permissions not granted by `factory.yaml` fails
+  to load, loudly.
+- `config` is validated against the project's `factory.yaml` before the run
+  starts.
 - `hooks` is a subset of the lifecycle hooks below — a plugin only receives
-  the hooks it declares.
+  hooks it declares.
 
-## Lifecycle hooks (v1 set — keep it this small)
+## Lifecycle hooks (v1 set — keep it small)
 
 | Hook | When | Typical use |
 | --- | --- | --- |
 | `on_run_queued` | A trigger created a run | sources enriching the task |
 | `on_run_started` | Sandbox is up, run begins | setup, context loading |
-| `on_step_finished` | A pipeline step completed | tools/gates reacting to artifacts |
-| `on_pr_opened` | The draft PR exists | sinks notifying; widgets recording |
-| `on_run_finished` | Run ended (any outcome) | metrics, cleanup, retro input |
+| `on_step_finished` | A pipeline step completed | gates/sinks reacting to artifacts |
+| `on_pr_opened` | The PR exists | sinks notifying; widgets recording |
+| `on_run_finished` | Run ended (merged, held for human, failed) | metrics, cleanup, retro input |
 
-Agents are not hooks: an `agent` plugin is *invoked* by the state machine for
-its step and returns artifacts + a status. Hooks are for observers and
-reactors. This distinction is what keeps the API small.
+Agents are not hooks: an `agent` capability is *invoked* by the state machine
+for its step and returns artifacts + status. Hooks are for observers and
+reactors.
 
 ## Plugin contract for agents
 
-Input: run context (spec, workspace path, prior artifacts, model assignment,
-budget). Output: artifacts written to the workspace, a status
-(`done | needs-human | failed`), and a short structured summary. The host —
-not the plugin — enforces time/token budgets and the fix-loop limits.
+Input: run context (spec, workspace path, prior artifacts, model/harness
+assignment, budget). Output: artifacts written to the workspace, a status
+(`done | waiting-human | needs-human | failed`), and a structured summary
+(including optional risk flags). The host — not the plugin — enforces
+time/retry budgets, step checkpoints, and fix-loop limits.
 
-## Versioning & compatibility
+## Plugin contract for `tool` capabilities (dual exposure)
 
-- Plugins use semver. The lockfile pins exact versions; upgrades are PRs.
-- The host rejects a plugin whose `api` range it cannot satisfy, at load
-  time, with a clear error — never mid-run.
-- The core publishes a compatibility table (core version × API majors
-  supported) with each release.
+Because agent harnesses (Claude Code, Codex, OpenCode, Pi) vary in how they
+invoke tools, `tool` plugins use **dual exposure**:
 
-## Writing a plugin (minimum viable)
+1. **MCP (Model Context Protocol) — primary contract:** The plugin host exposes
+   enabled `tool` plugins as MCP servers and each harness adapter automatically
+   wires them into the harness's MCP config for that run.
+2. **Sandbox CLI bridge — universal fallback:** The host also mounts a thin
+   auto-generated CLI shim (`factory-tool <name> ...`) inside the devcontainer
+   that proxies calls to the tool plugin container, so shell-only workflows and
+   scripts can invoke any tool plugin identically.
 
-1. Repo with `plugin.yaml`, an entrypoint that speaks the host protocol
-   (JSON over stdio for in-sandbox plugins; HTTP for service plugins).
-2. A README stating kind, permissions, and config keys.
-3. A smoke test the host can run (`factory plugin test <repo>`) that loads
-   the plugin against a fixture run.
+## Writing an external plugin (minimum viable)
+
+1. Separate git repo with `plugin.yaml`, a `Dockerfile`, and an entrypoint
+   speaking the declared host protocol (`jsonrpc-stdio`, `http`, or `mcp`).
+2. A README stating capabilities, permissions, and config keys.
+3. A smoke test runnable via `factory plugin test <repo>` against a fixture
+   run.
 
 ## Planned plugins (backlog, not built)
 
-- `source: linear` — Linear issues as triggers (bigger-team readiness, R6).
-- `sink: internal-chat` — run notifications and approvals in a team chat (R6).
-- `agent: open-code-review` — Alibaba's reviewer, delegation mode first
-  (rides existing agent subscriptions), API mode if volume earns it.
-- `source: hermes-delegation` — optional hand-off of isolated/long tasks to
-  the NATS mesh (P1: optional, never required).
+- `linear` (`provides: [source, sink]`) — Linear issues as triggers and status
+  updates (bigger-team readiness, R6).
+- `internal-chat` (`provides: [source, sink]`) — run notifications and human
+  gate approvals in team chat / Telegram (R6).
+- `open-code-review` (`provides: [agent]`) — Alibaba's reviewer, delegation
+  mode first (riding existing agent subscriptions), API mode if volume earns
+  it.
+- `hermes-delegation` (`provides: [tool, agent]`) — optional delegation of
+  isolated/long tasks to the NATS/Hermes mesh (P1: optional, never required).

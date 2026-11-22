@@ -2,80 +2,92 @@
 
 ## The crew menu
 
-The full menu of agent roles. A project enables the subset it needs in its
-config; roles are plugins ([06](06-plugin-system.md)), so a project can also
-bring its own.
+The full menu of agent roles. A project enables and configures the subset it
+needs in `factory.yaml`; roles are plugins ([06](06-plugin-system.md)), so a
+project can swap implementations or bring its own.
 
 | Role | Job | Default |
 | --- | --- | --- |
-| Triage + planner (merged) | Reads the issue, asks for / writes the spec, splits work | **On** |
-| Coding agent | Implements inside the sandbox, with the test loop built in | **On** |
-| Release agent | Opens the draft PR, posts evidence, links the issue | **On** |
-| Reviewer | Independent code review of the diff (e.g. open-code-review in delegation mode) | Plug-in, per project |
-| Security | Deeper security pass | Plug-in, rarely — checks stay automatic |
+| Triage + planner (merged) | Reads the issue, asks clarifying questions (`waiting-human`) or splits oversized work into linked child issues, writes the spec | **On** |
+| Coding agent | Implements inside the sandbox in a bounded verify fix loop | **On** |
+| Reviewer | Independent agentic code review of the diff (e.g. built-in reviewer or `open-code-review` plugin); gates auto-merge | **On** |
+| Release agent | Opens the PR linked to the issue, posts evidence, evaluates `risk_policy` — auto-merges non-risky PRs once checks + review pass, holds risky PRs for human merge | **On** |
+| Security | Deeper security pass | Plug-in, rarely — fast security checks stay in verify |
 | Research | Background investigation tasks | Plug-in |
-| **Retro agent** | Watches past runs, finds recurring problems, improves the factory itself | **On** (see below) |
+| **Retro agent** | Watches past runs, finds recurring problems, improves the project's factory config/harness | **On** (off hot path) |
 
 ## The slim default (why)
 
-An eight-agent chain costs latency: every handoff waits on the previous
-agent. Our projects are small with few failing parts, so the default crew is
-three agents (planner, coder, release) plus the retro agent running off the
-hot path. Rough expectations from the design discussion: ~20–40 minutes per
-task on the slim crew versus ~60–120 minutes on a full chain. Optional agents
-are added per project only when a real need shows up.
+An eight-agent chain costs too much latency for small projects. Our default
+hot-path crew is **four steps** (`planner → coder → reviewer → release`) plus
+the retro agent off the hot path. Independent agentic review is on by default
+because non-risky PRs auto-merge after passing deterministic verify checks and
+agentic review; heavy security or research agents remain optional plug-ins
+added only when a project earns them.
 
 ## Handoffs
 
-Agents do not chat freely. Each step consumes the previous step's artifacts
-(spec file, diff, verify output) from the run's workspace and the event log.
-That keeps runs reproducible, makes the retro agent's analysis possible, and
-keeps latency predictable.
+Agents do not chat freely. Each step consumes the previous step's persisted
+artifacts (spec file, diff, verify output, review findings) from the run's
+workspace and SQLite event log. Because steps are checkpointed, a preempted run
+resumes from its last completed step without redoing earlier work, and every
+artifact remains reproducible for retro analysis and benchmarking.
 
 ## The retro agent
 
 The factory's self-improvement loop, modeled on Matt Pocock's `/retro` skill.
 
-- **Inputs:** the event log and run artifacts — failures, retry counts, gate
-  results, review comments, human merge/reject decisions, time per step.
+- **Inputs:** the SQLite event log and run artifacts — failures, retry counts,
+  verify output, review findings, auto-merge vs. human-merge/reject/revert
+  outcomes, time per step.
 - **Job:** cluster recurring problems ("the coding agent keeps breaking the
-  migration tests on Android projects", "the lint gate is misconfigured in
-  the factory template") and distinguish *agent* issues from *factory*
-  issues.
-- **Outputs:**
-  - A fix needs code/config → open a **PR against the factory's own config or
-    the core repo**, through the same gates as any run, human merge only.
-  - It is unsure, or the fix is a judgement call → open an **issue** with the
-    evidence instead.
+  migration tests on Android projects", "the lint gate is misconfigured") and
+  distinguish *agent/project* issues from *shared core* issues.
+- **Outputs (preserving per-project credential isolation):**
+  - Fix belongs in this project's factory config, rules, verify scripts, or
+    templates → open a **PR against this project's own repo**.
+  - Fix belongs in the shared core repo, or retro is unsure / it is a judgement
+    call → file an **issue** (on the core repo for shared bugs, where the core
+    repo's own factory can fix it; on the project repo for local judgment
+    calls).
 - **Guardrails:**
-  - Cap on improvement PRs per week (config; start low, e.g. 3).
-  - Never merges its own PRs; never bypasses gates.
-  - One-off failures are ignored — it acts on patterns (≥ N occurrences,
-    threshold in config).
-- **Cadence:** scheduled (nightly scan, weekly PR batch) — it is never on a
-  task's critical path.
+  - Factory config and harness files (`factory.yaml`, `factory.lock`,
+    `.devcontainer/**`, verify scripts) are classified as **risky by default**,
+    so retro PRs always require human review & merge and never auto-merge.
+  - Cap on improvement PRs per week (configurable in `factory.yaml`; start low,
+    e.g. 3).
+  - One-off failures are ignored — acts on patterns (≥ N occurrences,
+    configurable).
+- **Triggers:** configurable schedule (e.g. nightly scan, weekly PR batch)
+  **plus** manual on-demand trigger from CLI or dashboard
+  (`factory retro run`). Never on a task's critical path.
 
-## Model policy
+## Model policy & empirical benchmarking
 
-- **Cheap model first.** Most coding runs start on a fast, cheap model behind
-  a strong verify command.
-- **Bounded fix loop.** Max **2** failed verify rounds on the cheap model,
-  then escalate to a frontier model, then to a human. (Stripe's Minions stop
-  after 2 failed CI rounds too — see [09](09-research-notes.md).)
-- **Reviewer ≥ coder.** The reviewing model is never weaker than the model
-  that wrote the code.
-- **Per-role assignment in config.** Planner / coder / reviewer / retro each
-  name their model in the project config; changing models is a config PR.
-- **Why this is safe:** the verify command and the human merge gate catch
-  what the cheap model misses. Research snapshot (2026-11-22, see
-  [09](09-research-notes.md)): on short verified patch tasks a top cheap
-  model scored ≈96% at ~$0.10/task vs ≈97% at ~$1.29 for a frontier model;
-  on long multi-step agentic work the gap widens — hence escalation, not
-  cheap-only.
+- **Per-role assignment in config:** Planner, coder, reviewer, and retro each
+  declare their harness and model(s) freely in `factory.yaml`. There is **no
+  rigid `reviewer ≥ coder` hierarchy check** in the core.
+- **Phase 0/1 (OAuth subscriptions first):** Starts with Claude Code / Codex
+  CLI on existing flat-rate OAuth subscriptions, escalating across CLI
+  `--model` tiers (e.g. Sonnet → Opus or mini → full) inside the same bounded
+  loop.
+- **API-backed cheap-first (added later):** Once API-backed adapters
+  (OpenCode / Pi / direct API) are added, coding runs can start on a fast,
+  cheap model behind strong verify checks and escalate to frontier models only
+  when needed (see snapshot in [09](09-research-notes.md)).
+- **Bounded fix loop:** Configurable in `factory.yaml`, defaulting to max **2**
+  failed verify/review rounds per model tier, then escalate to the next tier,
+  then escalate to a human.
+- **Empirical per-agent model benchmarking (planned):** Rather than guessing or
+  hardcoding vendor rankings, we plan to add a benchmarking capability that
+  replays and evaluates candidate models **per agent role** against our own
+  historical runs and PRs (using role-specific benchmarks for planner, coder,
+  reviewer, and retro).
 
 ## Harness policy
 
 Any harness that implements the adapter interface can drive any role
-(Claude Code, Codex, OpenCode, Pi today). The factory defines steps and
-gates; the harness is an execution detail. Switching harness per role is a
-config change, and the retro agent's data is what tells us if a switch helped.
+(Claude Code, Codex, OpenCode, Pi). The factory defines steps, verify checks,
+review gates, and risk rules; the harness is an execution detail. Switching
+harness or model per role is a config PR, and retro + benchmark data tells us
+whether the change helped.

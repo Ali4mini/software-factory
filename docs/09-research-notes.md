@@ -70,7 +70,8 @@ model — so it is a feature reference, not a candidate.
   ≈96.4% success at ~$0.10/task vs a frontier model (Opus class) ≈97% at
   ~$1.29/task. At that gap, cheap-first is obvious.
 - Multi-step agentic work: the gap opens (LiveBench agentic ≈55 cheap vs
-  ≈65 frontier). Hence the escalation ladder (D3) rather than cheap-only.
+  ≈65 frontier). Hence the escalation ladder (D13, formerly D3) rather than
+  cheap-only.
 - General lesson: for unattended work, **harness quality matters more than
   model size** — a mediocre model in a tight verify loop beats a great model
   in a loose one.
