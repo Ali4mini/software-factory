@@ -65,16 +65,18 @@ type VerifyConfig struct {
 	Custom []VerifyCustomCheck `yaml:"custom,omitempty" json:"custom,omitempty"`
 }
 
-// ModelTier defines a model tier and optional per-tier harness override.
+// ModelTier defines a model tier, optional per-tier harness override, and optional reasoning effort.
 type ModelTier struct {
-	Model   string `yaml:"model" json:"model"`
-	Harness string `yaml:"harness,omitempty" json:"harness,omitempty"`
+	Model           string `yaml:"model" json:"model"`
+	Harness         string `yaml:"harness,omitempty" json:"harness,omitempty"`
+	ReasoningEffort string `yaml:"reasoning_effort,omitempty" json:"reasoning_effort,omitempty"`
 }
 
-// RoleConfig defines plugin, harness, model tiers, and release options for a crew role.
+// RoleConfig defines plugin, harness, model tiers, extra harness CLI args, and release options for a crew role.
 type RoleConfig struct {
 	Plugin      string      `yaml:"plugin" json:"plugin"`
 	Harness     string      `yaml:"harness,omitempty" json:"harness,omitempty"`
+	HarnessArgs []string    `yaml:"harness_args,omitempty" json:"harness_args,omitempty"`
 	Tiers       []ModelTier `yaml:"tiers,omitempty" json:"tiers,omitempty"`
 	AutoMerge   bool        `yaml:"auto_merge,omitempty" json:"auto_merge,omitempty"`
 	MergeMethod string      `yaml:"merge_method,omitempty" json:"merge_method,omitempty"`
@@ -100,15 +102,17 @@ type RiskPolicy struct {
 
 // RetroConfig defines scheduled retrospective agent settings.
 type RetroConfig struct {
-	Enabled        bool   `yaml:"enabled" json:"enabled"`
-	Plugin         string `yaml:"plugin" json:"plugin"`
-	Harness        string `yaml:"harness" json:"harness"`
-	Model          string `yaml:"model" json:"model"`
-	ScanCron       string `yaml:"scan_cron" json:"scan_cron"`
-	PRCron         string `yaml:"pr_cron" json:"pr_cron"`
-	MaxPRsPerWeek  int    `yaml:"max_prs_per_week" json:"max_prs_per_week"`
-	MinOccurrences int    `yaml:"min_occurrences" json:"min_occurrences"`
-	CoreRepo       string `yaml:"core_repo" json:"core_repo"`
+	Enabled         bool     `yaml:"enabled" json:"enabled"`
+	Plugin          string   `yaml:"plugin" json:"plugin"`
+	Harness         string   `yaml:"harness" json:"harness"`
+	Model           string   `yaml:"model" json:"model"`
+	ReasoningEffort string   `yaml:"reasoning_effort,omitempty" json:"reasoning_effort,omitempty"`
+	HarnessArgs     []string `yaml:"harness_args,omitempty" json:"harness_args,omitempty"`
+	ScanCron        string   `yaml:"scan_cron" json:"scan_cron"`
+	PRCron          string   `yaml:"pr_cron" json:"pr_cron"`
+	MaxPRsPerWeek   int      `yaml:"max_prs_per_week" json:"max_prs_per_week"`
+	MinOccurrences  int      `yaml:"min_occurrences" json:"min_occurrences"`
+	CoreRepo        string   `yaml:"core_repo" json:"core_repo"`
 }
 
 // PreemptionConfig defines host resource and CI preemption thresholds.
@@ -312,6 +316,9 @@ func (c *Config) Validate() error {
 			if h := strings.TrimSpace(tier.Harness); h != "" && !isValidHarness(h) {
 				return fmt.Errorf("crew.%s.tiers[%d].harness must be one of claude-code|codex|opencode|pi|antigravity|cursor, got %q", role.name, i, tier.Harness)
 			}
+			if e := strings.TrimSpace(tier.ReasoningEffort); e != "" && !isValidReasoningEffort(e) {
+				return fmt.Errorf("crew.%s.tiers[%d].reasoning_effort must be one of low|medium|high, got %q", role.name, i, tier.ReasoningEffort)
+			}
 		}
 	}
 
@@ -337,6 +344,9 @@ func (c *Config) Validate() error {
 		}
 		if h := strings.TrimSpace(c.Retro.Harness); h != "" && !isValidHarness(h) {
 			return fmt.Errorf("retro.harness must be one of claude-code|codex|opencode|pi|antigravity|cursor, got %q", c.Retro.Harness)
+		}
+		if e := strings.TrimSpace(c.Retro.ReasoningEffort); e != "" && !isValidReasoningEffort(e) {
+			return fmt.Errorf("retro.reasoning_effort must be one of low|medium|high, got %q", c.Retro.ReasoningEffort)
 		}
 		if c.Retro.MaxPRsPerWeek < 0 {
 			return fmt.Errorf("retro.max_prs_per_week must be >= 0, got %d", c.Retro.MaxPRsPerWeek)
@@ -543,6 +553,15 @@ func isAPIv1Compatible(api string) bool {
 func isValidHarness(h string) bool {
 	switch strings.TrimSpace(h) {
 	case "claude-code", "codex", "opencode", "pi", "antigravity", "cursor":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidReasoningEffort(e string) bool {
+	switch strings.TrimSpace(e) {
+	case "low", "medium", "high":
 		return true
 	default:
 		return false

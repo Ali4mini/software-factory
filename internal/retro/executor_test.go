@@ -1387,4 +1387,56 @@ func TestExecutor_PluginClassifierForwardsCommandSpecEnv(t *testing.T) {
 	}
 }
 
+func TestExecutor_ForwardsReasoningEffortAndHarnessArgs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+
+	st := openRetroTestStore(t)
+	seedRecurringFailureCluster(t, st, "effortargs", 701, "effort and args forwarding", 3, now.Add(-2*time.Hour))
+
+	cfg := testRetroConfig()
+	cfg.Retro.Harness = "codex"
+	cfg.Retro.Model = "sol-6.2"
+	cfg.Retro.ReasoningEffort = "high"
+	cfg.Retro.HarnessArgs = []string{"--no-daemon"}
+
+	sb := &mockSandboxBackend{
+		rootDir: t.TempDir(),
+		execRes: sandbox.ExecResult{ExitCode: 0, Stdout: `{"proposals":[]}`},
+	}
+	executor := retro.NewExecutor(retro.ExecutorDeps{
+		Store:     st,
+		Config:    cfg,
+		Host:      &mockPluginCaller{preparePrompt: "analyze"},
+		Sandbox:   sb,
+		Harnesses: harness.NewDefaultRegistry(),
+		Repo:      &mockRepoActions{},
+	})
+
+	if _, err := executor.RunRetro(ctx, "alireza", "scan"); err != nil {
+		t.Fatalf("RunRetro(scan) error = %v", err)
+	}
+	if len(sb.requests) != 1 {
+		t.Fatalf("expected 1 RunInSandbox request, got %d", len(sb.requests))
+	}
+	cmd := sb.requests[0].Command
+	hasEffort := false
+	hasNoDaemon := false
+	for _, arg := range cmd {
+		if arg == "model_reasoning_effort=high" {
+			hasEffort = true
+		}
+		if arg == "--no-daemon" {
+			hasNoDaemon = true
+		}
+	}
+	if !hasEffort {
+		t.Fatalf("expected model_reasoning_effort=high in retro codex command, got %v", cmd)
+	}
+	if !hasNoDaemon {
+		t.Fatalf("expected --no-daemon in retro codex command, got %v", cmd)
+	}
+}
+
 

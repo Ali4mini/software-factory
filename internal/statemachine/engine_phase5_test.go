@@ -579,3 +579,143 @@ func TestEngine_WiresMCPBridgeAndLLMProxyLifecycleAcrossSteps(t *testing.T) {
 	}
 }
 
+func TestEngine_EscalatesSameModelByReasoningEffortAndPassesHarnessArgs(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	cfg := testConfig()
+	cfg.Crew.MaxRoundsPerTier = 1
+	cfg.Crew.Planner.Harness = "codex"
+	cfg.Crew.Planner.HarnessArgs = []string{"--no-daemon"}
+	cfg.Crew.Planner.Tiers = []config.ModelTier{
+		{Model: "sol-6.2", ReasoningEffort: "low"},
+		{Model: "sol-6.2", ReasoningEffort: "high"},
+	}
+	cfg.Crew.Coder.Harness = "codex"
+	cfg.Crew.Coder.HarnessArgs = []string{"--no-daemon"}
+	cfg.Crew.Coder.Tiers = []config.ModelTier{
+		{Model: "sol-6.2", ReasoningEffort: "low"},
+		{Model: "sol-6.2", ReasoningEffort: "high"},
+	}
+	cfg.Crew.Reviewer.Harness = "codex"
+	cfg.Crew.Reviewer.HarnessArgs = []string{"--no-daemon"}
+	cfg.Crew.Reviewer.Tiers = []config.ModelTier{
+		{Model: "sol-6.2", ReasoningEffort: "low"},
+		{Model: "sol-6.2", ReasoningEffort: "high"},
+	}
+
+	var sandboxCommands [][]string
+
+	sb := &fakeSandboxRunner{
+		wsBase: t.TempDir(),
+		onRunInSandbox: func(_ context.Context, req sandbox.ExecRequest, _ int) (sandbox.ExecResult, error) {
+			sandboxCommands = append(sandboxCommands, slices.Clone(req.Command))
+			return sandbox.ExecResult{
+				ExitCode: 0,
+				Stdout:   `{"type":"item.completed","item":{"type":"agent_message","text":"done"}}`,
+			}, nil
+		},
+		onRunVerify: func(_ context.Context, _, _ string, verify config.VerifyConfig, callIndex int) (sandbox.VerifyReport, error) {
+			if callIndex == 1 {
+				return sandbox.VerifyReport{
+					Passed:      false,
+					FailedCheck: "test",
+					Checks: []sandbox.CheckResult{
+						{Name: "test", Command: verify.Test, Passed: false, ExitCode: 1, Output: "tier 0 failure"},
+					},
+				}, nil
+			}
+			return sandbox.VerifyReport{
+				Passed: true,
+				Checks: []sandbox.CheckResult{
+					{Name: "test", Command: verify.Test, Passed: true, ExitCode: 0, Output: "PASS"},
+					{Name: "lint", Command: verify.Lint, Passed: true, ExitCode: 0, Output: "clean"},
+				},
+			}, nil
+		},
+	}
+
+	plugins := &fakePluginCaller{
+		handler: func(pluginName, method string, params map[string]any) (any, error) {
+			switch pluginName {
+			case "planner":
+				if params["mode"] == "prepare" {
+					return pluginhost.AgentRunResult{Status: "done", Prompt: "plan prompt"}, nil
+				}
+				return pluginhost.AgentRunResult{Status: "done", Summary: "spec ready", SpecMarkdown: "# Spec"}, nil
+			case "coder":
+				if params["mode"] == "prepare" {
+					return pluginhost.AgentRunResult{Status: "done", Prompt: "code prompt"}, nil
+				}
+				return pluginhost.AgentRunResult{Status: "done", Summary: "coded"}, nil
+			case "reviewer":
+				if params["mode"] == "prepare" {
+					return pluginhost.AgentRunResult{Status: "done", Prompt: "review prompt"}, nil
+				}
+				return pluginhost.AgentRunResult{Status: "done", Summary: "LGTM"}, nil
+			case "release":
+				return pluginhost.AgentRunResult{Status: "done", PRTitle: "Fix issue", PRBody: "Closes #88"}, nil
+			case "github":
+				switch method {
+				case MethodGitHubOpenPR:
+					return OpenPRResult{PRNumber: 88, URL: "https://github.com/acme/demo/pull/88"}, nil
+				case MethodGitHubMergePR:
+					return MergePRResult{Merged: true, SHA: "cafebabe"}, nil
+				}
+			}
+			return nil, fmt.Errorf("unexpected call %s.%s", pluginName, method)
+		},
+	}
+
+	seedRun(t, st, store.Run{
+		ID:          "run-effort-escalate",
+		IssueNumber: 88,
+		IssueTitle:  "Effort-based tier escalation",
+		IssueURL:    "https://github.com/acme/demo/issues/88",
+		Branch:      "factory/issue-88",
+		Status:      "queued",
+	})
+
+	eng := NewEngine(EngineDeps{
+		Config:    cfg,
+		Store:     st,
+		Plugins:   plugins,
+		Sandbox:   sb,
+		Harnesses: harness.NewDefaultRegistry(),
+	})
+
+	if err := eng.ExecuteRun(ctx, "run-effort-escalate"); err != nil {
+		t.Fatalf("ExecuteRun() error = %v", err)
+	}
+
+	// Expected sandbox calls:
+	// 0: planner (tier 0 -> low)
+	// 1: coder tier 0 (low) -> fails verify
+	// 2: coder tier 1 (high) -> passes verify
+	// 3: reviewer tier 1 (high) -> LGTM
+	if len(sandboxCommands) != 4 {
+		t.Fatalf("expected 4 sandbox harness commands, got %d: %v", len(sandboxCommands), sandboxCommands)
+	}
+
+	for i, cmd := range sandboxCommands {
+		if !slices.Contains(cmd, "--no-daemon") {
+			t.Errorf("sandboxCommands[%d] missing --no-daemon: %v", i, cmd)
+		}
+		if !slices.Contains(cmd, "sol-6.2") {
+			t.Errorf("sandboxCommands[%d] missing sol-6.2: %v", i, cmd)
+		}
+	}
+
+	if !slices.Contains(sandboxCommands[0], "model_reasoning_effort=low") {
+		t.Errorf("planner command expected model_reasoning_effort=low, got %v", sandboxCommands[0])
+	}
+	if !slices.Contains(sandboxCommands[1], "model_reasoning_effort=low") {
+		t.Errorf("coder tier 0 command expected model_reasoning_effort=low, got %v", sandboxCommands[1])
+	}
+	if !slices.Contains(sandboxCommands[2], "model_reasoning_effort=high") {
+		t.Errorf("coder tier 1 command expected model_reasoning_effort=high, got %v", sandboxCommands[2])
+	}
+	if !slices.Contains(sandboxCommands[3], "model_reasoning_effort=high") {
+		t.Errorf("reviewer tier 1 command expected model_reasoning_effort=high, got %v", sandboxCommands[3])
+	}
+}
+

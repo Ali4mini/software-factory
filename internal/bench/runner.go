@@ -29,8 +29,9 @@ const defaultLastRuns = 20
 
 // Candidate identifies a (harness, model) pair to benchmark.
 type Candidate struct {
-	Harness string `json:"harness"`
-	Model   string `json:"model"`
+	Harness         string `json:"harness"`
+	Model           string `json:"model"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 // String returns the canonical "harness:model" representation.
@@ -255,13 +256,16 @@ func (e *SandboxReplayExecutor) Replay(ctx context.Context, req ReplayRequest) (
 	if e.Config != nil && strings.TrimSpace(e.Config.Sandbox.WorkDir) != "" {
 		workDir = strings.TrimSpace(e.Config.Sandbox.WorkDir)
 	}
+	harnessArgs := resolveBenchHarnessArgs(e.Config, req.Role, req.Candidate.Harness)
 	inv := harness.Invocation{
-		PromptFile: filepath.ToSlash(filepath.Join(workDir, promptRel)),
-		Prompt:     promptText,
-		Model:      req.Candidate.Model,
-		WorkDir:    workDir,
-		MaxTurns:   10,
-		Env:        harness.WithProcessCursorAPIKey(nil),
+		PromptFile:      filepath.ToSlash(filepath.Join(workDir, promptRel)),
+		Prompt:          promptText,
+		Model:           req.Candidate.Model,
+		ReasoningEffort: req.Candidate.ReasoningEffort,
+		HarnessArgs:     harnessArgs,
+		WorkDir:         workDir,
+		MaxTurns:        10,
+		Env:             harness.WithProcessCursorAPIKey(nil),
 	}
 
 	var cmd []string
@@ -821,6 +825,38 @@ func parseRetroOutput(output string, _ store.Run) (actionable, total, violations
 		return 1, 1, 0
 	}
 	return 0, 1, 0
+}
+
+func resolveBenchHarnessArgs(cfg *config.Config, role, candidateHarness string) []string {
+	if cfg == nil {
+		return nil
+	}
+	var roleHarness string
+	var args []string
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "planner":
+		roleHarness = cfg.Crew.Planner.Harness
+		args = cfg.Crew.Planner.HarnessArgs
+	case "coder":
+		roleHarness = cfg.Crew.Coder.Harness
+		args = cfg.Crew.Coder.HarnessArgs
+	case "reviewer":
+		roleHarness = cfg.Crew.Reviewer.Harness
+		args = cfg.Crew.Reviewer.HarnessArgs
+	case "retro":
+		roleHarness = cfg.Retro.Harness
+		args = cfg.Retro.HarnessArgs
+	default:
+		return nil
+	}
+	roleHarness = strings.TrimSpace(roleHarness)
+	if roleHarness == "" {
+		roleHarness = "claude-code"
+	}
+	if !strings.EqualFold(roleHarness, strings.TrimSpace(candidateHarness)) {
+		return nil
+	}
+	return args
 }
 
 func newBenchRunID() string {

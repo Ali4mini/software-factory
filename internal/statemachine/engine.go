@@ -490,7 +490,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		}
 
 		plannerPlugin := resolvePluginName(e.cfg.Crew.Planner.Plugin, "planner")
-		plannerHarness, plannerModel := resolveRoleTier(e.cfg.Crew.Planner, 0)
+		plannerHarness, plannerModel, plannerEffort := resolveRoleTier(e.cfg.Crew.Planner, 0)
 		specStep := store.Step{
 			ID:        newID("step"),
 			RunID:     run.ID,
@@ -520,7 +520,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			Harness:      plannerHarness,
 			Model:        plannerModel,
 			Round:        1,
-		}, agentRT)
+		}, plannerEffort, e.cfg.Crew.Planner.HarnessArgs, agentRT)
 		if err != nil {
 			if ctx.Err() != nil {
 				return e.handleInterrupted(ctx, run, activeStep, cleanup)
@@ -736,19 +736,23 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 
 		priorFailure := ""
 		for tierIndex := startTier; tierIndex < len(tiers); tierIndex++ {
-			coderHarness, coderModel := resolveRoleTier(e.cfg.Crew.Coder, tierIndex)
-			revHarness, revModel := resolveRoleTier(e.cfg.Crew.Reviewer, tierIndex)
+			coderHarness, coderModel, coderEffort := resolveRoleTier(e.cfg.Crew.Coder, tierIndex)
+			revHarness, revModel, revEffort := resolveRoleTier(e.cfg.Crew.Reviewer, tierIndex)
 
 			if tierIndex != run.CurrentTier {
 				run.CurrentTier = tierIndex
 				if err := e.persistRun(ctx, run, activeStep, cleanup, fmt.Sprintf("persist tier escalation %d", tierIndex)); err != nil {
 					return err
 				}
-				e.appendEvent(ctx, run.ID, "", "tier_escalated", "system", "engine", map[string]any{
+				escalationPayload := map[string]any{
 					"tier_index": tierIndex,
 					"harness":    coderHarness,
 					"model":      coderModel,
-				})
+				}
+				if coderEffort != "" {
+					escalationPayload["reasoning_effort"] = coderEffort
+				}
+				e.appendEvent(ctx, run.ID, "", "tier_escalated", "system", "engine", escalationPayload)
 			}
 
 			startRound := 1
@@ -818,7 +822,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						Harness:      coderHarness,
 						Model:        coderModel,
 						Round:        round,
-					}, agentRT)
+					}, coderEffort, e.cfg.Crew.Coder.HarnessArgs, agentRT)
 					if err != nil {
 						if ctx.Err() != nil {
 							return e.handleInterrupted(ctx, run, activeStep, cleanup)
@@ -1070,7 +1074,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 					Harness:       revHarness,
 					Model:         revModel,
 					Round:         round,
-				}, agentRT)
+				}, revEffort, e.cfg.Crew.Reviewer.HarnessArgs, agentRT)
 				if err != nil {
 					if ctx.Err() != nil {
 						return e.handleInterrupted(ctx, run, activeStep, cleanup)
@@ -1454,6 +1458,8 @@ func (e *Engine) runAgentStep(
 	workspaceDir string,
 	pluginName string,
 	params pluginhost.AgentRunParams,
+	reasoningEffort string,
+	harnessArgs []string,
 	rt agentRuntimeOptions,
 ) (pluginhost.AgentRunResult, error) {
 	prepParams := params
@@ -1490,12 +1496,14 @@ func (e *Engine) runAgentStep(
 	}
 
 	inv := harness.Invocation{
-		PromptFile:    containerPromptPath,
-		Model:         params.Model,
-		WorkDir:       containerWorkDir,
-		MCPConfigPath: containerMCPConfigPath,
-		ProxyBaseURL:  rt.llmProxyURL,
-		Env:           harness.WithProcessCursorAPIKey(nil),
+		PromptFile:      containerPromptPath,
+		Model:           params.Model,
+		ReasoningEffort: reasoningEffort,
+		HarnessArgs:     harnessArgs,
+		WorkDir:         containerWorkDir,
+		MCPConfigPath:   containerMCPConfigPath,
+		ProxyBaseURL:    rt.llmProxyURL,
+		Env:             harness.WithProcessCursorAPIKey(nil),
 	}
 	var (
 		cmd      []string
@@ -1879,7 +1887,7 @@ func resolvePluginName(configured, fallback string) string {
 	return name
 }
 
-func resolveRoleTier(role config.RoleConfig, tierIndex int) (harnessName, model string) {
+func resolveRoleTier(role config.RoleConfig, tierIndex int) (harnessName, model, reasoningEffort string) {
 	harnessName = strings.TrimSpace(role.Harness)
 	if len(role.Tiers) > 0 {
 		idx := tierIndex
@@ -1891,6 +1899,7 @@ func resolveRoleTier(role config.RoleConfig, tierIndex int) (harnessName, model 
 		}
 		tier := role.Tiers[idx]
 		model = strings.TrimSpace(tier.Model)
+		reasoningEffort = strings.TrimSpace(tier.ReasoningEffort)
 		if h := strings.TrimSpace(tier.Harness); h != "" {
 			harnessName = h
 		}
@@ -1898,7 +1907,7 @@ func resolveRoleTier(role config.RoleConfig, tierIndex int) (harnessName, model 
 	if harnessName == "" {
 		harnessName = "claude-code"
 	}
-	return harnessName, model
+	return harnessName, model, reasoningEffort
 }
 
 func (e *Engine) persistRun(ctx context.Context, run *store.Run, activeStep *store.Step, cleanup func(preserveWorkspace bool), op string) error {

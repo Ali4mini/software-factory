@@ -28,16 +28,26 @@ func (a *ClaudeCodeAdapter) BuildCommand(inv Invocation) ([]string, error) {
 	if inv.MaxTurns < 0 {
 		return nil, fmt.Errorf("claude-code adapter: max_turns must be >= 0, got %d", inv.MaxTurns)
 	}
+	effort, err := validateReasoningEffort(inv.ReasoningEffort)
+	if err != nil {
+		return nil, fmt.Errorf("claude-code adapter: %w", err)
+	}
 
 	args := []string{"claude", "--print", "--output-format", "json"}
 	if model := strings.TrimSpace(inv.Model); model != "" {
 		args = append(args, "--model", model)
+	}
+	if effort != "" {
+		args = append(args, "--effort", effort)
 	}
 	if mcp := strings.TrimSpace(inv.MCPConfigPath); mcp != "" {
 		args = append(args, "--mcp-config", mcp)
 	}
 	if inv.MaxTurns > 0 {
 		args = append(args, "--max-turns", strconv.Itoa(inv.MaxTurns))
+	}
+	if len(inv.HarnessArgs) > 0 {
+		args = append(args, inv.HarnessArgs...)
 	}
 
 	if promptFile := strings.TrimSpace(inv.PromptFile); promptFile != "" {

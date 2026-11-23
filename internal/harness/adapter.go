@@ -13,16 +13,18 @@ import (
 
 // Invocation describes a single agent harness CLI execution request.
 type Invocation struct {
-	PromptFile    string
-	Prompt        string
-	Model         string
-	WorkDir       string
-	MCPConfigPath string
-	MaxTurns      int
-	ExtraEnv      []string
-	BaseURL       string
-	ProxyBaseURL  string
-	Env           map[string]string
+	PromptFile      string
+	Prompt          string
+	Model           string
+	ReasoningEffort string
+	HarnessArgs     []string
+	WorkDir         string
+	MCPConfigPath   string
+	MaxTurns        int
+	ExtraEnv        []string
+	BaseURL         string
+	ProxyBaseURL    string
+	Env             map[string]string
 }
 
 // CommandSpec bundles a harness CLI command slice with resolved environment variables.
@@ -181,6 +183,19 @@ func wrapCommandWithPromptFileArg(promptFile string, cmd []string) []string {
 	)
 	wrapped = append(wrapped, cmd...)
 	return wrapped
+}
+
+func validateReasoningEffort(effort string) (string, error) {
+	e := strings.TrimSpace(effort)
+	if e == "" {
+		return "", nil
+	}
+	switch e {
+	case "low", "medium", "high":
+		return e, nil
+	default:
+		return "", fmt.Errorf("reasoning_effort must be one of low|medium|high, got %q", effort)
+	}
 }
 
 func validateHTTPBaseURL(raw string) (string, error) {

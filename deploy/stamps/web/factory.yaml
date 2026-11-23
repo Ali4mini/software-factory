@@ -31,17 +31,20 @@ crew:
     plugin: builtin/planner
     harness: codex
     tiers:
-      - { model: sol-6.2 }
+      - { model: sol-6.2, reasoning_effort: low }
+      - { model: sol-6.2, reasoning_effort: high }
   coder:
     plugin: builtin/coder
     harness: codex
     tiers:
-      - { model: sol-6.2 }
+      - { model: sol-6.2, reasoning_effort: low }
+      - { model: sol-6.2, reasoning_effort: high }
   reviewer:
     plugin: builtin/reviewer
     harness: codex
     tiers:
-      - { model: sol-6.2 }
+      - { model: sol-6.2, reasoning_effort: low }
+      - { model: sol-6.2, reasoning_effort: high }
   release:
     plugin: builtin/release
     auto_merge: true

@@ -39,6 +39,10 @@ func (a *CodexAdapter) BuildCommand(inv Invocation) ([]string, error) {
 
 // BuildCommandSpec builds the headless Codex CLI command and proxy/MCP environment.
 func (a *CodexAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) {
+	effort, err := validateReasoningEffort(inv.ReasoningEffort)
+	if err != nil {
+		return CommandSpec{}, fmt.Errorf("codex adapter: %w", err)
+	}
 	env, err := buildProxyEnvMap(inv, "")
 	if err != nil {
 		return CommandSpec{}, fmt.Errorf("codex adapter: %w", err)
@@ -55,9 +59,15 @@ func (a *CodexAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) {
 	if model := strings.TrimSpace(inv.Model); model != "" {
 		args = append(args, "--model", model)
 	}
+	if effort != "" {
+		args = append(args, "-c", "model_reasoning_effort="+effort)
+	}
 	args = append(args, "--json")
 	if workDir := strings.TrimSpace(inv.WorkDir); workDir != "" {
 		args = append(args, "--cd", workDir)
+	}
+	if len(inv.HarnessArgs) > 0 {
+		args = append(args, inv.HarnessArgs...)
 	}
 
 	cmd := args
