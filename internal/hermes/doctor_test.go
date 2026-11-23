@@ -266,3 +266,50 @@ func TestDoctor_AntigravityChecks(t *testing.T) {
 		}
 	})
 }
+func TestDoctor_CursorChecks(t *testing.T) {
+	t.Run("auth fails without API key or login", func(t *testing.T) {
+		if chk := CheckCursorAuth("", ""); chk.Passed {
+			t.Fatalf("expected failure with no key and no mount, got %+v", chk)
+		}
+		empty := t.TempDir()
+		chk := CheckCursorAuth(empty, "")
+		if chk.Passed || !strings.Contains(chk.Detail, "CURSOR_API_KEY") {
+			t.Fatalf("expected a clear CURSOR_API_KEY failure, got %+v", chk)
+		}
+	})
+
+	t.Run("auth passes with API key or auth.json login", func(t *testing.T) {
+		if chk := CheckCursorAuth("", "key_test"); !chk.Passed || !strings.Contains(chk.Detail, "CURSOR_API_KEY") {
+			t.Fatalf("expected API key pass, got %+v", chk)
+		}
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, ".cursor"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".cursor", "auth.json"), []byte(`{"accessToken":"x"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if chk := CheckCursorAuth(dir, ""); !chk.Passed {
+			t.Fatalf("expected login pass, got %+v", chk)
+		}
+	})
+
+	t.Run("sandbox CLI reports missing agent and the install command", func(t *testing.T) {
+		missing := CheckCursorSandboxCLI(context.Background(), "sandbox:latest", func(_ context.Context, _ string) (int, string, string, error) {
+			return 1, "", "agent: not found", nil
+		})
+		if missing.Passed || !strings.Contains(missing.Detail, "curl https://cursor.com/install -fsS | bash") {
+			t.Fatalf("expected install hint, got %+v", missing)
+		}
+		emptyImage := CheckCursorSandboxCLI(context.Background(), "", nil)
+		if emptyImage.Passed || !strings.Contains(emptyImage.Detail, "sandbox.image") {
+			t.Fatalf("expected empty image failure, got %+v", emptyImage)
+		}
+		present := CheckCursorSandboxCLI(context.Background(), "sandbox:latest", func(_ context.Context, _ string) (int, string, string, error) {
+			return 0, "/home/dev/.local/bin/agent\n", "", nil
+		})
+		if !present.Passed {
+			t.Fatalf("expected present agent, got %+v", present)
+		}
+	})
+}

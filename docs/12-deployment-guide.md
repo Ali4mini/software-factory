@@ -54,6 +54,9 @@ You have two options (both can coexist):
 - **Option B — API Keys via Built-in LLM Proxy:**
   If you use API-billed models (OpenRouter, Anthropic, OpenAI, DeepSeek), set the provider key env vars on `core` — the built-in `llmproxy` injects a short-lived per-run proxy token into sandboxes so real API keys never enter containers.
 
+- **Option C — Cursor user API key (preferred) or `agent login`:**
+  Cursor crew roles (`harness: cursor`) authenticate with `CURSOR_API_KEY` on `core`. The key is forwarded into the sandbox for that run only; enable API access on the paid Cursor account. Browser login (`agent login`) is the fallback: sign in on the host and mount the Cursor auth directory read-only the same way as Codex/Claude (`sandbox.oauth_mount_path`, typically `~/.cursor`). Both paths draw from the same weekly Cursor-models pool as the interactive editor.
+
 ### 1.4 Shared GitHub Bot Account & Repo Protection
 - Create a dedicated GitHub bot account (e.g., `myagency-factory-bot`) or a fine-grained PAT with:
   - **Repository permissions:** Contents (R/W), Issues (R/W), Pull Requests (R/W), Metadata (Read).
@@ -126,7 +129,7 @@ This generates:
 - `${DIR}/README.md`
 
 ### Step 2 — Prepare the Project's Devcontainer Sandbox Image
-The sandbox image must contain your project's build/test toolchain **plus** the agent CLI (`codex`, `claude`, or `agy`) and `bash`, `git`, `ca-certificates`.
+The sandbox image must contain your project's build/test toolchain **plus** the agent CLI (`codex`, `claude`, `agy`, or Cursor's `agent`) and `bash`, `git`, `ca-certificates`.
 
 1. Edit `${DIR}/.devcontainer/Dockerfile` (or commit `.devcontainer/Dockerfile` into your project repo) to match your project's exact runtime versions and install the CLI you use:
    ```dockerfile
@@ -134,6 +137,7 @@ The sandbox image must contain your project's build/test toolchain **plus** the 
    RUN npm install -g @openai/codex
    # (or for Claude Code: RUN npm install -g @anthropic-ai/claude-code)
    # (or for Antigravity, as user dev: RUN curl -fsSL https://antigravity.google/cli/install.sh | bash)
+   # (or for Cursor CLI, as user dev: RUN curl https://cursor.com/install -fsS | bash)
    #   and ensure ENV PATH="/home/dev/.local/bin:${PATH}"
    ```
    > **Codex note:** Installing `@openai/codex` via npm installs `codex`, `codex-code-mode-host`, and `codex-exec-server` together in the same `bin/` directory, which `codex-cli` requires to execute workspace commands.
@@ -187,6 +191,9 @@ FACTORY_GITHUB_BOT_LOGIN=myagency-factory-bot
 
 # Operator & Hermes/Overview bearer tokens (single-line JSON)
 FACTORY_OPERATORS_JSON={"<OP_TOKEN>":{"actor_id":"alireza","role":"operator"},"<HERMES_TOKEN>":{"actor_id":"hermes","role":"hermes"}}
+
+# Cursor CLI (only when crew harness is cursor). Not written into backups.
+CURSOR_API_KEY=
 ```
 
 > **Important:** `FACTORY_HOST_STATE_DIR` must match the real host path of `${DIR}/state` so sibling devcontainers launched via `/var/run/docker.sock` bind-mount the right workspace and MCP socket directories.
@@ -232,3 +239,42 @@ docker restart factory-overview
 | **Adjust concurrency at runtime** | Dashboard **Controls** tab (bounded by `factory.yaml`, audited in SQLite) |
 | **Inspect logs** | `docker compose logs -f core` |
 | **Run live Docker+Codex smoke test** | `cd /srv/factory-src && go test -tags=live_e2e -v -timeout 5m ./internal/e2e/...` |
+| **Back up one factory now** | `factory backup --root /srv/factories/<project> --out /var/tmp/factory-backups --project <project>` |
+
+## Backup and restore
+
+Each factory's memory is the stamped directory on the host. Back up `state/` (the SQLite run history, queue, and audit log), `factory.yaml`, and the small stamped files (`docker-compose.yml`, README, `.devcontainer`). Do not back up Docker images (rebuild them), sandbox workspaces, or the project git repos. **Never put `.env` in the archive** — the bot token and operator tokens stay in the password manager.
+
+The snapshot uses SQLite's online backup API, so it is consistent while `core` is running. Daily retention is 14 days.
+
+One-time install on the dev server:
+
+```bash
+sudo mkdir -p /etc
+sudo tee /etc/factory-backup.env >/dev/null <<'EOF'
+FACTORY_ROOTS=/srv/factories
+FACTORY_BACKUP_S3=s3://agency-bucket/factory-backups
+FACTORY_BACKUP_RETAIN_DAYS=14
+AWS_DEFAULT_REGION=us-east-1
+EOF
+sudo chmod 600 /etc/factory-backup.env
+# AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY belong in that file or the host aws profile.
+sudo cp /srv/factory-src/deploy/backup/factory-backup.service /etc/systemd/system/
+sudo cp /srv/factory-src/deploy/backup/factory-backup.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now factory-backup.timer
+```
+
+`deploy/backup/factory-backup.sh` walks `/srv/factories/*`, runs `factory backup` inside `software-factory:latest`, then `aws s3 cp`s the archive to `s3://…/factory-backups/<project>/` and deletes objects older than 14 days. After the timer is enabled there is no manual step.
+
+Restore onto a clean host:
+
+```bash
+aws s3 cp s3://agency-bucket/factory-backups/komak/factory-backup-komak-20261123T033000Z.tar.gz /tmp/
+mkdir -p /srv/factories/komak
+factory restore --archive /tmp/factory-backup-komak-20261123T033000Z.tar.gz --dest /srv/factories/komak
+# Recreate .env from the password manager (chmod 600). It is not in the archive.
+cd /srv/factories/komak && docker compose up -d
+```
+
+The restored `state/factory.db` is the live database: run history, queue, and audit log are intact when the stack boots. Confirm with `docker compose exec core factory status`.

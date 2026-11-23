@@ -1,0 +1,44 @@
+# Example crew for the Cursor CLI harness.
+# Composer 2.5 is the coder workhorse (standard variant, not Fast).
+# Grok 4.7 is the planner and the coder escalation tier.
+# Fast variants are explicit opt-in: set model to composer-2.5-fast or grok-4.7-fast.
+api_version: v1
+
+project:
+  name: example-cursor
+  repo: acme/example-cursor
+  default_branch: main
+
+sandbox:
+  image: factory-sandbox-example-cursor:latest
+  oauth_mount_path: /srv/factory-auth/cursor
+
+verify:
+  test: "go test ./..."
+  lint: "golangci-lint run"
+
+crew:
+  max_rounds_per_tier: 2
+  planner:
+    plugin: builtin/planner
+    harness: cursor
+    tiers:
+      - model: grok-4.7
+  coder:
+    plugin: builtin/coder
+    harness: cursor
+    tiers:
+      - model: composer-2.5
+      - model: grok-4.7
+  reviewer:
+    plugin: builtin/reviewer
+    harness: cursor
+    tiers:
+      - model: composer-2.5
+  release:
+    plugin: builtin/release
+    auto_merge: true
+    merge_method: squash
+
+retro:
+  enabled: false

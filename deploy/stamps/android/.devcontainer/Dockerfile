@@ -41,4 +41,7 @@ USER dev
 # Optional: install the official Antigravity CLI (`agy`) when using `harness: antigravity`:
 # RUN curl -fsSL https://antigravity.google/cli/install.sh | bash
 # ENV PATH="/home/dev/.local/bin:${PATH}"
+# Optional: install the Cursor CLI (`agent`) when using `harness: cursor`:
+# RUN curl https://cursor.com/install -fsS | bash
+# ENV PATH="/home/dev/.local/bin:${PATH}"
 WORKDIR /workspace

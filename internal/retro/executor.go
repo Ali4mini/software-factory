@@ -344,9 +344,9 @@ func (e *Executor) RunRetro(ctx context.Context, triggerActor string, mode strin
 	}
 
 	e.appendEvent(ctx, "retro_run_started", actorType, actorID, map[string]any{
-		"retro_run_id":  runID,
-		"mode":          normMode,
-		"weekly_pr_cap": prCap,
+		"retro_run_id":    runID,
+		"mode":            normMode,
+		"weekly_pr_cap":   prCap,
 		"weekly_prs_used": prsUsed,
 	})
 
@@ -564,11 +564,11 @@ func (e *Executor) RunRetro(ctx context.Context, triggerActor string, mode strin
 			seenPatterns[patternHash] = true
 			summary.CoreIssuesFiled++
 			e.appendEvent(ctx, "retro_core_issue_filed", actorType, actorID, map[string]any{
-				"retro_run_id":      runID,
-				"pattern_hash":      patternHash,
-				"repo":              coreRepo,
-				"issue_number":      issueOut.IssueNumber,
-				"url":               issueOut.URL,
+				"retro_run_id":       runID,
+				"pattern_hash":       patternHash,
+				"repo":               coreRepo,
+				"issue_number":       issueOut.IssueNumber,
+				"url":                issueOut.URL,
 				"downgraded_from_pr": downgradedFromPR,
 			})
 			summary.Results = append(summary.Results, ActionOutcome{
@@ -1554,6 +1554,7 @@ func (c *pluginRetroClassifier) Classify(ctx context.Context, req ClassifyReques
 		PromptFile: containerPromptPath,
 		Model:      model,
 		WorkDir:    containerWorkDir,
+		Env:        harness.WithProcessCursorAPIKey(nil),
 	}
 	var (
 		cmd      []string

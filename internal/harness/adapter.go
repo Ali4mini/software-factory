@@ -112,6 +112,7 @@ func NewDefaultRegistry() *Registry {
 	_ = r.Register(NewOpenCodeAdapter())
 	_ = r.Register(NewPiAdapter())
 	_ = r.Register(NewAntigravityAdapter())
+	_ = r.Register(NewCursorAdapter())
 	return r
 }
 

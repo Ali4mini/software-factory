@@ -256,3 +256,10 @@ func TestHandleQuotaWaiting_SurfacesStoreErrors(t *testing.T) {
 		t.Fatalf("store failure returned ErrQuotaWaiting: %v", err)
 	}
 }
+
+func TestFormatQuotaWaitingSummary_CursorPool(t *testing.T) {
+	got := formatQuotaWaitingSummary(&harness.QuotaError{Harness: "cursor", Reason: "weekly pool exhausted"})
+	if got != "waiting: Cursor pool" {
+		t.Fatalf("summary = %q, want %q", got, "waiting: Cursor pool")
+	}
+}

@@ -460,10 +460,171 @@ func TestAntigravityAdapter_ClassifyQuotaError(t *testing.T) {
 	}
 }
 
+func TestCursorAdapter_BuildCommandParseAndPool(t *testing.T) {
+	adapter := NewCursorAdapter()
+	if adapter.Name() != "cursor" {
+		t.Fatalf("Name() = %q, want cursor", adapter.Name())
+	}
+
+	t.Run("pins standard model and always passes force and trust", func(t *testing.T) {
+		spec, err := adapter.BuildCommandSpec(Invocation{
+			Prompt:  "Implement the billing fix",
+			Model:   "composer-2.5",
+			WorkDir: "/workspace",
+			Env:     map[string]string{"CURSOR_API_KEY": "cursor_test_key"},
+		})
+		if err != nil {
+			t.Fatalf("BuildCommandSpec() error = %v", err)
+		}
+		want := []string{
+			"agent", "-p",
+			"--output-format", "stream-json",
+			"--force", "--trust",
+			"--model", "composer-2.5",
+			"--workspace", "/workspace",
+			"Implement the billing fix",
+		}
+		if !slices.Equal(spec.Command, want) {
+			t.Fatalf("Command = %v, want %v", spec.Command, want)
+		}
+		if slices.Contains(spec.Command, "--approve-mcps") {
+			t.Fatalf("did not expect --approve-mcps without MCP config: %v", spec.Command)
+		}
+		if slices.Contains(spec.Command, "composer-2.5-fast") {
+			t.Fatalf("standard model was rewritten to Fast: %v", spec.Command)
+		}
+		if spec.Env["CURSOR_API_KEY"] != "cursor_test_key" {
+			t.Fatalf("CURSOR_API_KEY = %q", spec.Env["CURSOR_API_KEY"])
+		}
+	})
+
+	t.Run("approve-mcps only when MCP config is set and fast is explicit", func(t *testing.T) {
+		spec, err := adapter.BuildCommandSpec(Invocation{
+			PromptFile:    "/workspace/.factory/prompt with spaces.md",
+			Model:         "grok-4.7-fast",
+			WorkDir:       "/workspace",
+			MCPConfigPath: "/run/factory/mcp.json",
+		})
+		if err != nil {
+			t.Fatalf("BuildCommandSpec() error = %v", err)
+		}
+		assertSubsequence(t, spec.Command, []string{"--force", "--trust"})
+		assertSubsequence(t, spec.Command, []string{"--model", "grok-4.7-fast"})
+		assertSubsequence(t, spec.Command, []string{"--workspace", "/workspace"})
+		if !slices.Contains(spec.Command, "--approve-mcps") {
+			t.Fatalf("expected --approve-mcps in %v", spec.Command)
+		}
+		if spec.Env["FACTORY_MCP_CONFIG"] != "/run/factory/mcp.json" {
+			t.Fatalf("FACTORY_MCP_CONFIG = %q", spec.Env["FACTORY_MCP_CONFIG"])
+		}
+		if !slices.Contains(spec.Command, "/workspace/.factory/prompt with spaces.md") {
+			t.Fatalf("expected prompt file in %v", spec.Command)
+		}
+	})
+
+	t.Run("rejects empty model so the CLI cannot default to Fast", func(t *testing.T) {
+		if _, err := adapter.BuildCommand(Invocation{Prompt: "hi"}); err == nil {
+			t.Fatal("expected error when model is empty")
+		}
+		if _, err := adapter.BuildCommand(Invocation{Model: "composer-2.5"}); err == nil {
+			t.Fatal("expected error when prompt is empty")
+		}
+		if _, err := adapter.BuildCommand(Invocation{Prompt: "hi", Model: "-fast"}); err == nil {
+			t.Fatal("expected error when model starts with '-'")
+		}
+	})
+
+	t.Run("parses stream-json result usage", func(t *testing.T) {
+		ndjson := strings.Join([]string{
+			`{"type":"system","subtype":"init","model":"Composer 2.5","session_id":"s1"}`,
+			`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Working"}]}}`,
+			`{"type":"result","subtype":"success","is_error":false,"duration_ms":1500,"request_id":"req_1","result":"Implemented the change.","usage":{"input_tokens":1250,"output_tokens":340}}`,
+		}, "\n")
+		res, err := adapter.ParseOutput([]byte(ndjson), nil)
+		if err != nil {
+			t.Fatalf("ParseOutput() error = %v", err)
+		}
+		if res.Output != "Implemented the change." {
+			t.Errorf("Output = %q", res.Output)
+		}
+		if res.TokensIn != 1250 || res.TokensOut != 340 {
+			t.Errorf("tokens = (%d, %d), want (1250, 340)", res.TokensIn, res.TokensOut)
+		}
+		if res.CostUSD != 0 {
+			t.Errorf("CostUSD = %v, want 0", res.CostUSD)
+		}
+	})
+
+	t.Run("accepts camelCase usage on the result event", func(t *testing.T) {
+		raw := `{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"request_id":"req_2","result":"Done.","usage":{"inputTokens":8,"outputTokens":3}}`
+		res, err := adapter.ParseOutput([]byte(raw), nil)
+		if err != nil {
+			t.Fatalf("ParseOutput() error = %v", err)
+		}
+		if res.Output != "Done." || res.TokensIn != 8 || res.TokensOut != 3 {
+			t.Fatalf("result = %+v", res)
+		}
+	})
+}
+
+func TestCursorAdapter_ClassifyPoolExhaustion(t *testing.T) {
+	adapter := NewCursorAdapter()
+	cases := []struct {
+		name      string
+		exitCode  int
+		stdout    string
+		stderr    string
+		wantQuota bool
+	}{
+		{
+			name:      "weekly pool in stderr",
+			exitCode:  1,
+			stderr:    "Error: weekly usage pool exhausted for Cursor models",
+			wantQuota: true,
+		},
+		{
+			name:      "usage limit on is_error result",
+			exitCode:  0,
+			stdout:    `{"type":"result","subtype":"error","is_error":true,"request_id":"req_q","result":"You've hit your usage limit for included Cursor models"}`,
+			wantQuota: true,
+		},
+		{
+			name:      "non-quota failure stays a failure",
+			exitCode:  1,
+			stdout:    `{"type":"result","subtype":"error","is_error":true,"result":"tests failed"}`,
+			wantQuota: false,
+		},
+		{
+			name:      "successful text that mentions the pool is not exhaustion",
+			exitCode:  0,
+			stdout:    `{"type":"result","subtype":"success","is_error":false,"result":"Documented the weekly usage pool in the README."}`,
+			wantQuota: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			qErr := adapter.ClassifyQuotaError(tc.exitCode, []byte(tc.stdout), []byte(tc.stderr))
+			if tc.wantQuota {
+				if qErr == nil {
+					t.Fatal("ClassifyQuotaError() = nil, want *QuotaError")
+				}
+				if !errors.Is(qErr, ErrQuotaExhausted) {
+					t.Fatal("expected ErrQuotaExhausted")
+				}
+				if qErr.Harness != "cursor" {
+					t.Fatalf("Harness = %q, want cursor", qErr.Harness)
+				}
+			} else if qErr != nil {
+				t.Fatalf("ClassifyQuotaError() = %v, want nil", qErr)
+			}
+		})
+	}
+}
+
 func TestRegistry_UnknownHarnessReturnsError(t *testing.T) {
 	reg := NewDefaultRegistry()
 
-	for _, name := range []string{"claude-code", "codex", "antigravity"} {
+	for _, name := range []string{"claude-code", "codex", "antigravity", "cursor"} {
 		a, err := reg.Get(name)
 		if err != nil {
 			t.Fatalf("Get(%q) unexpected error = %v", name, err)

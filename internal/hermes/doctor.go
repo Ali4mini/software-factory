@@ -34,9 +34,12 @@ type DoctorInput struct {
 	GitHubAPIURL            string
 	HTTPClient              *http.Client
 	AntigravityRequired     bool
+	CursorRequired          bool
+	CursorAPIKey            string
 	OAuthMountPath          string
 	SandboxImage            string
 	AntigravitySandboxProbe func(ctx context.Context, image string) (exitCode int, stdout, stderr string, err error)
+	CursorSandboxProbe      func(ctx context.Context, image string) (exitCode int, stdout, stderr string, err error)
 
 	// Host port preflight checks (enabled when CheckPorts or PortsOnly is true,
 	// or when CoreBindAddr / DashboardAddr is explicitly set).
@@ -123,6 +126,18 @@ func RunDoctor(ctx context.Context, in DoctorInput) DoctorReport {
 		if img := strings.TrimSpace(in.SandboxImage); img != "" || in.AntigravitySandboxProbe != nil {
 			checks = append(checks, CheckAntigravitySandboxCLI(ctx, img, in.AntigravitySandboxProbe))
 		}
+	}
+
+	if in.AntigravityRequired {
+		checks = append(checks, CheckAntigravityAuth(in.OAuthMountPath))
+		if img := strings.TrimSpace(in.SandboxImage); img != "" || in.AntigravitySandboxProbe != nil {
+			checks = append(checks, CheckAntigravitySandboxCLI(ctx, img, in.AntigravitySandboxProbe))
+		}
+	}
+
+	if in.CursorRequired {
+		checks = append(checks, CheckCursorAuth(in.OAuthMountPath, in.CursorAPIKey))
+		checks = append(checks, CheckCursorSandboxCLI(ctx, in.SandboxImage, in.CursorSandboxProbe))
 	}
 
 	return finalizeReport(checks)
@@ -515,6 +530,122 @@ func CheckAntigravitySandboxCLI(ctx context.Context, image string, probe func(ct
 		Name:   checkName,
 		Passed: true,
 		Detail: fmt.Sprintf("`agy` CLI found in sandbox image %q at %s", img, binPath),
+	}
+}
+
+const cursorInstallHint = "curl https://cursor.com/install -fsS | bash"
+
+// CheckCursorAuth verifies that a Cursor user API key is set or that an
+// `agent login` credential file is present on the shared auth mount.
+// The API key is preferred for servers; browser login is the fallback.
+func CheckCursorAuth(oauthMountPath, apiKey string) DoctorCheck {
+	const checkName = "cursor_auth"
+	if strings.TrimSpace(apiKey) != "" {
+		return DoctorCheck{
+			Name:   checkName,
+			Passed: true,
+			Detail: "CURSOR_API_KEY is set",
+		}
+	}
+
+	mountPath := strings.TrimSpace(oauthMountPath)
+	if mountPath == "" {
+		return DoctorCheck{
+			Name:   checkName,
+			Passed: false,
+			Detail: "CURSOR_API_KEY is unset and sandbox.oauth_mount_path is empty; set CURSOR_API_KEY or run `agent login` and mount the Cursor auth directory read-only",
+		}
+	}
+	info, err := os.Stat(mountPath)
+	if err != nil {
+		return DoctorCheck{
+			Name:   checkName,
+			Passed: false,
+			Detail: fmt.Sprintf("CURSOR_API_KEY is unset and cursor oauth_mount_path %q is not accessible: %v", mountPath, err),
+		}
+	}
+	if !info.IsDir() {
+		return DoctorCheck{
+			Name:   checkName,
+			Passed: false,
+			Detail: fmt.Sprintf("CURSOR_API_KEY is unset and cursor oauth_mount_path %q is not a directory", mountPath),
+		}
+	}
+
+	candidates := []string{
+		filepath.Join(mountPath, "auth.json"),
+		filepath.Join(mountPath, ".cursor", "auth.json"),
+		filepath.Join(mountPath, ".config", "cursor", "auth.json"),
+	}
+	for _, path := range candidates {
+		st, statErr := os.Stat(path)
+		if statErr == nil && !st.IsDir() && st.Size() > 0 {
+			return DoctorCheck{
+				Name:   checkName,
+				Passed: true,
+				Detail: fmt.Sprintf("Cursor login found at %s (CURSOR_API_KEY is unset; API key is preferred on servers)", path),
+			}
+		}
+	}
+
+	return DoctorCheck{
+		Name:   checkName,
+		Passed: false,
+		Detail: fmt.Sprintf("CURSOR_API_KEY is unset and no Cursor login (auth.json) was found in %q; set CURSOR_API_KEY or run `agent login` and mount the auth directory", mountPath),
+	}
+}
+
+// CheckCursorSandboxCLI verifies that the `agent` binary (or its `cursor-agent`
+// alias) is installed inside the configured sandbox image.
+func CheckCursorSandboxCLI(ctx context.Context, image string, probe func(ctx context.Context, image string) (int, string, string, error)) DoctorCheck {
+	const checkName = "cursor_sandbox_cli"
+	img := strings.TrimSpace(image)
+	if img == "" {
+		return DoctorCheck{
+			Name:   checkName,
+			Passed: false,
+			Detail: "sandbox.image is empty; cannot verify the `agent` binary inside the sandbox image. Set sandbox.image and install Cursor CLI with `" + cursorInstallHint + "`",
+		}
+	}
+	if probe == nil {
+		return DoctorCheck{
+			Name:   checkName,
+			Passed: false,
+			Detail: fmt.Sprintf("Docker sandbox probe unavailable to verify `agent` in image %q", img),
+		}
+	}
+
+	exitCode, stdout, stderr, err := probe(ctx, img)
+	if err != nil {
+		return DoctorCheck{
+			Name:   checkName,
+			Passed: false,
+			Detail: fmt.Sprintf("failed to probe `agent` in sandbox image %q: %v. Install with `%s`", img, err, cursorInstallHint),
+		}
+	}
+	if exitCode != 0 {
+		msg := strings.TrimSpace(stderr)
+		if msg == "" {
+			msg = strings.TrimSpace(stdout)
+		}
+		if msg != "" {
+			msg = " (" + msg + ")"
+		}
+		return DoctorCheck{
+			Name:   checkName,
+			Passed: false,
+			Detail: fmt.Sprintf("`agent` (or `cursor-agent`) not found in sandbox image %q%s. Install with `%s`", img, msg, cursorInstallHint),
+		}
+	}
+
+	binPath := strings.TrimSpace(stdout)
+	if binPath == "" {
+		binPath = "agent"
+	}
+	return DoctorCheck{
+		Name:   checkName,
+		Passed: true,
+		Detail: fmt.Sprintf("`agent` found in sandbox image %q at %s", img, binPath),
 	}
 }
 
