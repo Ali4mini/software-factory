@@ -258,19 +258,50 @@ type agentRuntimeOptions struct {
 }
 
 type stepSummary struct {
-	Summary          string   `json:"summary,omitempty"`
-	FailureReason    string   `json:"failure_reason,omitempty"`
-	QuotaWaiting     bool     `json:"quota_waiting,omitempty"`
-	QuotaHarness     string   `json:"quota_harness,omitempty"`
-	RiskFlag         bool     `json:"risk_flag,omitempty"`
-	RiskReason       string   `json:"risk_reason,omitempty"`
-	Questions        []string `json:"questions,omitempty"`
-	ChildIssues      []int    `json:"child_issues,omitempty"`
-	BlockingFindings []string `json:"blocking_findings,omitempty"`
-	VerifySummary    string   `json:"verify_summary,omitempty"`
-	ReviewSummary    string   `json:"review_summary,omitempty"`
-	PRNumber         int      `json:"pr_number,omitempty"`
-	PRURL            string   `json:"pr_url,omitempty"`
+	Summary               string   `json:"summary,omitempty"`
+	FailureReason         string   `json:"failure_reason,omitempty"`
+	QuotaWaiting          bool     `json:"quota_waiting,omitempty"`
+	QuotaHarness          string   `json:"quota_harness,omitempty"`
+	RiskFlag              bool     `json:"risk_flag,omitempty"`
+	RiskReason            string   `json:"risk_reason,omitempty"`
+	Questions             []string `json:"questions,omitempty"`
+	ChildIssues           []int    `json:"child_issues,omitempty"`
+	BlockingFindings      []string `json:"blocking_findings,omitempty"`
+	VerifySummary         string   `json:"verify_summary,omitempty"`
+	ReviewSummary         string   `json:"review_summary,omitempty"`
+	PRNumber              int      `json:"pr_number,omitempty"`
+	PRURL                 string   `json:"pr_url,omitempty"`
+	RawOutputArtifactID   string   `json:"raw_output_artifact_id,omitempty"`
+	RawOutputArtifactKind string   `json:"raw_output_artifact_kind,omitempty"`
+	RawOutputArtifactPath string   `json:"raw_output_artifact_path,omitempty"`
+	RawOutputPreview      string   `json:"raw_output_preview,omitempty"`
+	Truncated             bool     `json:"truncated,omitempty"`
+	ExitCode              *int     `json:"exit_code,omitempty"`
+}
+
+type rawOutputRef struct {
+	StepID       string
+	ArtifactID   string
+	ArtifactKind string
+	ArtifactPath string
+	Preview      string
+	Truncated    bool
+	ExitCode     int
+	Captured     bool
+}
+
+func applyRawOutput(sum stepSummary, ref rawOutputRef) stepSummary {
+	if !ref.Captured {
+		return sum
+	}
+	sum.RawOutputArtifactID = ref.ArtifactID
+	sum.RawOutputArtifactKind = ref.ArtifactKind
+	sum.RawOutputArtifactPath = ref.ArtifactPath
+	sum.RawOutputPreview = ref.Preview
+	sum.Truncated = ref.Truncated
+	code := ref.ExitCode
+	sum.ExitCode = &code
+	return sum
 }
 
 type runContextData struct {
@@ -515,7 +546,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			return err
 		}
 
-		planRes, err := e.runAgentStep(ctx, run, &specStep, workspaceDir, plannerPlugin, pluginhost.AgentRunParams{
+		planRes, planRaw, err := e.runAgentStep(ctx, run, &specStep, workspaceDir, plannerPlugin, pluginhost.AgentRunParams{
 			RunID:        run.ID,
 			Step:         "spec",
 			WorkspaceDir: workspaceDir,
@@ -537,7 +568,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			if errors.As(err, &qErr) {
 				return e.handleQuotaWaiting(ctx, run, activeStep, cleanup, qErr)
 			}
-			return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("planner step failed: %v", err))
+			return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("planner step failed: %v", err), planRaw)
 		}
 
 		now := time.Now().UTC()
@@ -559,10 +590,10 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			}
 
 			specStep.Status = "waiting_human"
-			specStep.SummaryJSON = mustJSON(stepSummary{
+			specStep.SummaryJSON = mustJSON(applyRawOutput(stepSummary{
 				Summary:   planRes.Summary,
 				Questions: planRes.Questions,
-			})
+			}, planRaw))
 			if err := e.persistStep(ctx, run, specStep, activeStep, cleanup, "save waiting_human spec step"); err != nil {
 				return err
 			}
@@ -604,7 +635,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 					if ctx.Err() != nil {
 						return e.handleInterrupted(ctx, run, activeStep, cleanup)
 					}
-					return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("create child issue %q failed: %v", ci.Title, err))
+					return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("create child issue %q failed: %v", ci.Title, err), planRaw)
 				}
 				createdNums = append(createdNums, created.IssueNumber)
 				createdURLs = append(createdURLs, created.URL)
@@ -616,10 +647,10 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			}
 
 			specStep.Status = "completed"
-			specStep.SummaryJSON = mustJSON(stepSummary{
+			specStep.SummaryJSON = mustJSON(applyRawOutput(stepSummary{
 				Summary:     planRes.Summary,
 				ChildIssues: createdNums,
-			})
+			}, planRaw))
 			if err := e.persistStep(ctx, run, specStep, activeStep, cleanup, "save split spec step"); err != nil {
 				return err
 			}
@@ -655,7 +686,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		// Case C: planner failed.
 		if planRes.Status == "failed" || planRes.Status == "needs_human" {
 			specStep.Status = "failed"
-			specStep.SummaryJSON = mustJSON(stepSummary{Summary: planRes.Summary})
+			specStep.SummaryJSON = mustJSON(applyRawOutput(stepSummary{Summary: planRes.Summary}, planRaw))
 			if err := e.persistStep(ctx, run, specStep, activeStep, cleanup, "save failed spec step"); err != nil {
 				return err
 			}
@@ -666,7 +697,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 				"status":  "failed",
 			})
 			activeStep = nil
-			return e.failRun(ctx, run, nil, cleanupOnce, fmt.Sprintf("planner returned %s: %s", planRes.Status, planRes.Summary))
+			return e.failRun(ctx, run, nil, cleanupOnce, fmt.Sprintf("planner returned %s: %s", planRes.Status, planRes.Summary), planRaw)
 		}
 
 		// Case D: spec ready — save artifact & checkpoint step.
@@ -684,11 +715,11 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		}
 
 		specStep.Status = "completed"
-		specStep.SummaryJSON = mustJSON(stepSummary{
+		specStep.SummaryJSON = mustJSON(applyRawOutput(stepSummary{
 			Summary:    planRes.Summary,
 			RiskFlag:   planRes.RiskFlag,
 			RiskReason: planRes.RiskReason,
-		})
+		}, planRaw))
 		if err := e.persistStep(ctx, run, specStep, activeStep, cleanup, "save completed spec step"); err != nil {
 			return err
 		}
@@ -743,6 +774,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		}
 
 		priorFailure := ""
+		var lastRawRef rawOutputRef
 		for tierIndex := startTier; tierIndex < len(tiers); tierIndex++ {
 			coderHarness, coderModel, coderEffort := resolveRoleTier(e.cfg.Crew.Coder, tierIndex)
 			revHarness, revModel, revEffort := resolveRoleTier(e.cfg.Crew.Reviewer, tierIndex)
@@ -816,7 +848,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						return err
 					}
 
-					codeRes, err := e.runAgentStep(ctx, run, &buildStep, workspaceDir, coderPlugin, pluginhost.AgentRunParams{
+					codeRes, buildRaw, err := e.runAgentStep(ctx, run, &buildStep, workspaceDir, coderPlugin, pluginhost.AgentRunParams{
 						RunID:        run.ID,
 						Step:         "build",
 						WorkspaceDir: workspaceDir,
@@ -840,13 +872,14 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 							return e.handleQuotaWaiting(ctx, run, activeStep, cleanup, qErr)
 						}
 						priorFailure = fmt.Sprintf("coder error (tier %d round %d): %v", tierIndex, round, err)
+						lastRawRef = buildRaw
 						now := time.Now().UTC()
 						buildStep.Status = "failed"
 						buildStep.FinishedAt = &now
-						buildStep.SummaryJSON = mustJSON(stepSummary{
+						buildStep.SummaryJSON = mustJSON(applyRawOutput(stepSummary{
 							Summary:       err.Error(),
 							FailureReason: priorFailure,
-						})
+						}, buildRaw))
 						if pErr := e.persistStep(ctx, run, buildStep, activeStep, cleanup, "save failed build step"); pErr != nil {
 							return pErr
 						}
@@ -875,13 +908,14 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 
 					if codeRes.Status == "failed" || codeRes.Status == "needs_human" {
 						priorFailure = fmt.Sprintf("coder failed: %s", codeRes.Summary)
+						lastRawRef = buildRaw
 						buildStep.Status = "failed"
-						buildStep.SummaryJSON = mustJSON(stepSummary{
+						buildStep.SummaryJSON = mustJSON(applyRawOutput(stepSummary{
 							Summary:       codeRes.Summary,
 							FailureReason: priorFailure,
 							RiskFlag:      codeRes.RiskFlag,
 							RiskReason:    codeRes.RiskReason,
-						})
+						}, buildRaw))
 						if pErr := e.persistStep(ctx, run, buildStep, activeStep, cleanup, "save failed build step"); pErr != nil {
 							return pErr
 						}
@@ -905,11 +939,11 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 					}
 
 					buildStep.Status = "completed"
-					buildStep.SummaryJSON = mustJSON(stepSummary{
+					buildStep.SummaryJSON = mustJSON(applyRawOutput(stepSummary{
 						Summary:    codeRes.Summary,
 						RiskFlag:   codeRes.RiskFlag,
 						RiskReason: codeRes.RiskReason,
-					})
+					}, buildRaw))
 					if err := e.persistStep(ctx, run, buildStep, activeStep, cleanup, "save completed build step"); err != nil {
 						return err
 					}
@@ -974,6 +1008,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 
 					if verifyErr != nil || !verifyReport.Passed {
 						priorFailure = formatVerifyFailure(verifyReport, verifyErr)
+						lastRawRef = rawOutputRef{}
 						verifyStep.Status = "failed"
 						verifyStep.SummaryJSON = mustJSON(stepSummary{
 							Summary:       verifySummary,
@@ -1067,7 +1102,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 					"round":         round,
 				})
 
-				revRes, err := e.runAgentStep(ctx, run, &reviewStep, workspaceDir, reviewerPlugin, pluginhost.AgentRunParams{
+				revRes, revRaw, err := e.runAgentStep(ctx, run, &reviewStep, workspaceDir, reviewerPlugin, pluginhost.AgentRunParams{
 					RunID:         run.ID,
 					Step:          "review",
 					WorkspaceDir:  workspaceDir,
@@ -1092,13 +1127,14 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						return e.handleQuotaWaiting(ctx, run, activeStep, cleanup, qErr)
 					}
 					priorFailure = fmt.Sprintf("reviewer error: %v", err)
+					lastRawRef = revRaw
 					now := time.Now().UTC()
 					reviewStep.Status = "failed"
 					reviewStep.FinishedAt = &now
-					reviewStep.SummaryJSON = mustJSON(stepSummary{
+					reviewStep.SummaryJSON = mustJSON(applyRawOutput(stepSummary{
 						Summary:       err.Error(),
 						FailureReason: priorFailure,
-					})
+					}, revRaw))
 					if pErr := e.persistStep(ctx, run, reviewStep, activeStep, cleanup, "save failed review step"); pErr != nil {
 						return pErr
 					}
@@ -1130,15 +1166,16 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 
 				if len(revRes.BlockingFindings) > 0 || revRes.Status == "failed" || revRes.Status == "needs_human" {
 					priorFailure = formatReviewFailure(revRes)
+					lastRawRef = revRaw
 					reviewStep.Status = "failed"
-					reviewStep.SummaryJSON = mustJSON(stepSummary{
+					reviewStep.SummaryJSON = mustJSON(applyRawOutput(stepSummary{
 						Summary:          revRes.Summary,
 						FailureReason:    priorFailure,
 						ReviewSummary:    revRes.Summary,
 						BlockingFindings: revRes.BlockingFindings,
 						RiskFlag:         revRes.RiskFlag,
 						RiskReason:       revRes.RiskReason,
-					})
+					}, revRaw))
 					if pErr := e.persistStep(ctx, run, reviewStep, activeStep, cleanup, "save failed review step"); pErr != nil {
 						return pErr
 					}
@@ -1166,12 +1203,12 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 				reviewSummary = revRes.Summary
 
 				reviewStep.Status = "completed"
-				reviewStep.SummaryJSON = mustJSON(stepSummary{
+				reviewStep.SummaryJSON = mustJSON(applyRawOutput(stepSummary{
 					Summary:       revRes.Summary,
 					ReviewSummary: revRes.Summary,
 					RiskFlag:      revRes.RiskFlag,
 					RiskReason:    revRes.RiskReason,
-				})
+				}, revRaw))
 				if err := e.persistStep(ctx, run, reviewStep, activeStep, cleanup, "save completed review step"); err != nil {
 					return err
 				}
@@ -1205,7 +1242,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			if strings.TrimSpace(priorFailure) != "" {
 				reason += "\n\nLast failure:\n" + priorFailure
 			}
-			return e.failRun(ctx, run, nil, cleanupOnce, reason)
+			return e.failRun(ctx, run, nil, cleanupOnce, reason, lastRawRef)
 		}
 	}
 
@@ -1278,12 +1315,34 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		if ctx.Err() != nil {
 			return e.handleInterrupted(ctx, run, activeStep, cleanup)
 		}
-		return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("release plugin failed: %v", err))
+		relRaw := e.saveRawAgentOutput(ctx, run.ID, &releaseStep, store.RawAgentOutput{
+			StepName: "release",
+			Harness:  releasePlugin,
+			ExitCode: 1,
+			Error:    err.Error(),
+		})
+		return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("release plugin failed: %v", err), relRaw)
 	}
 
+	relStatus := strings.ToLower(strings.TrimSpace(releaseRes.Status))
+	relExitCode := 0
+	relErrMsg := ""
+	if relStatus == "failed" || relStatus == "needs_human" {
+		relExitCode = 1
+		relErrMsg = releaseRes.Summary
+	}
+	releaseRawJSON, _ := json.MarshalIndent(releaseRes, "", "  ")
+	relRaw := e.saveRawAgentOutput(ctx, run.ID, &releaseStep, store.RawAgentOutput{
+		StepName: "release",
+		Harness:  releasePlugin,
+		ExitCode: relExitCode,
+		Stdout:   string(releaseRawJSON),
+		Error:    relErrMsg,
+	})
+
 	// Honor release plugin failure/needs_human status before pushing or opening PR.
-	if relStatus := strings.ToLower(strings.TrimSpace(releaseRes.Status)); relStatus == "failed" || relStatus == "needs_human" {
-		return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("release plugin returned %s: %s", relStatus, releaseRes.Summary))
+	if relStatus == "failed" || relStatus == "needs_human" {
+		return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("release plugin returned %s: %s", relStatus, releaseRes.Summary), relRaw)
 	}
 
 	// Re-evaluate deterministic risk policy if the release plugin flagged additional risk.
@@ -1335,7 +1394,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		if ctx.Err() != nil {
 			return e.handleInterrupted(ctx, run, activeStep, cleanup)
 		}
-		return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("push branch %s failed: %v", run.Branch, err))
+		return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("push branch %s failed: %v", run.Branch, err), relRaw)
 	}
 
 	var prRes OpenPRResult
@@ -1350,7 +1409,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		if ctx.Err() != nil {
 			return e.handleInterrupted(ctx, run, activeStep, cleanup)
 		}
-		return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("open PR failed: %v", err))
+		return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("open PR failed: %v", err), relRaw)
 	}
 
 	run.PRNumber = prRes.PRNumber
@@ -1384,7 +1443,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			if ctx.Err() != nil {
 				return e.handleInterrupted(ctx, run, activeStep, cleanup)
 			}
-			return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("merge PR #%d failed: %v", prRes.PRNumber, err))
+			return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("merge PR #%d failed: %v", prRes.PRNumber, err), relRaw)
 		}
 		if mergeRes.Merged {
 			run.Status = "merged"
@@ -1425,11 +1484,11 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 
 	releaseStep.Status = "completed"
 	releaseStep.FinishedAt = &finishedAt
-	releaseStep.SummaryJSON = mustJSON(stepSummary{
+	releaseStep.SummaryJSON = mustJSON(applyRawOutput(stepSummary{
 		Summary:  releaseRes.Summary,
 		PRNumber: prRes.PRNumber,
 		PRURL:    prRes.URL,
-	})
+	}, relRaw))
 	if err := e.store.SaveStep(finalizeCtx, releaseStep); err != nil {
 		return fmt.Errorf("statemachine: save completed release step: %w", err)
 	}
@@ -1478,17 +1537,17 @@ func (e *Engine) runAgentStep(
 	reasoningEffort string,
 	harnessArgs []string,
 	rt agentRuntimeOptions,
-) (pluginhost.AgentRunResult, error) {
+) (pluginhost.AgentRunResult, rawOutputRef, error) {
 	prepParams := params
 	prepParams.Mode = "prepare"
 	var prepRes pluginhost.AgentRunResult
 	if err := e.plugins.Call(ctx, pluginName, pluginhost.MethodAgentRun, prepParams, &prepRes); err != nil {
-		return pluginhost.AgentRunResult{}, fmt.Errorf("%s prepare: %w", pluginName, err)
+		return pluginhost.AgentRunResult{}, rawOutputRef{}, fmt.Errorf("%s prepare: %w", pluginName, err)
 	}
 
 	adapter, err := e.harnesses.Get(params.Harness)
 	if err != nil {
-		return pluginhost.AgentRunResult{}, fmt.Errorf("resolve harness %q: %w", params.Harness, err)
+		return pluginhost.AgentRunResult{}, rawOutputRef{}, fmt.Errorf("resolve harness %q: %w", params.Harness, err)
 	}
 
 	containerWorkDir := strings.TrimSpace(e.cfg.Sandbox.WorkDir)
@@ -1529,7 +1588,7 @@ func (e *Engine) runAgentStep(
 	if specAdapter, ok := adapter.(harness.CommandSpecAdapter); ok {
 		spec, buildErr := specAdapter.BuildCommandSpec(inv)
 		if buildErr != nil {
-			return pluginhost.AgentRunResult{}, fmt.Errorf("build harness command (%s): %w", params.Harness, buildErr)
+			return pluginhost.AgentRunResult{}, rawOutputRef{}, fmt.Errorf("build harness command (%s): %w", params.Harness, buildErr)
 		}
 		cmd = spec.Command
 		extraEnv = harness.EnvMapToSortedSlice(spec.Env)
@@ -1537,7 +1596,7 @@ func (e *Engine) runAgentStep(
 		var buildErr error
 		cmd, buildErr = adapter.BuildCommand(inv)
 		if buildErr != nil {
-			return pluginhost.AgentRunResult{}, fmt.Errorf("build harness command (%s): %w", params.Harness, buildErr)
+			return pluginhost.AgentRunResult{}, rawOutputRef{}, fmt.Errorf("build harness command (%s): %w", params.Harness, buildErr)
 		}
 	}
 
@@ -1556,18 +1615,40 @@ func (e *Engine) runAgentStep(
 		LLMProxyToken:    rt.llmProxyToken,
 	})
 	if err != nil {
-		return pluginhost.AgentRunResult{}, fmt.Errorf("sandbox exec (%s/%s): %w", pluginName, params.Step, err)
+		rawRef := e.saveRawAgentOutput(ctx, run.ID, step, store.RawAgentOutput{
+			StepName:   step.StepName,
+			Harness:    params.Harness,
+			Model:      params.Model,
+			ExitCode:   execRes.ExitCode,
+			TimedOut:   execRes.TimedOut,
+			DurationMS: execRes.Duration.Milliseconds(),
+			Stdout:     execRes.Stdout,
+			Stderr:     execRes.Stderr,
+			Error:      err.Error(),
+		})
+		return pluginhost.AgentRunResult{}, rawRef, fmt.Errorf("sandbox exec (%s/%s): %w", pluginName, params.Step, err)
 	}
 
 	if qc, ok := adapter.(harness.QuotaClassifier); ok {
 		if qErr := qc.ClassifyQuotaError(execRes.ExitCode, []byte(execRes.Stdout), []byte(execRes.Stderr)); qErr != nil {
-			return pluginhost.AgentRunResult{}, qErr
+			return pluginhost.AgentRunResult{}, rawOutputRef{}, qErr
 		}
 	}
 
-	hRes, err := adapter.ParseOutput([]byte(execRes.Stdout), []byte(execRes.Stderr))
-	if err != nil {
-		return pluginhost.AgentRunResult{}, fmt.Errorf("parse harness output (%s): %w", params.Harness, err)
+	hRes, parseHarnessErr := adapter.ParseOutput([]byte(execRes.Stdout), []byte(execRes.Stderr))
+	if parseHarnessErr != nil {
+		rawRef := e.saveRawAgentOutput(ctx, run.ID, step, store.RawAgentOutput{
+			StepName:   step.StepName,
+			Harness:    params.Harness,
+			Model:      params.Model,
+			ExitCode:   execRes.ExitCode,
+			TimedOut:   execRes.TimedOut,
+			DurationMS: execRes.Duration.Milliseconds(),
+			Stdout:     execRes.Stdout,
+			Stderr:     execRes.Stderr,
+			Error:      parseHarnessErr.Error(),
+		})
+		return pluginhost.AgentRunResult{}, rawRef, fmt.Errorf("parse harness output (%s): %w", params.Harness, parseHarnessErr)
 	}
 
 	usage := pluginhost.UsageFromHarness(hRes)
@@ -1577,13 +1658,33 @@ func (e *Engine) runAgentStep(
 	parseParams.Usage = &usage
 
 	var parseRes pluginhost.AgentRunResult
-	if err := e.plugins.Call(ctx, pluginName, pluginhost.MethodAgentRun, parseParams, &parseRes); err != nil {
-		return pluginhost.AgentRunResult{}, fmt.Errorf("%s parse: %w", pluginName, err)
+	parsePluginErr := e.plugins.Call(ctx, pluginName, pluginhost.MethodAgentRun, parseParams, &parseRes)
+
+	rawPayload := store.RawAgentOutput{
+		StepName:   step.StepName,
+		Harness:    params.Harness,
+		Model:      params.Model,
+		ExitCode:   execRes.ExitCode,
+		TimedOut:   execRes.TimedOut,
+		DurationMS: execRes.Duration.Milliseconds(),
+		Stdout:     execRes.Stdout,
+		Stderr:     execRes.Stderr,
+		ParsedText: hRes.Output,
+	}
+	if parsePluginErr != nil {
+		rawPayload.Error = parsePluginErr.Error()
+	} else if parseRes.Status == "failed" {
+		rawPayload.Error = parseRes.Summary
+	}
+	rawRef := e.saveRawAgentOutput(ctx, run.ID, step, rawPayload)
+
+	if parsePluginErr != nil {
+		return pluginhost.AgentRunResult{}, rawRef, fmt.Errorf("%s parse: %w", pluginName, parsePluginErr)
 	}
 	if parseRes.Usage.TokensIn == 0 && parseRes.Usage.TokensOut == 0 && parseRes.Usage.CostUSD == 0 {
 		parseRes.Usage = usage
 	}
-	return parseRes, nil
+	return parseRes, rawRef, nil
 }
 
 func (e *Engine) loadRunContext(ctx context.Context, runID string) (runContextData, error) {
@@ -1784,17 +1885,22 @@ func formatQuotaWaitingSummary(qErr *harness.QuotaError) string {
 	return fmt.Sprintf("waiting: %s quota", strings.TrimSpace(qErr.Harness))
 }
 
-func (e *Engine) failRun(ctx context.Context, run *store.Run, activeStep *store.Step, cleanupOnce func(), reason string) error {
+func (e *Engine) failRun(ctx context.Context, run *store.Run, activeStep *store.Step, cleanupOnce func(), reason string, rawRefs ...rawOutputRef) error {
 	cleanupOnce()
 
 	bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
+	var ref rawOutputRef
+	if len(rawRefs) > 0 {
+		ref = rawRefs[0]
+	}
+
 	now := time.Now().UTC()
 	if activeStep != nil {
 		activeStep.Status = "failed"
 		activeStep.FinishedAt = &now
-		activeStep.SummaryJSON = mustJSON(stepSummary{Summary: reason})
+		activeStep.SummaryJSON = mustJSON(applyRawOutput(stepSummary{Summary: reason}, ref))
 		_ = e.store.SaveStep(bgCtx, *activeStep)
 	}
 
@@ -1808,9 +1914,20 @@ func (e *Engine) failRun(ctx context.Context, run *store.Run, activeStep *store.
 	if err := e.store.UpdateRun(bgCtx, *run); err != nil {
 		return fmt.Errorf("statemachine: persist failed run %s: %w", run.ID, err)
 	}
-	e.appendEvent(bgCtx, run.ID, stepIDOf(activeStep), "run_failed", "system", "engine", map[string]any{
+
+	evStepID := stepIDOf(activeStep)
+	if evStepID == "" && ref.StepID != "" {
+		evStepID = ref.StepID
+	}
+	failPayload := map[string]any{
 		"reason": reason,
-	})
+	}
+	if ref.ArtifactID != "" {
+		failPayload["raw_output_artifact_id"] = ref.ArtifactID
+		failPayload["raw_output_artifact_kind"] = ref.ArtifactKind
+		failPayload["raw_output_artifact_path"] = ref.ArtifactPath
+	}
+	e.appendEvent(bgCtx, run.ID, evStepID, "run_failed", "system", "engine", failPayload)
 	e.emitHook(bgCtx, HookRunFinished, map[string]any{
 		"run_id":       run.ID,
 		"issue_number": run.IssueNumber,
@@ -1818,6 +1935,59 @@ func (e *Engine) failRun(ctx context.Context, run *store.Run, activeStep *store.
 		"reason":       reason,
 	})
 	return nil
+}
+
+func (e *Engine) saveRawAgentOutput(ctx context.Context, runID string, step *store.Step, payload store.RawAgentOutput) rawOutputRef {
+	previewSource := payload.Stdout
+	if previewSource == "" {
+		previewSource = payload.Stderr
+	}
+	preview, truncated := store.TruncateInlinePreview(previewSource, store.MaxInlineRawOutputBytes)
+
+	ref := rawOutputRef{
+		StepID:    stepIDOf(step),
+		Preview:   preview,
+		Truncated: truncated,
+		ExitCode:  payload.ExitCode,
+		Captured:  true,
+	}
+
+	rawJSON, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		e.logger.Warn("failed to marshal raw agent output", "run_id", runID, "step_id", ref.StepID, "error", err)
+		return ref
+	}
+
+	saveCtx := ctx
+	var cancel context.CancelFunc
+	if saveCtx == nil || saveCtx.Err() != nil {
+		saveCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+	}
+
+	meta := map[string]any{
+		"step_name":    payload.StepName,
+		"harness":      payload.Harness,
+		"model":        payload.Model,
+		"exit_code":    payload.ExitCode,
+		"timed_out":    payload.TimedOut,
+		"stdout_bytes": len(payload.Stdout),
+		"stderr_bytes": len(payload.Stderr),
+		"truncated":    false,
+	}
+	if payload.Error != "" {
+		meta["error"] = payload.Error
+	}
+
+	art, err := e.saveArtifact(saveCtx, runID, ref.StepID, store.ArtifactKindRawOutput, "json", rawJSON, meta)
+	if err != nil {
+		e.logger.Warn("failed to persist raw agent output artifact", "run_id", runID, "step_id", ref.StepID, "error", err)
+		return ref
+	}
+	ref.ArtifactID = art.ID
+	ref.ArtifactKind = art.Kind
+	ref.ArtifactPath = art.ContentPath
+	return ref
 }
 
 func (e *Engine) postComment(ctx context.Context, issueOrPR int, body string) error {

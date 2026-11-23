@@ -620,4 +620,41 @@ describe("API Client & SSE Hook", () => {
     expect(extractStepSummary("{}")).toBeNull();
     expect(extractStepSummary("not-json")).toBeNull();
   });
+
+  it("api client fetches step raw output and builds artifact download URLs", async () => {
+    const rawPayload = {
+      step_name: "spec",
+      harness: "codex",
+      model: "sol",
+      exit_code: 0,
+      stdout: "I replied in prose without JSON",
+      stderr: "warning: parse failed",
+      error: "failed to parse planner output",
+    };
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(JSON.stringify(rawPayload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+
+    const client = new FactoryAPIClient({
+      baseUrl: "http://localhost:8080",
+      token: "op-token",
+      fetchImpl: fetchMock,
+    });
+
+    const got = await client.fetchStepRawOutput("run-1", "step-1");
+    expect(got).toEqual(rawPayload);
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "http://localhost:8080/api/v1/runs/run-1/steps/step-1/raw-output"
+    );
+
+    expect(client.getRunArtifactUrl("run-1", "art-1")).toBe(
+      "http://localhost:8080/api/v1/runs/run-1/artifacts/art-1"
+    );
+    expect(client.getRunArtifactUrl("run-1", "art-1", true)).toBe(
+      "http://localhost:8080/api/v1/runs/run-1/artifacts/art-1?download=1"
+    );
+  });
 });

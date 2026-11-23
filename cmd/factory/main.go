@@ -347,6 +347,7 @@ func runServe(args []string, stderr io.Writer) error {
 		Host:         host,
 		Sandbox:      sbRunner,
 		Harnesses:    harness.NewDefaultRegistry(),
+		ArtifactDir:  artifactsDir,
 		GitHubToken:  strings.TrimSpace(os.Getenv("FACTORY_GITHUB_TOKEN")),
 		GitHubPlugin: "github",
 		Logger:       logger,

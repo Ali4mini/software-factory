@@ -739,4 +739,162 @@ describe("Phase 4 Control-Plane Dashboard Pages", () => {
 
     expect(await screen.findByText(/retro-manual-1/i)).toBeInTheDocument();
   });
+
+  it("RunDetailPage renders collapsible raw agent output per step and links failed steps & run_failed events", async () => {
+    const rawOutputPayload = {
+      step_name: "spec",
+      harness: "codex",
+      model: "sol",
+      exit_code: 1,
+      stdout: "I answered in plain prose with no JSON payload whatsoever.",
+      stderr: "codex: exited with parse failure",
+      error: "failed to parse planner output: no valid <<<FACTORY_JSON>>> block",
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/runs/run-fail-66") {
+        return Promise.resolve(
+          okJSON({
+            run: {
+              id: "run-fail-66",
+              issue_number: 66,
+              issue_title: "Planner parse failure diagnostics",
+              issue_url: "https://github.com/acme/demo/issues/66",
+              branch: "factory/issue-66",
+              status: "failed",
+              current_step: "spec",
+              current_tier: 0,
+              attempt_count: 5,
+              risk_level: "low",
+              risk_reasons: [],
+              created_at: "2026-11-23T10:00:00Z",
+              updated_at: "2026-11-23T10:01:00Z",
+              finished_at: "2026-11-23T10:01:00Z",
+            },
+            steps: [
+              {
+                id: "step-spec-1",
+                run_id: "run-fail-66",
+                step_name: "spec",
+                tier_index: 0,
+                round: 1,
+                status: "failed",
+                harness: "codex",
+                model: "sol",
+                tokens_in: 500,
+                tokens_out: 120,
+                estimated_cost_usd: 0,
+                started_at: "2026-11-23T10:00:00Z",
+                finished_at: "2026-11-23T10:01:00Z",
+                summary_json: JSON.stringify({
+                  summary: "failed to parse planner output",
+                  raw_output_artifact_id: "art-raw-1",
+                  raw_output_artifact_kind: "raw_output",
+                  raw_output_preview: "I answered in plain prose...",
+                  truncated: true,
+                  exit_code: 1,
+                }),
+              },
+            ],
+            artifacts: [
+              {
+                id: "art-raw-1",
+                run_id: "run-fail-66",
+                step_id: "step-spec-1",
+                kind: "raw_output",
+                content_path: "/data/artifacts/run-fail-66/raw_output-art-raw-1.json",
+                sha256: "abcdef1234567890",
+                metadata_json: '{"step_name":"spec","exit_code":1}',
+                created_at: "2026-11-23T10:01:00Z",
+              },
+            ],
+          })
+        );
+      }
+      if (url === "/api/v1/runs/run-fail-66/events") {
+        return Promise.resolve(
+          okJSON({
+            run_id: "run-fail-66",
+            events: [
+              {
+                id: 10,
+                run_id: "run-fail-66",
+                step_id: "step-spec-1",
+                event_type: "run_failed",
+                actor_type: "system",
+                actor_id: "engine",
+                payload_json: JSON.stringify({
+                  reason: "planner returned failed: failed to parse planner output",
+                  raw_output_artifact_id: "art-raw-1",
+                  raw_output_artifact_kind: "raw_output",
+                }),
+                created_at: "2026-11-23T10:01:00Z",
+              },
+            ],
+          })
+        );
+      }
+      if (url === "/api/v1/runs/run-fail-66/artifacts/art-raw-1") {
+        return Promise.resolve(
+          new Response(JSON.stringify(rawOutputPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
+      if (url.startsWith("/api/v1/events/stream")) {
+        return Promise.resolve(
+          new Response(makeSSEStream([], true), {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          })
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(
+      <RunDetailPage
+        runId="run-fail-66"
+        principal={OPERATOR_PRINCIPAL}
+        onBack={() => {}}
+      />
+    );
+
+    // Wait for step timeline to render; collapsible raw output starts collapsed.
+    const toggleBtn = await screen.findByRole("button", { name: /^Raw output$/i });
+    expect(toggleBtn).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("step-raw-output-step-spec-1")).not.toBeInTheDocument();
+
+    // Failed step has a direct Inspect failure button, and run_failed event has a direct View raw output link.
+    expect(screen.getByRole("button", { name: /Inspect failure/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /View raw output \(art-raw-1\)/i })).toBeInTheDocument();
+
+    // Expanding shows full stdout, stderr, exit code, truncated notice, and download link.
+    fireEvent.click(toggleBtn);
+    const panel = await screen.findByTestId("step-raw-output-step-spec-1");
+    expect(within(panel).getByText(/exit 1/i)).toBeInTheDocument();
+    expect(within(panel).getByText(/inline preview truncated/i)).toBeInTheDocument();
+    expect(
+      await within(panel).findByText(/I answered in plain prose with no JSON payload whatsoever\./)
+    ).toBeInTheDocument();
+    expect(
+      within(panel).getByText(/codex: exited with parse failure/)
+    ).toBeInTheDocument();
+    expect(
+      within(panel).getByRole("link", { name: /Download full artifact/i })
+    ).toHaveAttribute(
+      "href",
+      "/api/v1/runs/run-fail-66/artifacts/art-raw-1?download=1"
+    );
+
+    // Clicking Hide output collapses it again.
+    fireEvent.click(screen.getByRole("button", { name: /Hide output/i }));
+    expect(screen.queryByTestId("step-raw-output-step-spec-1")).not.toBeInTheDocument();
+
+    // Clicking the run_failed event button re-expands the raw output panel in one click.
+    fireEvent.click(screen.getByRole("button", { name: /View raw output \(art-raw-1\)/i }));
+    expect(await screen.findByTestId("step-raw-output-step-spec-1")).toBeInTheDocument();
+  });
 });

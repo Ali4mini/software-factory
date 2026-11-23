@@ -76,6 +76,30 @@ export interface Artifact {
   created_at: string;
 }
 
+export interface RawAgentOutput {
+  step_name: string;
+  harness?: string;
+  model?: string;
+  exit_code: number;
+  timed_out?: boolean;
+  duration_ms?: number;
+  stdout: string;
+  stderr: string;
+  parsed_text?: string;
+  error?: string;
+}
+
+export interface StepSummary {
+  summary?: string;
+  failure_reason?: string;
+  raw_output_artifact_id?: string;
+  raw_output_artifact_kind?: string;
+  raw_output_artifact_path?: string;
+  raw_output_preview?: string;
+  truncated?: boolean;
+  exit_code?: number;
+}
+
 export interface FactoryEvent {
   id: number;
   run_id?: string;
@@ -429,6 +453,7 @@ export interface RetroSummary {
   downgraded_to_issue: number;
   verify_failures: number;
   skipped_duplicates: number;
+  raw_output_artifact_id?: string;
   clusters?: RetroCluster[];
   proposals?: RetroProposal[];
   results?: RetroActionOutcome[];
@@ -623,6 +648,17 @@ export class FactoryAPIClient {
     );
   }
 
+  fetchStepRawOutput(runId: string, stepId: string): Promise<RawAgentOutput> {
+    return this.request<RawAgentOutput>(
+      `/api/v1/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/raw-output`
+    );
+  }
+
+  getRunArtifactUrl(runId: string, artifactId: string, download = false): string {
+    const base = `${this.baseUrl}/api/v1/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}`;
+    return download ? `${base}?download=1` : base;
+  }
+
   cancelRun(runId: string): Promise<Run> {
     return this.request<Run>(
       `/api/v1/runs/${encodeURIComponent(runId)}/cancel`,
@@ -760,6 +796,13 @@ export const fetchRunEvents = (runId: string, afterId?: number) =>
   defaultAPIClient.fetchRunEvents(runId, afterId);
 export const fetchRunArtifact = (runId: string, artifactId: string) =>
   defaultAPIClient.fetchRunArtifact(runId, artifactId);
+export const fetchStepRawOutput = (runId: string, stepId: string) =>
+  defaultAPIClient.fetchStepRawOutput(runId, stepId);
+export const getRunArtifactUrl = (
+  runId: string,
+  artifactId: string,
+  download = false
+) => defaultAPIClient.getRunArtifactUrl(runId, artifactId, download);
 export const cancelRun = (runId: string) => defaultAPIClient.cancelRun(runId);
 export const rerunRun = (runId: string, startTier?: number) =>
   defaultAPIClient.rerunRun(runId, startTier);

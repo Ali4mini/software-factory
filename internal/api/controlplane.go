@@ -203,6 +203,7 @@ func (s *Server) registerControlPlaneRoutes() {
 	s.mux.Handle("/api/v1/plugins", s.RequireAuth(http.HandlerFunc(s.handleReadOnlyMethodNotAllowed)))
 
 	s.mux.Handle("GET /api/v1/runs/{id}/artifacts/{artifactId}", s.RequireAuth(http.HandlerFunc(s.handleGetArtifact)))
+	s.mux.Handle("GET /api/v1/runs/{id}/steps/{stepId}/raw-output", s.RequireAuth(http.HandlerFunc(s.handleGetStepRawOutput)))
 	s.mux.Handle("GET /api/v1/widgets", s.RequireAuth(http.HandlerFunc(s.handleGetWidgets)))
 }
 
@@ -835,6 +836,53 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.serveArtifactFile(w, r, art)
+}
+
+func (s *Server) handleGetStepRawOutput(w http.ResponseWriter, r *http.Request) {
+	if _, ok := ActorFromContext(r.Context()); !ok {
+		writeUnauthorized(w)
+		return
+	}
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "store not initialized")
+		return
+	}
+	if strings.TrimSpace(s.artifactsDir) == "" {
+		writeError(w, http.StatusServiceUnavailable, "artifacts directory not configured")
+		return
+	}
+
+	runID := strings.TrimSpace(r.PathValue("id"))
+	stepID := strings.TrimSpace(r.PathValue("stepId"))
+	if runID == "" || stepID == "" {
+		writeError(w, http.StatusBadRequest, "run id and step id are required")
+		return
+	}
+
+	arts, err := s.store.ListArtifacts(r.Context(), runID)
+	if err != nil {
+		s.logger.Error("list artifacts for step raw output failed", "run_id", runID, "step_id", stepID, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to load step artifacts")
+		return
+	}
+
+	var matched *store.Artifact
+	for i := range arts {
+		if arts[i].StepID == stepID && arts[i].Kind == store.ArtifactKindRawOutput {
+			cp := arts[i]
+			matched = &cp
+		}
+	}
+	if matched == nil {
+		writeError(w, http.StatusNotFound, "raw output artifact not found for step")
+		return
+	}
+
+	s.serveArtifactFile(w, r, matched)
+}
+
+func (s *Server) serveArtifactFile(w http.ResponseWriter, r *http.Request, art *store.Artifact) {
 	resolved, statusCode, errMsg := resolveContainedArtifactPath(s.artifactsDir, art.ContentPath)
 	if errMsg != "" {
 		writeError(w, statusCode, errMsg)
@@ -847,7 +895,7 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "artifact file not found")
 			return
 		}
-		s.logger.Error("stat artifact file failed", "artifact_id", artifactID, "error", err)
+		s.logger.Error("stat artifact file failed", "artifact_id", art.ID, "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to access artifact file")
 		return
 	}
@@ -862,7 +910,7 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "artifact file not found")
 			return
 		}
-		s.logger.Error("open artifact file failed", "artifact_id", artifactID, "error", err)
+		s.logger.Error("open artifact file failed", "artifact_id", art.ID, "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to open artifact file")
 		return
 	}
@@ -871,6 +919,9 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Type", safeArtifactContentType(resolved))
 	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+	if dl := strings.TrimSpace(r.URL.Query().Get("download")); dl == "1" || strings.EqualFold(dl, "true") {
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(resolved)))
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, f)
 }

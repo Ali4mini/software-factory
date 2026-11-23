@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"modernc.org/sqlite"
 )
@@ -21,6 +22,45 @@ import (
 var migrationsFS embed.FS
 
 const sqliteConstraintUnique = 2067
+
+const (
+	// ArtifactKindRawOutput is the artifact kind for persisted raw agent/harness outputs.
+	ArtifactKindRawOutput = "raw_output"
+	// MaxInlineRawOutputBytes caps the inline preview stored in step summary_json.
+	// The full untruncated output is always preserved in the artifact file store.
+	MaxInlineRawOutputBytes = 4096
+)
+
+// RawAgentOutput is the structured payload persisted in raw_output artifacts for every
+// harness or agent step (including succeeded, failed, and parse-error runs).
+type RawAgentOutput struct {
+	StepName   string `json:"step_name"`
+	Harness    string `json:"harness,omitempty"`
+	Model      string `json:"model,omitempty"`
+	ExitCode   int    `json:"exit_code"`
+	TimedOut   bool   `json:"timed_out,omitempty"`
+	DurationMS int64  `json:"duration_ms,omitempty"`
+	Stdout     string `json:"stdout"`
+	Stderr     string `json:"stderr"`
+	ParsedText string `json:"parsed_text,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// TruncateInlinePreview caps s to at most maxBytes on a valid UTF-8 rune boundary
+// and reports whether truncation occurred.
+func TruncateInlinePreview(s string, maxBytes int) (string, bool) {
+	if maxBytes <= 0 {
+		return "", len(s) > 0
+	}
+	if len(s) <= maxBytes {
+		return s, false
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut], true
+}
 
 var (
 	// ErrDuplicateIssue is returned when creating a run for an issue_number that already exists.
