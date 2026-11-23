@@ -29,7 +29,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	configPath := fs.String("config", "", "optional path to factory.yaml (auto-populates repo, default-branch, and harness checks)")
+	configPath := fs.String("config", envOrDefault("FACTORY_CONFIG", ""), "optional path to factory.yaml (auto-populates repo, default-branch, git signing, and harness checks)")
 	repo := fs.String("repo", envOrDefault("FACTORY_GITHUB_REPO", ""), "target GitHub repository in owner/repo format (required unless set in --config or --ports-only)")
 	defaultBranch := fs.String("default-branch", "", "repository default branch to check protection on (defaults to main or --config)")
 	botToken := fs.String("bot-token", os.Getenv("FACTORY_GITHUB_TOKEN"), "factory bot GitHub PAT (or FACTORY_GITHUB_TOKEN env)")
@@ -53,6 +53,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
+	var gitSigning config.GitSigningConfig
 	resolvedRepo := strings.TrimSpace(*repo)
 	resolvedBranch := strings.TrimSpace(*defaultBranch)
 	resolvedOAuth := strings.TrimSpace(*oauthMountPath)
@@ -83,6 +84,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 		if configUsesHarness(cfg, "cursor") {
 			cursorRequired = true
 		}
+		gitSigning = cfg.Git.Signing
 	}
 
 	if resolvedBranch == "" {
@@ -171,6 +173,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 		CoreBindAddr:            resolvedBindAddr,
 		DashboardAddr:           resolvedDashAddr,
 		PortProber:              prober,
+		GitSigning:              gitSigning,
 	})
 
 	if *asJSON {

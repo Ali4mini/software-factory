@@ -453,6 +453,12 @@ describe("Phase 4 Control-Plane Dashboard Pages", () => {
           dashboard_addr: "127.0.0.1:8083",
           dashboard_port: 8083,
         },
+        git_signing: {
+          enabled: true,
+          method: "ssh",
+          sign_tags: true,
+          key_configured: true,
+        },
       })
     );
 
@@ -469,6 +475,9 @@ describe("Phase 4 Control-Plane Dashboard Pages", () => {
     expect(screen.getByText("internal/auth/**")).toBeInTheDocument();
     expect(screen.getByText("go test ./...")).toBeInTheDocument();
     expect(screen.getByText("0.4.0")).toBeInTheDocument();
+    expect(screen.getByText("Git Commit Signing")).toBeInTheDocument();
+    expect(screen.getByText("method: ssh")).toBeInTheDocument();
+    expect(screen.getByText("key configured")).toBeInTheDocument();
 
     // Strictly zero edit/save/write buttons or mutable form controls
     expect(screen.queryByRole("button", { name: /edit|save|write|apply|update/i })).not.toBeInTheDocument();

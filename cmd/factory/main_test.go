@@ -750,4 +750,48 @@ func TestResolveToolBinaryPath(t *testing.T) {
 	}
 }
 
+func TestRunServe_FailsLoudlyWhenGitSigningKeyMissing(t *testing.T) {
+	t.Setenv("FACTORY_GIT_SIGNING_KEY", "")
+	t.Setenv("CUSTOM_MISSING_SIGNING_KEY", "")
+
+	cfgPath := filepath.Join(t.TempDir(), "factory.yaml")
+	cfgYAML := `
+api_version: v1
+project:
+  name: signing-test
+  repo: owner/signing-test
+git:
+  signing:
+    enabled: true
+    method: ssh
+    key_env: CUSTOM_MISSING_SIGNING_KEY
+verify:
+  test: "go test ./..."
+  lint: "go vet ./..."
+crew:
+  planner:
+    tiers:
+      - { model: claude-sonnet-4-6 }
+  coder:
+    tiers:
+      - { model: claude-sonnet-4-6 }
+  reviewer:
+    tiers:
+      - { model: claude-sonnet-4-6 }
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stderr bytes.Buffer
+	err := runServe([]string{"--config", cfgPath, "--state-dir", t.TempDir()}, &stderr)
+	if err == nil {
+		t.Fatalf("expected runServe to fail loudly when git.signing.enabled=true and key missing")
+	}
+	if !strings.Contains(err.Error(), "git commit signing preflight failed") || !strings.Contains(err.Error(), "CUSTOM_MISSING_SIGNING_KEY") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+
 

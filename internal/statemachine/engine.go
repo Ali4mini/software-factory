@@ -1531,6 +1531,7 @@ func (e *Engine) runAgentStep(
 		Command:          cmd,
 		WorkDir:          containerWorkDir,
 		ExtraEnv:         extraEnv,
+		DisableSigning:   params.Step != "build",
 		ToolBridgeSocket: rt.toolBridgeSocket,
 		ToolBinaryPath:   rt.toolBinaryPath,
 		MCPConfigPath:    rt.mcpConfigPath,

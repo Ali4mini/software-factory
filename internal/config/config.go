@@ -15,10 +15,15 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// DefaultGitSigningKeyEnv is the default environment variable inspected when
+// git.signing.enabled is true and neither key_env nor key_path is specified.
+const DefaultGitSigningKeyEnv = "FACTORY_GIT_SIGNING_KEY"
+
 // Config represents the v1 factory.yaml project configuration.
 type Config struct {
 	APIVersion string           `yaml:"api_version" json:"api_version"`
 	Project    ProjectConfig    `yaml:"project" json:"project"`
+	Git        GitConfig        `yaml:"git,omitempty" json:"git,omitempty"`
 	Sandbox    SandboxConfig    `yaml:"sandbox" json:"sandbox"`
 	Verify     VerifyConfig     `yaml:"verify" json:"verify"`
 	Crew       CrewConfig       `yaml:"crew" json:"crew"`
@@ -26,6 +31,31 @@ type Config struct {
 	Retro      RetroConfig      `yaml:"retro" json:"retro"`
 	Preemption PreemptionConfig `yaml:"preemption" json:"preemption"`
 	Plugins    []PluginDecl     `yaml:"plugins" json:"plugins"`
+}
+
+// GitConfig defines repository git behavior such as commit and tag signing.
+type GitConfig struct {
+	Signing GitSigningConfig `yaml:"signing,omitempty" json:"signing"`
+}
+
+// GitSigningConfig defines commit and tag signing settings.
+// Private key material MUST NEVER be placed in factory.yaml; supply keys via
+// KeyEnv (environment variable) or KeyPath (mounted secret file).
+type GitSigningConfig struct {
+	Enabled  bool   `yaml:"enabled" json:"enabled"`
+	Method   string `yaml:"method,omitempty" json:"method,omitempty"`
+	KeyEnv   string `yaml:"key_env,omitempty" json:"key_env,omitempty"`
+	KeyPath  string `yaml:"key_path,omitempty" json:"key_path,omitempty"`
+	SignTags bool   `yaml:"sign_tags" json:"sign_tags"`
+}
+
+// EffectiveKeyEnv returns the configured environment variable name, defaulting
+// to DefaultGitSigningKeyEnv when KeyEnv is empty.
+func (s GitSigningConfig) EffectiveKeyEnv() string {
+	if v := strings.TrimSpace(s.KeyEnv); v != "" {
+		return v
+	}
+	return DefaultGitSigningKeyEnv
 }
 
 // ProjectConfig defines repository identity and GitHub label conventions.
@@ -169,6 +199,12 @@ func defaultConfig() Config {
 			WaitingLabel:  "factory:waiting-human",
 			RiskyLabel:    "factory:needs-human",
 		},
+		Git: GitConfig{
+			Signing: GitSigningConfig{
+				Enabled:  false,
+				SignTags: true,
+			},
+		},
 		Sandbox: SandboxConfig{
 			DevcontainerDir: ".devcontainer",
 			CPULimit:        "2.0",
@@ -261,6 +297,10 @@ func (c *Config) Validate() error {
 	}
 	if strings.TrimSpace(c.Project.DefaultBranch) == "" {
 		return errors.New("project.default_branch is required")
+	}
+
+	if err := validateGitSigning(c.Git.Signing); err != nil {
+		return err
 	}
 
 	if strings.TrimSpace(c.Sandbox.DevcontainerDir) == "" {
@@ -603,4 +643,57 @@ func isValidReasoningEffort(e string) bool {
 	default:
 		return false
 	}
+}
+
+func validateGitSigning(s GitSigningConfig) error {
+	for _, field := range []struct {
+		name string
+		val  string
+	}{
+		{name: "git.signing.method", val: s.Method},
+		{name: "git.signing.key_env", val: s.KeyEnv},
+		{name: "git.signing.key_path", val: s.KeyPath},
+	} {
+		if containsInlineKeyMaterial(field.val) {
+			return fmt.Errorf("%s must not contain inline private key material; supply signing keys via environment variable or mounted secret file", field.name)
+		}
+	}
+
+	if envName := strings.TrimSpace(s.KeyEnv); envName != "" && !isValidEnvVarName(envName) {
+		return fmt.Errorf("git.signing.key_env must be a valid environment variable name, got %q", s.KeyEnv)
+	}
+
+	method := strings.ToLower(strings.TrimSpace(s.Method))
+	if method != "" && method != "ssh" && method != "gpg" {
+		return fmt.Errorf("git.signing.method must be one of ssh|gpg, got %q", s.Method)
+	}
+	if s.Enabled && method == "" {
+		return errors.New("git.signing.method is required when git.signing.enabled is true (must be ssh or gpg)")
+	}
+	return nil
+}
+
+func containsInlineKeyMaterial(raw string) bool {
+	if strings.ContainsAny(raw, "\r\n") {
+		return true
+	}
+	return strings.Contains(strings.ToUpper(raw), "-----BEGIN")
+}
+
+func isValidEnvVarName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
 }

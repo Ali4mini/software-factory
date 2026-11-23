@@ -943,3 +943,121 @@ retro:
 		})
 	}
 }
+
+func TestLoadConfig_GitSigning(t *testing.T) {
+	t.Run("disabled by default with sign_tags true", func(t *testing.T) {
+		p := writeTempFile(t, "factory.yaml", minimalValidYAML)
+		cfg, err := Load(p)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.Git.Signing.Enabled {
+			t.Fatalf("expected git.signing.enabled=false by default")
+		}
+		if !cfg.Git.Signing.SignTags {
+			t.Fatalf("expected git.signing.sign_tags=true by default")
+		}
+		if got := cfg.Git.Signing.EffectiveKeyEnv(); got != DefaultGitSigningKeyEnv {
+			t.Fatalf("EffectiveKeyEnv() = %q, want %q", got, DefaultGitSigningKeyEnv)
+		}
+	})
+
+	t.Run("valid ssh signing with key_env and sign_tags false", func(t *testing.T) {
+		yamlData := minimalValidYAML + `
+git:
+  signing:
+    enabled: true
+    method: ssh
+    key_env: MY_SIGNING_KEY
+    sign_tags: false
+`
+		p := writeTempFile(t, "factory.yaml", yamlData)
+		cfg, err := Load(p)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if !cfg.Git.Signing.Enabled || cfg.Git.Signing.Method != "ssh" || cfg.Git.Signing.KeyEnv != "MY_SIGNING_KEY" || cfg.Git.Signing.SignTags {
+			t.Fatalf("unexpected git.signing config: %+v", cfg.Git.Signing)
+		}
+		if got := cfg.Git.Signing.EffectiveKeyEnv(); got != "MY_SIGNING_KEY" {
+			t.Fatalf("EffectiveKeyEnv() = %q, want MY_SIGNING_KEY", got)
+		}
+	})
+
+	t.Run("valid gpg signing with key_path", func(t *testing.T) {
+		yamlData := minimalValidYAML + `
+git:
+  signing:
+    enabled: true
+    method: gpg
+    key_path: /run/secrets/gpg_signing_key
+`
+		p := writeTempFile(t, "factory.yaml", yamlData)
+		cfg, err := Load(p)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if !cfg.Git.Signing.Enabled || cfg.Git.Signing.Method != "gpg" || cfg.Git.Signing.KeyPath != "/run/secrets/gpg_signing_key" || !cfg.Git.Signing.SignTags {
+			t.Fatalf("unexpected git.signing config: %+v", cfg.Git.Signing)
+		}
+	})
+
+	t.Run("rejects enabled without method", func(t *testing.T) {
+		yamlData := minimalValidYAML + `
+git:
+  signing:
+    enabled: true
+`
+		p := writeTempFile(t, "factory.yaml", yamlData)
+		if _, err := Load(p); err == nil {
+			t.Fatalf("expected error when git.signing.enabled=true without method")
+		}
+	})
+
+	t.Run("rejects invalid method", func(t *testing.T) {
+		yamlData := minimalValidYAML + `
+git:
+  signing:
+    enabled: true
+    method: x509
+`
+		p := writeTempFile(t, "factory.yaml", yamlData)
+		if _, err := Load(p); err == nil {
+			t.Fatalf("expected error for unsupported git.signing.method")
+		}
+	})
+
+	t.Run("rejects inline private key in key_env or key_path", func(t *testing.T) {
+		cases := []string{
+			minimalValidYAML + `
+git:
+  signing:
+    enabled: true
+    method: ssh
+    key_env: "-----BEGIN OPENSSH PRIVATE KEY-----"
+`,
+			minimalValidYAML + `
+git:
+  signing:
+    enabled: false
+    key_path: |
+      -----BEGIN OPENSSH PRIVATE KEY-----
+      b3BlbnNzaC1rZXktdjE=
+      -----END OPENSSH PRIVATE KEY-----
+`,
+			minimalValidYAML + `
+git:
+  signing:
+    enabled: true
+    method: ssh
+    key_env: "/run/secrets/not-an-env-name"
+`,
+		}
+		for i, tc := range cases {
+			p := writeTempFile(t, "factory.yaml", tc)
+			if _, err := Load(p); err == nil {
+				t.Fatalf("case %d: expected validation error for inline key / invalid key_env", i)
+			}
+		}
+	})
+}

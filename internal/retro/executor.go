@@ -20,6 +20,7 @@ import (
 	"unicode"
 
 	"github.com/Ali4mini/software-factory/internal/config"
+	"github.com/Ali4mini/software-factory/internal/gitsign"
 	"github.com/Ali4mini/software-factory/internal/harness"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
 	"github.com/Ali4mini/software-factory/internal/sandbox"
@@ -834,7 +835,7 @@ func (e *Executor) executeProjectPR(
 	}
 
 	title := fallbackTitle(prop.Title, fmt.Sprintf("Retro fix for pattern %s", shortHash(patternHash)))
-	if err := commitWorkspaceIfGitRepo(ctx, wsDir, "retro: "+title); err != nil {
+	if err := commitWorkspaceIfGitRepo(ctx, wsDir, "retro: "+title, e.cfg.Git.Signing); err != nil {
 		outcome.Outcome = "error"
 		outcome.Error = fmt.Sprintf("commit changes: %v", err)
 		return outcome
@@ -1359,7 +1360,7 @@ func sanitizeWorkspaceRelPath(p string) (string, error) {
 	return cleaned, nil
 }
 
-func commitWorkspaceIfGitRepo(ctx context.Context, wsDir, message string) error {
+func commitWorkspaceIfGitRepo(ctx context.Context, wsDir, message string, signing config.GitSigningConfig) error {
 	if info, err := os.Stat(filepath.Join(wsDir, ".git")); err != nil || !info.IsDir() {
 		return nil
 	}
@@ -1378,13 +1379,26 @@ func commitWorkspaceIfGitRepo(ctx context.Context, wsDir, message string) error 
 		return fmt.Errorf("git add: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 
-	commitCmd := exec.CommandContext(
-		ctx,
-		"git", "-C", wsDir,
+	signSess, err := gitsign.Prepare(signing, gitsign.PrepareOptions{})
+	if err != nil {
+		return fmt.Errorf("prepare git signing: %w", err)
+	}
+	defer func() { _ = signSess.Close() }()
+
+	commitArgs := []string{
+		"-C", wsDir,
 		"-c", "user.name=Software Factory Retro",
 		"-c", "user.email=factory-retro@users.noreply.github.com",
-		"commit", "-m", message,
-	)
+	}
+	if signSess != nil {
+		commitArgs = append(commitArgs, signSess.GitConfigArgs()...)
+	}
+	commitArgs = append(commitArgs, "commit", "-m", message)
+
+	commitCmd := exec.CommandContext(ctx, "git", commitArgs...)
+	if extraEnv := signSess.Env(); len(extraEnv) > 0 {
+		commitCmd.Env = append(os.Environ(), extraEnv...)
+	}
 	if out, err := commitCmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git commit: %w: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -1578,12 +1592,13 @@ func (c *pluginRetroClassifier) Classify(ctx context.Context, req ClassifyReques
 	}
 
 	execRes, err := c.sandbox.RunInSandbox(ctx, sandbox.ExecRequest{
-		RunID:        req.RunID,
-		Project:      c.cfg.Project.Name,
-		WorkspaceDir: wsDir,
-		Command:      cmd,
-		WorkDir:      containerWorkDir,
-		ExtraEnv:     extraEnv,
+		RunID:          req.RunID,
+		Project:        c.cfg.Project.Name,
+		WorkspaceDir:   wsDir,
+		Command:        cmd,
+		WorkDir:        containerWorkDir,
+		ExtraEnv:       extraEnv,
+		DisableSigning: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("run retro in sandbox: %w", err)

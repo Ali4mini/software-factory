@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/Ali4mini/software-factory/internal/gitsign"
 )
 
 // PrepareWorkspace clones repoHTTPS on baseBranch into a dedicated host directory
@@ -194,6 +196,79 @@ func (r *Runner) PushBranch(ctx context.Context, workspaceDir, branch, token str
 	return nil
 }
 
+// CommitWorkspace stages all changes in workspaceDir and creates a commit with
+// message, transiently applying git commit signing settings when enabled.
+func (r *Runner) CommitWorkspace(ctx context.Context, workspaceDir, authorName, authorEmail, message string) error {
+	if strings.TrimSpace(workspaceDir) == "" {
+		return errors.New("workspaceDir is required")
+	}
+	if strings.TrimSpace(message) == "" {
+		return errors.New("commit message is required")
+	}
+	if _, err := runGit(ctx, workspaceDir, "", "add", "-A"); err != nil {
+		return fmt.Errorf("git add: %w", err)
+	}
+
+	signSess, err := gitsign.Prepare(r.gitSigning, gitsign.PrepareOptions{
+		LookupEnv: r.lookupEnv,
+	})
+	if err != nil {
+		return fmt.Errorf("prepare git signing: %w", err)
+	}
+	defer func() { _ = signSess.Close() }()
+
+	var extraConfig []string
+	if name := strings.TrimSpace(authorName); name != "" {
+		extraConfig = append(extraConfig, "-c", "user.name="+name)
+	}
+	if email := strings.TrimSpace(authorEmail); email != "" {
+		extraConfig = append(extraConfig, "-c", "user.email="+email)
+	}
+	if signSess != nil {
+		extraConfig = append(extraConfig, signSess.GitConfigArgs()...)
+	}
+
+	if _, err := runGitWithConfig(ctx, workspaceDir, "", extraConfig, signSess.Env(), "commit", "-m", message); err != nil {
+		return fmt.Errorf("git commit: %w", err)
+	}
+	return nil
+}
+
+// TagWorkspace creates an annotated git tag in workspaceDir, transiently
+// applying git tag signing settings when signing and sign_tags are enabled.
+func (r *Runner) TagWorkspace(ctx context.Context, workspaceDir, tagName, message string) error {
+	if strings.TrimSpace(workspaceDir) == "" {
+		return errors.New("workspaceDir is required")
+	}
+	if strings.TrimSpace(tagName) == "" {
+		return errors.New("tagName is required")
+	}
+	if err := validateNoLeadingDash("tagName", tagName); err != nil {
+		return err
+	}
+	if strings.TrimSpace(message) == "" {
+		return errors.New("tag message is required")
+	}
+
+	signSess, err := gitsign.Prepare(r.gitSigning, gitsign.PrepareOptions{
+		LookupEnv: r.lookupEnv,
+	})
+	if err != nil {
+		return fmt.Errorf("prepare git signing: %w", err)
+	}
+	defer func() { _ = signSess.Close() }()
+
+	var extraConfig []string
+	if signSess != nil {
+		extraConfig = append(extraConfig, signSess.GitConfigArgs()...)
+	}
+
+	if _, err := runGitWithConfig(ctx, workspaceDir, "", extraConfig, signSess.Env(), "tag", "-a", tagName, "-m", message); err != nil {
+		return fmt.Errorf("git tag %s: %w", tagName, err)
+	}
+	return nil
+}
+
 func resolveCompareRef(ctx context.Context, workspaceDir, baseBranch string) (string, error) {
 	candidates := []string{baseBranch, "origin/" + baseBranch}
 	var baseRef string
@@ -216,13 +291,18 @@ func resolveCompareRef(ctx context.Context, workspaceDir, baseBranch string) (st
 }
 
 func runGit(ctx context.Context, workDir, token string, subArgs ...string) (string, error) {
-	args := make([]string, 0, len(subArgs)+4)
+	return runGitWithConfig(ctx, workDir, token, nil, nil, subArgs...)
+}
+
+func runGitWithConfig(ctx context.Context, workDir, token string, extraConfig, extraEnv []string, subArgs ...string) (string, error) {
+	args := make([]string, 0, len(subArgs)+len(extraConfig)+4)
 	var encodedAuth string
 	if token != "" {
 		encodedAuth = base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
 		// Global -c BEFORE subcommand is transient and never written to .git/config.
 		args = append(args, "-c", "http.extraheader=AUTHORIZATION: basic "+encodedAuth)
 	}
+	args = append(args, extraConfig...)
 	if workDir != "" {
 		args = append(args, "-C", workDir)
 	}
@@ -230,6 +310,7 @@ func runGit(ctx context.Context, workDir, token string, subArgs ...string) (stri
 
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = append(cmd.Env, extraEnv...)
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
