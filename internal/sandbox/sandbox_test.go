@@ -874,6 +874,28 @@ func TestDocker_SweepOrphans_RemovesProjectContainersAndHandlesFallback(t *testi
 		}
 	})
 
+	t.Run("never removes the factory's own core or dashboard containers", func(t *testing.T) {
+		fake := &fakeDockerAPI{
+			listContainers: []container.Summary{
+				{ID: "infra-core", Labels: map[string]string{"factory.project": "my-web-app", "factory.role": "core"}},
+				{ID: "infra-dashboard", Labels: map[string]string{"factory.project": "my-web-app", "factory.role": "dashboard"}},
+				{ID: "orphan-run", Labels: map[string]string{"factory.project": "my-web-app", "factory.run": "run-123"}},
+			},
+		}
+		r := NewRunner(fake, config.SandboxConfig{}, t.TempDir())
+
+		removed, err := r.SweepOrphans(context.Background(), "my-web-app")
+		if err != nil {
+			t.Fatalf("SweepOrphans error = %v", err)
+		}
+		if len(removed) != 1 || removed[0] != "orphan-run" {
+			t.Fatalf("removed = %v, want [orphan-run]", removed)
+		}
+		if len(fake.removeCalls) != 1 || fake.removeCalls[0].ID != "orphan-run" {
+			t.Fatalf("removeCalls = %+v, want only orphan-run", fake.removeCalls)
+		}
+	})
+
 	t.Run("falls back to runner projectName when project argument is empty", func(t *testing.T) {
 		fake := &fakeDockerAPI{
 			listContainers: []container.Summary{
