@@ -391,6 +391,15 @@ export interface RetroAction {
   created_at: string;
 }
 
+export interface RetroRecentRun {
+  run_id: string;
+  mode?: string;
+  status: string;
+  error?: string;
+  raw_output_artifact_id?: string;
+  created_at: string;
+}
+
 export interface RetroStatusResponse {
   enabled: boolean;
   scan_cron: string;
@@ -400,6 +409,7 @@ export interface RetroStatusResponse {
   prs_used_last_7d: number;
   cap_remaining: number;
   actions: RetroAction[];
+  recent_runs?: RetroRecentRun[];
   running: boolean;
 }
 

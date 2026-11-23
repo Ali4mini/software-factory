@@ -709,6 +709,54 @@ func (s *Store) ListEvents(ctx context.Context, runID string, afterID int64) ([]
 	return events, nil
 }
 
+// ListEventsByType returns up to limit most recent events of the given eventType,
+// ordered newest first (id DESC).
+func (s *Store) ListEventsByType(ctx context.Context, eventType string, limit int) ([]Event, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, run_id, step_id, event_type, actor_type, actor_id, payload_json, created_at
+		FROM events
+		WHERE event_type = ?
+		ORDER BY id DESC
+		LIMIT ?`, eventType, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list events by type: %w", err)
+	}
+	defer rows.Close()
+
+	events := []Event{}
+	for rows.Next() {
+		var ev Event
+		var runIDNull, stepIDNull sql.NullString
+		var createdAtStr string
+		if err := rows.Scan(
+			&ev.ID,
+			&runIDNull,
+			&stepIDNull,
+			&ev.EventType,
+			&ev.ActorType,
+			&ev.ActorID,
+			&ev.PayloadJSON,
+			&createdAtStr,
+		); err != nil {
+			return nil, fmt.Errorf("store: scan event by type: %w", err)
+		}
+		ev.RunID = runIDNull.String
+		ev.StepID = stepIDNull.String
+		ev.CreatedAt, err = parseTime(createdAtStr)
+		if err != nil {
+			return nil, fmt.Errorf("store: parse event created_at: %w", err)
+		}
+		events = append(events, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate events by type: %w", err)
+	}
+	return events, nil
+}
+
 // SaveArtifact inserts or updates an artifact record.
 func (s *Store) SaveArtifact(ctx context.Context, art Artifact) error {
 	if art.ID == "" {

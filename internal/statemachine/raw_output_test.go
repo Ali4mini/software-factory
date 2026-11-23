@@ -567,3 +567,95 @@ func TestEngine_LargeRawOutputTruncatesInlinePreviewButPreservesFullArtifact(t *
 		t.Fatalf("expected full untruncated stdout in artifact store, len(got)=%d want=%d", len(full.Stdout), len(rawStdout))
 	}
 }
+
+func TestEngine_TimedOutStepNormalizesZeroExitCode(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "factory.db"))
+	if err != nil {
+		t.Fatalf("store.Open() failed: %v", err)
+	}
+	defer st.Close()
+
+	artifactsDir := t.TempDir()
+	runID := "run-raw-timeout"
+	if err := st.CreateRun(ctx, store.Run{
+		ID:          runID,
+		IssueNumber: 99,
+		IssueTitle:  "Timed out planner step",
+		IssueURL:    "https://github.com/acme/demo/issues/99",
+		Branch:      "factory/issue-99",
+		Status:      "queued",
+		CurrentStep: "spec",
+	}); err != nil {
+		t.Fatalf("CreateRun failed: %v", err)
+	}
+
+	sb := &rawTestSandbox{
+		wsBase: t.TempDir(),
+		onExec: func(_ sandbox.ExecRequest, _ int) (sandbox.ExecResult, error) {
+			return sandbox.ExecResult{
+				ExitCode: 0,
+				TimedOut: true,
+				Stdout:   "partial output before timeout",
+				Stderr:   "context deadline exceeded",
+				Duration: 30 * time.Second,
+			}, fmt.Errorf("step timed out")
+		},
+	}
+
+	plugins := &rawTestPlugins{
+		handler: func(pluginName, method string, _ map[string]any) (any, error) {
+			switch pluginName {
+			case "planner":
+				return pluginhost.AgentRunResult{Status: "ok", Prompt: "Plan issue #99"}, nil
+			case "github":
+				return map[string]any{"comment_id": 1}, nil
+			default:
+				return nil, fmt.Errorf("unexpected plugin %s.%s", pluginName, method)
+			}
+		},
+	}
+
+	eng := statemachine.NewEngine(statemachine.EngineDeps{
+		Config:      rawTestConfig(),
+		Store:       st,
+		Sandbox:     sb,
+		Plugins:     plugins,
+		ArtifactDir: artifactsDir,
+	})
+	if err := eng.ExecuteRun(ctx, runID); err != nil {
+		t.Fatalf("ExecuteRun returned unexpected error: %v", err)
+	}
+
+	steps, err := st.ListSteps(ctx, runID)
+	if err != nil || len(steps) != 1 {
+		t.Fatalf("ListSteps = %+v, err=%v", steps, err)
+	}
+	var sum struct {
+		RawOutputArtifactPath string `json:"raw_output_artifact_path"`
+		ExitCode              int    `json:"exit_code"`
+	}
+	if err := json.Unmarshal([]byte(steps[0].SummaryJSON), &sum); err != nil {
+		t.Fatalf("unmarshal step summary: %v", err)
+	}
+	if sum.ExitCode != -1 {
+		t.Fatalf("step summary exit_code = %d, want -1 when timed out with exit 0", sum.ExitCode)
+	}
+
+	rawBytes, err := os.ReadFile(sum.RawOutputArtifactPath)
+	if err != nil {
+		t.Fatalf("read artifact file: %v", err)
+	}
+	var full store.RawAgentOutput
+	if err := json.Unmarshal(rawBytes, &full); err != nil {
+		t.Fatalf("unmarshal full artifact: %v", err)
+	}
+	if !full.TimedOut {
+		t.Fatalf("expected timed_out=true in raw output artifact")
+	}
+	if full.ExitCode != -1 {
+		t.Fatalf("raw output artifact exit_code = %d, want -1", full.ExitCode)
+	}
+}

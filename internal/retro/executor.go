@@ -1744,6 +1744,10 @@ func (c *pluginRetroClassifier) saveRawOutputArtifact(ctx context.Context, runID
 		artifactDir = filepath.Join(os.TempDir(), "factory-artifacts")
 	}
 
+	if payload.TimedOut && payload.ExitCode == 0 {
+		payload.ExitCode = -1
+	}
+
 	rawJSON, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		c.logger.Warn("failed to marshal retro raw output", "run_id", runID, "error", err)

@@ -1,4 +1,12 @@
-import { FormEvent, Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import {
+  FormEvent,
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ArrowLeft,
   CheckCircle2,
@@ -32,7 +40,6 @@ import {
   fetchRunArtifact,
   fetchRunDetail,
   fetchRunEvents,
-  getRunArtifactUrl,
   rerunRun,
 } from "../api/client";
 import { useEventStream } from "../hooks/useEventStream";
@@ -47,6 +54,10 @@ import {
   runStatusBadgeClasses,
   sanitizeExternalUrl,
 } from "../utils/format";
+import {
+  downloadArtifactAuthenticated,
+  parseRawOutputContent,
+} from "../utils/rawOutput";
 
 export interface RunDetailPageProps {
   runId: string;
@@ -74,37 +85,6 @@ function parseStepSummary(raw?: string): StepSummary {
   } catch {
     return {};
   }
-}
-
-function parseRawOutputContent(text: string): RawAgentOutput | null {
-  try {
-    const obj = JSON.parse(text) as Partial<RawAgentOutput>;
-    if (
-      obj &&
-      typeof obj === "object" &&
-      (typeof obj.stdout === "string" ||
-        typeof obj.stderr === "string" ||
-        typeof obj.exit_code === "number")
-    ) {
-      return {
-        step_name: typeof obj.step_name === "string" ? obj.step_name : "",
-        harness: typeof obj.harness === "string" ? obj.harness : undefined,
-        model: typeof obj.model === "string" ? obj.model : undefined,
-        exit_code: typeof obj.exit_code === "number" ? obj.exit_code : 0,
-        timed_out: Boolean(obj.timed_out),
-        duration_ms:
-          typeof obj.duration_ms === "number" ? obj.duration_ms : undefined,
-        stdout: typeof obj.stdout === "string" ? obj.stdout : "",
-        stderr: typeof obj.stderr === "string" ? obj.stderr : "",
-        parsed_text:
-          typeof obj.parsed_text === "string" ? obj.parsed_text : undefined,
-        error: typeof obj.error === "string" ? obj.error : undefined,
-      };
-    }
-  } catch {
-    // Non-JSON raw artifact; fall back to plain text rendering.
-  }
-  return null;
 }
 
 function parseEventRawOutputArtifactId(payloadJson?: string): string | null {
@@ -165,6 +145,12 @@ export function RunDetailPage({
   const [rawOutputsByArtifactId, setRawOutputsByArtifactId] = useState<
     Record<string, RawOutputCacheEntry>
   >({});
+  const rawOutputRequestStateRef = useRef<Map<string, "loading" | "loaded">>(
+    new Map()
+  );
+  const [downloadingArtifactId, setDownloadingArtifactId] = useState<
+    string | null
+  >(null);
 
   const [answerText, setAnswerText] = useState("");
   const [startTierInput, setStartTierInput] = useState<string>("");
@@ -224,6 +210,7 @@ export function RunDetailPage({
     setArtifactContent("");
     setExpandedStepIds({});
     setRawOutputsByArtifactId({});
+    rawOutputRequestStateRef.current.clear();
     void loadRunData();
   }, [loadRunData]);
 
@@ -332,24 +319,24 @@ export function RunDetailPage({
       if (!artifactId) {
         return;
       }
-      setRawOutputsByArtifactId((prev) => {
-        const existing = prev[artifactId];
-        if (existing && (existing.loading || existing.rawText !== null)) {
-          return prev;
-        }
-        return {
-          ...prev,
-          [artifactId]: {
-            loading: true,
-            error: null,
-            parsed: null,
-            rawText: null,
-          },
-        };
-      });
+      if (rawOutputRequestStateRef.current.has(artifactId)) {
+        return;
+      }
+      rawOutputRequestStateRef.current.set(artifactId, "loading");
+
+      setRawOutputsByArtifactId((prev) => ({
+        ...prev,
+        [artifactId]: {
+          loading: true,
+          error: null,
+          parsed: null,
+          rawText: null,
+        },
+      }));
 
       fetchRunArtifact(runId, artifactId)
         .then((text) => {
+          rawOutputRequestStateRef.current.set(artifactId, "loaded");
           setRawOutputsByArtifactId((prev) => ({
             ...prev,
             [artifactId]: {
@@ -361,6 +348,7 @@ export function RunDetailPage({
           }));
         })
         .catch((err: unknown) => {
+          rawOutputRequestStateRef.current.delete(artifactId);
           setRawOutputsByArtifactId((prev) => ({
             ...prev,
             [artifactId]: {
@@ -380,15 +368,37 @@ export function RunDetailPage({
 
   const toggleStepRawOutput = useCallback(
     (stepId: string, artifactId?: string) => {
-      setExpandedStepIds((prev) => {
-        const nextOpen = !prev[stepId];
-        if (nextOpen && artifactId) {
-          loadRawOutputArtifact(artifactId);
-        }
-        return { ...prev, [stepId]: nextOpen };
-      });
+      const nextOpen = !expandedStepIds[stepId];
+      setExpandedStepIds((prev) => ({ ...prev, [stepId]: !prev[stepId] }));
+      if (nextOpen && artifactId) {
+        loadRawOutputArtifact(artifactId);
+      }
     },
-    [loadRawOutputArtifact]
+    [expandedStepIds, loadRawOutputArtifact]
+  );
+
+  const handleDownloadArtifact = useCallback(
+    async (artifactId: string, stepName: string) => {
+      setDownloadingArtifactId(artifactId);
+      try {
+        await downloadArtifactAuthenticated(
+          runId,
+          artifactId,
+          `${runId}-${stepName}-${artifactId}.json`
+        );
+      } catch (err) {
+        setActionError(
+          err instanceof Error
+            ? err.message
+            : "Failed to download raw output artifact"
+        );
+      } finally {
+        setDownloadingArtifactId((curr) =>
+          curr === artifactId ? null : curr
+        );
+      }
+    },
+    [runId]
   );
 
   const inspectRawOutputArtifact = useCallback(
@@ -920,17 +930,18 @@ export function RunDetailPage({
                                     <Terminal className="h-3.5 w-3.5 text-cyan-400" />
                                     <span>Raw Agent Output ({step.step_name})</span>
                                   </span>
-                                  {effectiveExitCode !== undefined && (
-                                    <span
-                                      className={`rounded-full border px-2 py-0.5 text-[10px] ${
-                                        effectiveExitCode === 0
-                                          ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                                          : "border-rose-500/40 bg-rose-500/10 text-rose-300"
-                                      }`}
-                                    >
-                                      exit {effectiveExitCode}
-                                    </span>
-                                  )}
+                                  {!parsedRaw?.timed_out &&
+                                    effectiveExitCode !== undefined && (
+                                      <span
+                                        className={`rounded-full border px-2 py-0.5 text-[10px] ${
+                                          effectiveExitCode === 0
+                                            ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                                            : "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                                        }`}
+                                      >
+                                        exit {effectiveExitCode}
+                                      </span>
+                                    )}
                                   {parsedRaw?.timed_out && (
                                     <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-200">
                                       timed out
@@ -954,18 +965,26 @@ export function RunDetailPage({
                                     >
                                       Open in Artifacts
                                     </button>
-                                    <a
-                                      href={getRunArtifactUrl(
-                                        runId,
-                                        rawArtifactId,
-                                        true
-                                      )}
-                                      download
-                                      className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] text-cyan-200 hover:bg-cyan-500/20"
+                                    <button
+                                      type="button"
+                                      disabled={
+                                        downloadingArtifactId === rawArtifactId
+                                      }
+                                      onClick={() =>
+                                        void handleDownloadArtifact(
+                                          rawArtifactId,
+                                          step.step_name
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-50"
                                     >
                                       <Download className="h-3 w-3" />
-                                      <span>Download full artifact</span>
-                                    </a>
+                                      <span>
+                                        {downloadingArtifactId === rawArtifactId
+                                          ? "Downloading..."
+                                          : "Download full artifact"}
+                                      </span>
+                                    </button>
                                   </div>
                                 )}
                               </div>

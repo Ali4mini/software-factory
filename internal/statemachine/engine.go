@@ -1619,7 +1619,7 @@ func (e *Engine) runAgentStep(
 			StepName:   step.StepName,
 			Harness:    params.Harness,
 			Model:      params.Model,
-			ExitCode:   execRes.ExitCode,
+			ExitCode:   normalizeRawExitCode(execRes.ExitCode, execRes.TimedOut),
 			TimedOut:   execRes.TimedOut,
 			DurationMS: execRes.Duration.Milliseconds(),
 			Stdout:     execRes.Stdout,
@@ -1641,7 +1641,7 @@ func (e *Engine) runAgentStep(
 			StepName:   step.StepName,
 			Harness:    params.Harness,
 			Model:      params.Model,
-			ExitCode:   execRes.ExitCode,
+			ExitCode:   normalizeRawExitCode(execRes.ExitCode, execRes.TimedOut),
 			TimedOut:   execRes.TimedOut,
 			DurationMS: execRes.Duration.Milliseconds(),
 			Stdout:     execRes.Stdout,
@@ -1664,7 +1664,7 @@ func (e *Engine) runAgentStep(
 		StepName:   step.StepName,
 		Harness:    params.Harness,
 		Model:      params.Model,
-		ExitCode:   execRes.ExitCode,
+		ExitCode:   normalizeRawExitCode(execRes.ExitCode, execRes.TimedOut),
 		TimedOut:   execRes.TimedOut,
 		DurationMS: execRes.Duration.Milliseconds(),
 		Stdout:     execRes.Stdout,
@@ -1988,6 +1988,13 @@ func (e *Engine) saveRawAgentOutput(ctx context.Context, runID string, step *sto
 	ref.ArtifactKind = art.Kind
 	ref.ArtifactPath = art.ContentPath
 	return ref
+}
+
+func normalizeRawExitCode(exitCode int, timedOut bool) int {
+	if timedOut && exitCode == 0 {
+		return -1
+	}
+	return exitCode
 }
 
 func (e *Engine) postComment(ctx context.Context, issueOrPR int, body string) error {
