@@ -33,21 +33,19 @@ crew:
   max_rounds_per_tier: 2
   planner:
     plugin: builtin/planner
-    harness: claude-code
+    harness: codex
     tiers:
-      - { model: claude-sonnet-4-6 }
-      - { model: claude-opus-4-6 }
+      - { model: sol-6.2 }
   coder:
     plugin: builtin/coder
-    harness: claude-code
+    harness: codex
     tiers:
-      - { model: claude-sonnet-4-6 }
-      - { model: claude-opus-4-6 }
+      - { model: sol-6.2 }
   reviewer:
     plugin: builtin/reviewer
-    harness: claude-code
+    harness: codex
     tiers:
-      - { model: claude-sonnet-4-6 }
+      - { model: sol-6.2 }
   release:
     plugin: builtin/release
     auto_merge: true
@@ -74,8 +72,8 @@ risk_policy:
 retro:
   enabled: true
   plugin: builtin/retro
-  harness: claude-code
-  model: claude-sonnet-4-6
+  harness: codex
+  model: sol-6.2
   scan_cron: "0 2 * * *"
   pr_cron: "0 3 * * 1"
   max_prs_per_week: 3
