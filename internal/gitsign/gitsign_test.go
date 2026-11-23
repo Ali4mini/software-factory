@@ -143,11 +143,37 @@ func TestValidateStartup_FailsLoudlyWhenKeyMissingOrUnreadable(t *testing.T) {
 		Method:  "ssh",
 	}, func(k string) (string, bool) {
 		if k == config.DefaultGitSigningKeyEnv {
-			return "/nonexistent/signing_key", true
+			return "/nonexistent/super-secret-path/signing_key", true
 		}
 		return "", false
 	}); err == nil {
 		t.Fatalf("expected error when env var points to missing file")
+	} else if strings.Contains(err.Error(), "super-secret-path") {
+		t.Fatalf("ValidateStartup error leaked raw env var value: %v", err)
+	}
+
+	// GPG key ID not present in empty keyring must fail loudly.
+	if _, err := exec.LookPath("gpg"); err == nil {
+		emptyGNUPG := t.TempDir()
+		if err := os.Chmod(emptyGNUPG, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		err := ValidateStartup(config.GitSigningConfig{
+			Enabled: true,
+			Method:  "gpg",
+		}, func(k string) (string, bool) {
+			switch k {
+			case config.DefaultGitSigningKeyEnv:
+				return "DEADBEEF00000000", true
+			case "GNUPGHOME":
+				return emptyGNUPG, true
+			default:
+				return "", false
+			}
+		})
+		if err == nil {
+			t.Fatalf("expected ValidateStartup to fail when GPG key ID is not in keyring")
+		}
 	}
 }
 
@@ -275,3 +301,107 @@ func TestRealSSHCommitAndTagSigning(t *testing.T) {
 		t.Fatalf(".git/config leaked signing configuration:\n%s", gitConfigBytes)
 	}
 }
+
+func TestRealGPGImportSignAndCleanup(t *testing.T) {
+	if _, err := exec.LookPath("gpg"); err != nil {
+		t.Skip("gpg not available")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+
+	tmpDir := t.TempDir()
+	genGNUPG := filepath.Join(tmpDir, "gen-gnupg")
+	if err := os.MkdirAll(genGNUPG, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	defer stopGPGAgent(genGNUPG)
+
+	batchSpec := `%no-protection
+Key-Type: eddsa
+Key-Curve: ed25519
+Name-Real: Factory Bot
+Name-Email: factory-bot@example.com
+Expire-Date: 0
+%commit
+`
+	genCmd := exec.Command("gpg", "--batch", "--homedir", genGNUPG, "--generate-key")
+	genCmd.Stdin = strings.NewReader(batchSpec)
+	if out, err := genCmd.CombinedOutput(); err != nil {
+		t.Skipf("gpg key generation unavailable in this environment: %v: %s", err, out)
+	}
+
+	exportCmd := exec.Command("gpg", "--batch", "--homedir", genGNUPG, "--armor", "--export-secret-keys", "factory-bot@example.com")
+	armoredPriv, err := exportCmd.Output()
+	if err != nil {
+		t.Fatalf("gpg export secret key: %v", err)
+	}
+
+	sess, err := Prepare(config.GitSigningConfig{
+		Enabled:  true,
+		Method:   "gpg",
+		SignTags: true,
+	}, PrepareOptions{
+		LookupEnv: func(k string) (string, bool) {
+			if k == config.DefaultGitSigningKeyEnv {
+				return string(armoredPriv), true
+			}
+			return "", false
+		},
+	})
+	if err != nil {
+		t.Fatalf("Prepare(gpg) error = %v", err)
+	}
+	if sess.SigningKey == "" || sess.GNUPGHome == "" {
+		t.Fatalf("expected non-empty gpg fingerprint and GNUPGHome, got %+v", sess)
+	}
+
+	// Verify ValidateStartup passes for the imported key ID in that GNUPGHOME.
+	if err := ValidateStartup(config.GitSigningConfig{
+		Enabled: true,
+		Method:  "gpg",
+	}, func(k string) (string, bool) {
+		switch k {
+		case config.DefaultGitSigningKeyEnv:
+			return sess.SigningKey, true
+		case "GNUPGHOME":
+			return sess.GNUPGHome, true
+		default:
+			return "", false
+		}
+	}); err != nil {
+		t.Fatalf("ValidateStartup(gpg keyID) unexpected error: %v", err)
+	}
+
+	// Create and verify a GPG-signed commit.
+	repoDir := filepath.Join(tmpDir, "gpg-repo")
+	runGit := func(extraEnv []string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Env = append(os.Environ(), extraEnv...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	runGit(nil, "init", repoDir)
+	runGit(nil, "-C", repoDir, "config", "user.name", "Factory Bot")
+	runGit(nil, "-C", repoDir, "config", "user.email", "factory-bot@example.com")
+	if err := os.WriteFile(filepath.Join(repoDir, "gpg.txt"), []byte("signed with gpg\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(nil, "-C", repoDir, "add", "gpg.txt")
+	commitArgs := append([]string{"-C", repoDir}, sess.GitConfigArgs()...)
+	commitArgs = append(commitArgs, "commit", "-m", "feat: gpg signed commit")
+	runGit(sess.Env(), commitArgs...)
+	runGit(sess.Env(), "-C", repoDir, "verify-commit", "HEAD")
+
+	// Close stops gpg-agent and cleans up ephemeral tempDir.
+	stagedGNUPG := sess.GNUPGHome
+	if err := sess.Close(); err != nil {
+		t.Fatalf("sess.Close() error = %v", err)
+	}
+	if _, err := os.Stat(stagedGNUPG); !os.IsNotExist(err) {
+		t.Fatalf("expected ephemeral GNUPGHOME %s to be deleted after Close()", stagedGNUPG)
+	}
+}
+

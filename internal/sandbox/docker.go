@@ -45,10 +45,12 @@ const (
 	SigningReadOnlyMount = "/run/factory-signing-ro"
 	// SigningWritableDir is the ephemeral container tmpfs directory holding 0600 signing key copies.
 	SigningWritableDir = "/run/factory-signing"
+	// SigningWorkSubdir is the user-owned 0700 subdir inside SigningWritableDir created at container start.
+	SigningWorkSubdir = "/run/factory-signing/work"
 	// ContainerSSHSigningKeyPath is the ephemeral tmpfs path for the SSH signing key inside devcontainers.
-	ContainerSSHSigningKeyPath = "/run/factory-signing/signing_key"
+	ContainerSSHSigningKeyPath = "/run/factory-signing/work/signing_key"
 	// ContainerGNUPGHomeDir is the ephemeral tmpfs path for the GPG keyring inside devcontainers.
-	ContainerGNUPGHomeDir = "/run/factory-signing/gnupg"
+	ContainerGNUPGHomeDir = "/run/factory-signing/work/gnupg"
 
 	containerRemoveTimeout = 15 * time.Second
 	containerLogsTimeout   = 5 * time.Second
@@ -266,8 +268,9 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 			stageBase = filepath.Join(r.ContainerStateDir, "signing")
 		}
 		signSess, err = gitsign.Prepare(r.gitSigning, gitsign.PrepareOptions{
-			LookupEnv: r.lookupEnv,
-			TempDir:   stageBase,
+			LookupEnv:    r.lookupEnv,
+			TempDir:      stageBase,
+			SandboxMount: true,
 		})
 		if err != nil {
 			return res, fmt.Errorf("prepare git signing for sandbox: %w", err)
@@ -402,7 +405,7 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 			hostCfg.Tmpfs[OAuthHomeDir] = "rw,nosuid,nodev,size=128m"
 		}
 		if signingNeedsTmpfs {
-			hostCfg.Tmpfs[SigningWritableDir] = "rw,noexec,nosuid,nodev,size=16m"
+			hostCfg.Tmpfs[SigningWritableDir] = "rw,noexec,nosuid,nodev,mode=1777,size=16m"
 		}
 	}
 
@@ -649,14 +652,20 @@ func wrapCommandWithSigningCopy(command []string, mode string) []string {
 	case "ssh":
 		script = fmt.Sprintf(
 			`set -e; mkdir -p %[1]s; chmod 0700 %[1]s; cp %[2]s/signing_key %[3]s; chmod 0600 %[3]s; exec "$@"`,
-			SigningWritableDir,
+			SigningWorkSubdir,
 			SigningReadOnlyMount,
 			ContainerSSHSigningKeyPath,
 		)
 	case "gpg":
 		script = fmt.Sprintf(
-			`set -e; mkdir -p %[1]s; chmod 0700 %[1]s; cp -R %[2]s/gnupg %[3]s; chmod -R go-rwx %[3]s; chmod 0700 %[3]s; exec "$@"`,
-			SigningWritableDir,
+			`set -e; mkdir -p %[1]s %[3]s; chmod 0700 %[1]s %[3]s; `+
+				`for f in %[2]s/gnupg/* %[2]s/gnupg/.[!.]*; do `+
+				`[ -e "$f" ] || continue; `+
+				`case "${f##*/}" in S.gpg-agent*|*.lock) continue ;; esac; `+
+				`[ -S "$f" ] && continue; `+
+				`cp -R "$f" %[3]s/; `+
+				`done; chmod -R go-rwx %[3]s; exec "$@"`,
+			SigningWorkSubdir,
 			SigningReadOnlyMount,
 			ContainerGNUPGHomeDir,
 		)

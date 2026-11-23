@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,14 +19,19 @@ import (
 type PrepareOptions struct {
 	// LookupEnv resolves environment variables (defaults to os.LookupEnv).
 	LookupEnv func(string) (string, bool)
-	// TempDir is the parent directory for ephemeral 0700 signing staging dirs
+	// TempDir is the parent directory for ephemeral signing staging dirs
 	// (defaults to os.TempDir()).
 	TempDir string
+	// SandboxMount stages ephemeral files readable by a non-root container user
+	// via a read-only bind mount so the container wrapper can copy them into an
+	// isolated 0700/0600 tmpfs directory owned by the container user.
+	SandboxMount bool
 }
 
 // Session holds an ephemeral, host-staged signing configuration ready for
 // git CLI invocations or read-only mounting into a sandbox container.
-// Callers MUST call Close() when finished to remove ephemeral key files.
+// Callers MUST call Close() when finished to stop any ephemeral gpg-agent
+// and remove ephemeral key files.
 type Session struct {
 	Method      string
 	SignTags    bool
@@ -62,10 +68,20 @@ func Prepare(cfg config.GitSigningConfig, opts PrepareOptions) (*Session, error)
 		return nil, err
 	}
 
+	dirMode := os.FileMode(0o700)
+	fileMode := os.FileMode(0o600)
+	if opts.SandboxMount {
+		dirMode = 0o755
+		fileMode = 0o444
+	}
+
 	baseTmp := strings.TrimSpace(opts.TempDir)
 	if baseTmp != "" {
-		if err := os.MkdirAll(baseTmp, 0o700); err != nil {
+		if err := os.MkdirAll(baseTmp, dirMode); err != nil {
 			return nil, fmt.Errorf("create signing staging base dir: %w", err)
+		}
+		if opts.SandboxMount {
+			_ = os.Chmod(baseTmp, dirMode)
 		}
 	}
 
@@ -75,17 +91,17 @@ func Prepare(cfg config.GitSigningConfig, opts PrepareOptions) (*Session, error)
 		if err != nil {
 			return nil, fmt.Errorf("create ephemeral signing dir: %w", err)
 		}
-		if err := os.Chmod(stageDir, 0o700); err != nil {
+		if err := os.Chmod(stageDir, dirMode); err != nil {
 			_ = os.RemoveAll(stageDir)
 			return nil, fmt.Errorf("chmod ephemeral signing dir: %w", err)
 		}
 		keyFile := filepath.Join(stageDir, "signing_key")
 		payload := ensureTrailingNewline(src.data)
-		if err := os.WriteFile(keyFile, payload, 0o600); err != nil {
+		if err := os.WriteFile(keyFile, payload, fileMode); err != nil {
 			_ = os.RemoveAll(stageDir)
 			return nil, fmt.Errorf("write ephemeral ssh signing key: %w", err)
 		}
-		if err := os.Chmod(keyFile, 0o600); err != nil {
+		if err := os.Chmod(keyFile, fileMode); err != nil {
 			_ = os.RemoveAll(stageDir)
 			return nil, fmt.Errorf("chmod ephemeral ssh signing key: %w", err)
 		}
@@ -110,8 +126,16 @@ func Prepare(cfg config.GitSigningConfig, opts PrepareOptions) (*Session, error)
 			}
 			keyID, err := importGPGPrivateKey(gnupgDir, src.data)
 			if err != nil {
+				stopGPGAgent(gnupgDir)
 				_ = os.RemoveAll(stageDir)
 				return nil, err
+			}
+			if opts.SandboxMount {
+				// Stop host gpg-agent before mounting into container so no stale sockets
+				// are exposed, and make staged files readable for container copy.
+				stopGPGAgent(gnupgDir)
+				_ = os.Chmod(stageDir, 0o755)
+				_ = makeDirReadableForSandbox(gnupgDir)
 			}
 			return &Session{
 				Method:     method,
@@ -146,13 +170,16 @@ func Prepare(cfg config.GitSigningConfig, opts PrepareOptions) (*Session, error)
 	}
 }
 
-// Close removes any ephemeral signing key files created by Prepare.
+// Close stops any ephemeral gpg-agent and removes ephemeral signing key files created by Prepare.
 func (s *Session) Close() error {
 	if s == nil {
 		return nil
 	}
 	s.closeOnce.Do(func() {
 		if s.tempDir != "" {
+			if s.Method == "gpg" && s.GNUPGHome != "" {
+				stopGPGAgent(s.GNUPGHome)
+			}
 			s.closeErr = os.RemoveAll(s.tempDir)
 		}
 	})
@@ -247,7 +274,8 @@ func ValidateStartup(cfg config.GitSigningConfig, lookupEnv func(string) (string
 	if err != nil {
 		return err
 	}
-	if _, err := resolveKeySource(cfg, method, lookupEnv); err != nil {
+	src, err := resolveKeySource(cfg, method, lookupEnv)
+	if err != nil {
 		return err
 	}
 	switch method {
@@ -258,6 +286,25 @@ func ValidateStartup(cfg config.GitSigningConfig, lookupEnv func(string) (string
 	case "gpg":
 		if _, err := exec.LookPath("gpg"); err != nil {
 			return fmt.Errorf("git signing method %q requires gpg on PATH: %w", method, err)
+		}
+		// When a GPG key ID (rather than inline armored private key material) is configured,
+		// verify that the secret key actually exists in the GPG keyring.
+		if !src.inline && !containsPEMBlock(string(src.data)) {
+			keyID := strings.TrimSpace(src.keyID)
+			if src.fromFile {
+				keyID = strings.TrimSpace(string(src.data))
+			}
+			if keyID == "" {
+				return errors.New("gpg signing key ID is empty")
+			}
+			lookup := lookupEnv
+			if lookup == nil {
+				lookup = os.LookupEnv
+			}
+			gnupgHome, _ := lookup("GNUPGHOME")
+			if err := verifyGPGSecretKeyPresent(keyID, strings.TrimSpace(gnupgHome)); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -329,13 +376,14 @@ func resolveKeySource(cfg config.GitSigningConfig, method string, lookupEnv func
 	}
 
 	// Check if the env var holds a path to a key file.
+	// Never format raw env values in error messages to prevent secret leakage.
 	if info, err := os.Stat(trimmed); err == nil {
 		if info.IsDir() {
-			return keySource{}, fmt.Errorf("git signing key referenced by %s (%q) is a directory, expected a key file", envName, trimmed)
+			return keySource{}, fmt.Errorf("git signing key referenced by %s is a directory, expected a key file", envName)
 		}
 		data, readErr := readNonEmptyFile(trimmed)
 		if readErr != nil {
-			return keySource{}, fmt.Errorf("git signing key file referenced by %s (%q) is unreadable: %w", envName, trimmed, readErr)
+			return keySource{}, fmt.Errorf("git signing key file referenced by %s is unreadable: %w", envName, readErr)
 		}
 		return keySource{
 			path:     trimmed,
@@ -343,7 +391,7 @@ func resolveKeySource(cfg config.GitSigningConfig, method string, lookupEnv func
 			fromFile: true,
 		}, nil
 	} else if looksLikePath(trimmed) {
-		return keySource{}, fmt.Errorf("git signing key file referenced by %s (%q) does not exist or is unreadable: %w", envName, trimmed, err)
+		return keySource{}, fmt.Errorf("git signing key file referenced by %s does not exist or is unreadable", envName)
 	}
 
 	if method == "gpg" {
@@ -413,4 +461,53 @@ func importGPGPrivateKey(gnupgDir string, keyData []byte) (string, error) {
 		}
 	}
 	return "", errors.New("imported gpg key contains no secret key fingerprint")
+}
+
+func verifyGPGSecretKeyPresent(keyID, gnupgHome string) error {
+	args := []string{"--batch"}
+	if gnupgHome != "" {
+		args = append(args, "--homedir", gnupgHome)
+	}
+	args = append(args, "--list-secret-keys", "--", keyID)
+	cmd := exec.Command("gpg", args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("gpg secret key not found in keyring: %w: %s", err, msg)
+		}
+		return fmt.Errorf("gpg secret key not found in keyring: %w", err)
+	}
+	return nil
+}
+
+func stopGPGAgent(gnupgDir string) {
+	if strings.TrimSpace(gnupgDir) == "" {
+		return
+	}
+	if _, err := exec.LookPath("gpgconf"); err != nil {
+		return
+	}
+	_ = exec.Command("gpgconf", "--homedir", gnupgDir, "--kill", "gpg-agent").Run()
+}
+
+func makeDirReadableForSandbox(root string) error {
+	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		info, statErr := d.Info()
+		if statErr != nil {
+			return nil
+		}
+		if info.Mode()&os.ModeSocket != 0 {
+			_ = os.Remove(p)
+			return nil
+		}
+		if d.IsDir() {
+			_ = os.Chmod(p, 0o755)
+			return nil
+		}
+		_ = os.Chmod(p, 0o444)
+		return nil
+	})
 }

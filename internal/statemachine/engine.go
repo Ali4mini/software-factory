@@ -75,6 +75,13 @@ type workingTreeResetter interface {
 	ResetWorkingTree(ctx context.Context, workspaceDir string) error
 }
 
+// workspaceCommitter is optionally implemented by SandboxRunner implementations
+// that commit any remaining uncommitted workspace changes (honoring git signing)
+// before pushing the branch during release.
+type workspaceCommitter interface {
+	CommitWorkspace(ctx context.Context, workspaceDir, authorName, authorEmail, message string) error
+}
+
 // PluginCaller abstracts JSON-RPC 2.0 plugin calls and lifecycle hook dispatch.
 type PluginCaller interface {
 	Call(ctx context.Context, pluginName, method string, params, out any) error
@@ -90,6 +97,7 @@ var (
 	_ SandboxRunner        = (*sandbox.Runner)(nil)
 	_ containerCleaner     = (*sandbox.Runner)(nil)
 	_ workingTreeResetter  = (*sandbox.Runner)(nil)
+	_ workspaceCommitter   = (*sandbox.Runner)(nil)
 	_ PluginCaller         = (*pluginhost.Host)(nil)
 	_ toolCapabilityLister = (*pluginhost.Host)(nil)
 )
@@ -1313,6 +1321,15 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 	_, _ = e.saveArtifact(ctx, run.ID, releaseStep.ID, "pr_body", "md", []byte(prBody), map[string]any{
 		"pr_title": prTitle,
 	})
+
+	if committer, ok := e.sandbox.(workspaceCommitter); ok {
+		if err := committer.CommitWorkspace(ctx, workspaceDir, "Software Factory", "factory-bot@users.noreply.github.com", prTitle); err != nil {
+			if ctx.Err() != nil {
+				return e.handleInterrupted(ctx, run, activeStep, cleanup)
+			}
+			return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("commit workspace failed: %v", err))
+		}
+	}
 
 	if err := e.sandbox.PushBranch(ctx, workspaceDir, run.Branch, e.githubToken); err != nil {
 		if ctx.Err() != nil {

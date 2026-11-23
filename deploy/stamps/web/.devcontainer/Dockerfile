@@ -9,7 +9,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     git \
+    gnupg \
     golang-go \
+    openssh-client \
   && rm -rf /var/lib/apt/lists/*
 
 RUN deluser --remove-home node >/dev/null 2>&1 || true \

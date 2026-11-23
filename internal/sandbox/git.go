@@ -63,6 +63,7 @@ func (r *Runner) PrepareWorkspace(ctx context.Context, runID, repoHTTPS, baseBra
 	// edits are preserved for verify/review. Callers re-running an interrupted build
 	// explicitly invoke ResetWorkingTree to discard partial dirty edits.
 	if r.canReuseWorkspace(ctx, wsDir, branch) {
+		ensureFallbackGitAuthor(ctx, wsDir)
 		return wsDir, nil
 	}
 
@@ -80,7 +81,18 @@ func (r *Runner) PrepareWorkspace(ctx context.Context, runID, repoHTTPS, baseBra
 		}
 	}
 
+	ensureFallbackGitAuthor(ctx, wsDir)
+
 	return wsDir, nil
+}
+
+func ensureFallbackGitAuthor(ctx context.Context, wsDir string) {
+	if out, err := runGit(ctx, wsDir, "", "config", "--get", "user.name"); err != nil || strings.TrimSpace(out) == "" {
+		_, _ = runGit(ctx, wsDir, "", "config", "user.name", "Software Factory")
+	}
+	if out, err := runGit(ctx, wsDir, "", "config", "--get", "user.email"); err != nil || strings.TrimSpace(out) == "" {
+		_, _ = runGit(ctx, wsDir, "", "config", "user.email", "factory-bot@users.noreply.github.com")
+	}
 }
 
 // ResetWorkingTree discards uncommitted tracked modifications (`git reset --hard HEAD`)
@@ -196,14 +208,23 @@ func (r *Runner) PushBranch(ctx context.Context, workspaceDir, branch, token str
 	return nil
 }
 
-// CommitWorkspace stages all changes in workspaceDir and creates a commit with
-// message, transiently applying git commit signing settings when enabled.
+// CommitWorkspace stages all uncommitted changes in workspaceDir and creates a
+// commit with message, transiently applying git commit signing settings when
+// enabled. When the working tree has no uncommitted changes, CommitWorkspace is
+// a no-op and returns nil.
 func (r *Runner) CommitWorkspace(ctx context.Context, workspaceDir, authorName, authorEmail, message string) error {
 	if strings.TrimSpace(workspaceDir) == "" {
 		return errors.New("workspaceDir is required")
 	}
 	if strings.TrimSpace(message) == "" {
 		return errors.New("commit message is required")
+	}
+	statusOut, err := runGit(ctx, workspaceDir, "", "status", "--porcelain")
+	if err != nil {
+		return fmt.Errorf("git status: %w", err)
+	}
+	if strings.TrimSpace(statusOut) == "" {
+		return nil
 	}
 	if _, err := runGit(ctx, workspaceDir, "", "add", "-A"); err != nil {
 		return fmt.Errorf("git add: %w", err)

@@ -375,15 +375,15 @@ func TestRunInSandbox_GitSigningSSHMountTmpfsAndCleanup(t *testing.T) {
 		t.Fatalf("expected DooD-translated host path in signing bind, got %q", foundSigningBind)
 	}
 
-	// 2. Verify tmpfs mount for ephemeral 0600 key copy.
-	if _, ok := call.HostConfig.Tmpfs[SigningWritableDir]; !ok {
-		t.Fatalf("expected tmpfs mount at %s, got %v", SigningWritableDir, call.HostConfig.Tmpfs)
+	// 2. Verify tmpfs mount for ephemeral 0600 key copy is writable by non-root container users.
+	if opts, ok := call.HostConfig.Tmpfs[SigningWritableDir]; !ok || !strings.Contains(opts, "mode=1777") {
+		t.Fatalf("expected tmpfs mount with mode=1777 at %s, got %v", SigningWritableDir, call.HostConfig.Tmpfs)
 	}
 
-	// 3. Verify command wraps signing copy with chmod 0600.
+	// 3. Verify command creates user-owned 0700 work subdir and wraps signing copy with chmod 0600.
 	joinedCmd := strings.Join(call.Config.Cmd, " ")
-	if !strings.Contains(joinedCmd, "chmod 0600 "+ContainerSSHSigningKeyPath) {
-		t.Fatalf("expected signing copy wrapper with chmod 0600, got cmd=%v", call.Config.Cmd)
+	if !strings.Contains(joinedCmd, "chmod 0700 "+SigningWorkSubdir) || !strings.Contains(joinedCmd, "chmod 0600 "+ContainerSSHSigningKeyPath) {
+		t.Fatalf("expected non-root-safe signing copy wrapper, got cmd=%v", call.Config.Cmd)
 	}
 
 	// 4. Verify GIT_CONFIG_COUNT env vars are injected and private key material is NOT in env.
