@@ -467,12 +467,12 @@ func (r *Runner) CleanupRun(ctx context.Context, runID string) error {
 
 // SweepOrphans lists all Docker containers (running or stopped) labeled with
 // `factory.project=<project>` (defaulting to the runner's configured project
-// when project is empty), forcefully removes each one along with its volumes,
-// and returns the removed container IDs. The factory's own infrastructure
-// containers — the core and dashboard services from the stamped Compose
-// stack, labeled `factory.role=core` / `factory.role=dashboard` — are never
-// removed: they carry the project label too, and sweeping them would make
-// the factory delete itself on startup.
+// when project is empty), forcefully removes each one that carries a non-empty
+// `factory.run` label along with its volumes, and returns the removed container
+// IDs. Project-labeled containers without `factory.run` — including the
+// factory's own core, dashboard, and any other infrastructure or sidecar
+// services from the stamped Compose stack — are left untouched regardless of
+// role.
 func (r *Runner) SweepOrphans(ctx context.Context, project string) ([]string, error) {
 	if r.docker == nil {
 		return nil, errors.New("docker client is nil")
@@ -498,7 +498,7 @@ func (r *Runner) SweepOrphans(ctx context.Context, project string) ([]string, er
 	removed := make([]string, 0, len(containers))
 	var errs []error
 	for _, ctr := range containers {
-		if role := ctr.Labels["factory.role"]; role == "core" || role == "dashboard" {
+		if strings.TrimSpace(ctr.Labels["factory.run"]) == "" {
 			continue
 		}
 		if rmErr := r.docker.ContainerRemove(ctx, ctr.ID, container.RemoveOptions{
