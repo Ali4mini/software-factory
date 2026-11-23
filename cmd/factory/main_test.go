@@ -371,14 +371,16 @@ func TestDeployComposeTemplateRendersValidYAML(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name string
-		data map[string]any
+		name     string
+		data     map[string]any
+		wantPort string
 	}{
 		{
 			name: "without oauth mount",
 			data: map[string]any{
 				"ProjectName": "demo-app",
 			},
+			wantPort: "8080",
 		},
 		{
 			name: "with oauth mount",
@@ -389,6 +391,15 @@ func TestDeployComposeTemplateRendersValidYAML(t *testing.T) {
 				"CoreCPULimit":    "1.5",
 				"CoreMemoryLimit": "2g",
 			},
+			wantPort: "8080",
+		},
+		{
+			name: "with custom core port",
+			data: map[string]any{
+				"ProjectName": "demo-app",
+				"CorePort":    8888,
+			},
+			wantPort: "8888",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -407,6 +418,7 @@ func TestDeployComposeTemplateRendersValidYAML(t *testing.T) {
 			if !ok || services["core"] == nil {
 				t.Fatalf("expected services.core in rendered compose YAML")
 			}
+			assertComposeCorePortWiring(t, tmplPath, buf.Bytes(), tc.wantPort)
 		})
 	}
 }

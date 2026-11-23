@@ -24,6 +24,7 @@ type stampTemplateData struct {
 	DefaultBranch   string
 	Image           string
 	OAuthMountPath  string
+	CorePort        int
 	CoreCPULimit    string
 	CoreMemoryLimit string
 }
@@ -40,6 +41,7 @@ func runStamp(args []string, stdout, stderr io.Writer) error {
 	defaultBranch := fsFlags.String("default-branch", "main", "repository default branch")
 	image := fsFlags.String("image", "software-factory:latest", "factory core container image")
 	oauthMount := fsFlags.String("oauth-mount", "", "optional host path for read-only OAuth credentials")
+	corePort := fsFlags.Int("core-port", 8080, "core API listen port (shared by core and dashboard upstream)")
 	force := fsFlags.Bool("force", false, "overwrite existing files in --out")
 
 	if err := fsFlags.Parse(args); err != nil {
@@ -63,6 +65,9 @@ func runStamp(args []string, stdout, stderr io.Writer) error {
 	if strings.TrimSpace(*outDir) == "" {
 		return errors.New("--out is required")
 	}
+	if *corePort < 1 || *corePort > 65535 {
+		return fmt.Errorf("--core-port must be between 1 and 65535, got %d", *corePort)
+	}
 
 	if _, err := fs.Stat(stamps.FS, selectedTemplate); err != nil {
 		return fmt.Errorf("unknown stamp template %q (available: %s): %w", selectedTemplate, strings.Join(available, ", "), err)
@@ -79,6 +84,7 @@ func runStamp(args []string, stdout, stderr io.Writer) error {
 		DefaultBranch:  strings.TrimSpace(*defaultBranch),
 		Image:          strings.TrimSpace(*image),
 		OAuthMountPath: strings.TrimSpace(*oauthMount),
+		CorePort:       *corePort,
 	}
 
 	var written []string

@@ -14,7 +14,9 @@ FACTORY_GITHUB_TOKEN=github_pat_...
 FACTORY_GITHUB_BOT_LOGIN=factory-bot-{{.ProjectName}}
 
 # VPN bind address (bind to your private WireGuard/Tailscale IP, never 0.0.0.0)
-FACTORY_BIND_ADDR=10.x.x.x:8080
+FACTORY_BIND_ADDR=10.x.x.x:{{if .CorePort}}{{.CorePort}}{{else}}8080{{end}}
+# Core listen port (shared by core and dashboard nginx upstream)
+FACTORY_CORE_PORT={{if .CorePort}}{{.CorePort}}{{else}}8080{{end}}
 
 # Operator & remote Hermes Bearer tokens mapped to audit actor IDs
 FACTORY_OPERATORS_JSON='{"<vpn-op-token>":{"actor_id":"alireza","role":"operator"},"<hermes-token>":{"actor_id":"hermes:{{.ProjectName}}","role":"operator"}}'
@@ -52,7 +54,7 @@ curl -fsS "http://${FACTORY_BIND_ADDR}/api/v1/capacity"
 Configure your remote Hermes profile to submit tasks and stream progress without direct repo write access:
 
 ```bash
-export FACTORY_API_URL="http://10.x.x.x:8080"
+export FACTORY_API_URL="http://10.x.x.x:{{if .CorePort}}{{.CorePort}}{{else}}8080{{end}}"
 export FACTORY_TOKEN="<hermes-token>"
 
 RUN_ID=$(factory submit --title "Add feature" --body "..." --json | jq -r '.run_id')

@@ -22,7 +22,9 @@ FACTORY_GITHUB_TOKEN=github_pat_...
 FACTORY_GITHUB_BOT_LOGIN=factory-bot-{{.ProjectName}}
 
 # VPN bind addresses (bind to your private WireGuard/Tailscale IP, never 0.0.0.0)
-FACTORY_BIND_ADDR=10.x.x.x:8080
+FACTORY_BIND_ADDR=10.x.x.x:{{if .CorePort}}{{.CorePort}}{{else}}8080{{end}}
+# Core listen port (shared by core and dashboard nginx upstream)
+FACTORY_CORE_PORT={{if .CorePort}}{{.CorePort}}{{else}}8080{{end}}
 FACTORY_VPN_BIND_ADDR=10.x.x.x
 FACTORY_DASHBOARD_PORT=8081
 
