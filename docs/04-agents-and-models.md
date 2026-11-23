@@ -86,8 +86,15 @@ The factory's self-improvement loop, modeled on Matt Pocock's `/retro` skill.
 
 ## Harness policy
 
-Any harness that implements the adapter interface can drive any role
-(Claude Code, Codex, OpenCode, Pi). The factory defines steps, verify checks,
-review gates, and risk rules; the harness is an execution detail. Switching
-harness or model per role is a config PR, and retro + benchmark data tells us
-whether the change helped.
+Any harness that implements the adapter interface can drive any role. The
+factory defines steps, verify checks, review gates, and risk rules; the harness
+is an execution detail. Switching harness or model per role is a config PR, and
+retro + benchmark data tells us whether the change helped.
+
+| Harness (`factory.yaml`) | CLI | Billing / Auth | Notes |
+| --- | --- | --- | --- |
+| `claude-code` | `claude --print` | Claude subscription OAuth or LLM proxy | Supports `--mcp-config`, `--max-turns`, JSON output |
+| `codex` | `codex exec` | ChatGPT/Codex subscription OAuth or LLM proxy | Ephemeral non-interactive exec with JSONL output |
+| `antigravity` | `agy -p` | Google AI Pro subscription OAuth (`~/.gemini/antigravity-cli/`) | Official `agy` CLI only; NDJSON `stream-json` output; 5-hour refresh / weekly cap pauses runs in `waiting_quota` (`waiting: Antigravity quota`) instead of failing |
+| `opencode` | `opencode run` | API keys via built-in LLM proxy | Cheap-first / multi-provider API models |
+| `pi` | `pi --print` | API keys via built-in LLM proxy | Lightweight API-backed coding agent |

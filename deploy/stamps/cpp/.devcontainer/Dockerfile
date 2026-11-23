@@ -31,4 +31,8 @@ RUN groupadd --gid 1000 dev \
   && chown -R dev:dev /workspace /cache/ccache
 
 USER dev
+# Optional: install the official Antigravity CLI (`agy`) when using `harness: antigravity`
+# (requires `curl` in the apt-get list above):
+# RUN curl -fsSL https://antigravity.google/cli/install.sh | bash
+# ENV PATH="/home/dev/.local/bin:${PATH}"
 WORKDIR /workspace

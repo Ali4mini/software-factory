@@ -35,6 +35,7 @@ const RUN_STATUS_OPTIONS = [
   "queued",
   "running",
   "waiting_human",
+  "waiting_quota",
   "preempted",
   "merged",
   "held_for_human",

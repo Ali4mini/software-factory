@@ -203,3 +203,66 @@ func TestDoctor_FailureModes(t *testing.T) {
 		}
 	})
 }
+
+func TestDoctor_AntigravityChecks(t *testing.T) {
+	t.Run("auth check fails when oauth_mount_path is empty or missing token", func(t *testing.T) {
+		if chk := CheckAntigravityAuth(""); chk.Passed {
+			t.Fatalf("expected failure for empty oauth_mount_path, got %+v", chk)
+		}
+
+		emptyDir := t.TempDir()
+		if chk := CheckAntigravityAuth(emptyDir); chk.Passed {
+			t.Fatalf("expected failure when antigravity-oauth-token is absent, got %+v", chk)
+		}
+
+		// Empty (0-byte) token file must fail.
+		zeroFile := filepath.Join(emptyDir, "antigravity-oauth-token")
+		if err := os.WriteFile(zeroFile, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if chk := CheckAntigravityAuth(emptyDir); chk.Passed {
+			t.Fatalf("expected failure for empty token file, got %+v", chk)
+		}
+	})
+
+	t.Run("auth check passes for root or nested .gemini/antigravity-cli token", func(t *testing.T) {
+		rootDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(rootDir, "antigravity-oauth-token"), []byte("tok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if chk := CheckAntigravityAuth(rootDir); !chk.Passed {
+			t.Fatalf("expected PASS for root token, got %+v", chk)
+		}
+
+		nestedDir := t.TempDir()
+		cliDir := filepath.Join(nestedDir, ".gemini", "antigravity-cli")
+		if err := os.MkdirAll(cliDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cliDir, "antigravity-oauth-token"), []byte("tok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if chk := CheckAntigravityAuth(nestedDir); !chk.Passed {
+			t.Fatalf("expected PASS for nested token, got %+v", chk)
+		}
+	})
+
+	t.Run("sandbox CLI check reports missing or present agy clearly", func(t *testing.T) {
+		missing := CheckAntigravitySandboxCLI(context.Background(), "sandbox:latest", func(_ context.Context, _ string) (int, string, string, error) {
+			return 127, "", "agy: not found", nil
+		})
+		if missing.Passed {
+			t.Fatalf("expected FAIL when agy is missing, got %+v", missing)
+		}
+		if !strings.Contains(missing.Detail, "install.sh") {
+			t.Fatalf("expected install hint in failure detail, got %q", missing.Detail)
+		}
+
+		present := CheckAntigravitySandboxCLI(context.Background(), "sandbox:latest", func(_ context.Context, _ string) (int, string, string, error) {
+			return 0, "/home/dev/.local/bin/agy\n", "", nil
+		})
+		if !present.Passed {
+			t.Fatalf("expected PASS when agy is present, got %+v", present)
+		}
+	})
+}

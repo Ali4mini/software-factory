@@ -10,7 +10,7 @@ Build the sandbox image locally on the factory host (zero secrets are baked into
 docker build -t factory-{{.ProjectName}}-cpp-sandbox:latest -f .devcontainer/Dockerfile .
 ```
 
-The image bundles `clang`, `gcc`/`g++`, `cmake`, `ninja`, `clang-tidy`, `ccache`, and ASan/UBSan runtime libraries with `CCACHE_DIR=/cache/ccache` running as non-root user `dev`.
+The image bundles `clang`, `gcc`/`g++`, `cmake`, `ninja`, `clang-tidy`, `ccache`, and ASan/UBSan runtime libraries with `CCACHE_DIR=/cache/ccache` running as non-root user `dev`. If using `harness: antigravity`, add `curl` and uncomment the `agy` install step (`curl -fsSL https://antigravity.google/cli/install.sh | bash`) in `.devcontainer/Dockerfile` before building.
 
 ## 2. Configure Secrets & Environment
 

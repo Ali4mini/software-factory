@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	defaultConcurrency  = 1
-	defaultPollInterval = 500 * time.Millisecond
+	defaultConcurrency     = 1
+	defaultPollInterval    = 500 * time.Millisecond
+	defaultQuotaRetryDelay = 5 * time.Minute
 )
 
 // RunExecutor executes a single run through the checkpointed state machine.
@@ -37,29 +38,31 @@ var _ RunExecutor = (*statemachine.Engine)(nil)
 
 // Config configures the concurrency-bounded run queue Scheduler.
 type Config struct {
-	Concurrency   int
-	PollInterval  time.Duration
-	Logger        *slog.Logger
-	OrphanSweeper OrphanSweeper
-	Project       string
+	Concurrency     int
+	PollInterval    time.Duration
+	QuotaRetryDelay time.Duration
+	Logger          *slog.Logger
+	OrphanSweeper   OrphanSweeper
+	Project         string
 }
 
-// Scheduler polls queued and preempted runs from SQLite and executes them up to
-// the configured concurrency cap, supporting pause/resume, operator cancellation,
-// preemption monitor admission gating, and startup crash recovery.
+// Scheduler polls queued, preempted, and eligible waiting_quota runs from SQLite and
+// executes them up to the configured concurrency cap, supporting pause/resume,
+// operator cancellation, preemption monitor admission gating, and startup crash recovery.
 type Scheduler struct {
 	store    *store.Store
 	executor RunExecutor
 	logger   *slog.Logger
 
-	mu           sync.Mutex
-	paused       bool
-	concurrency  int
-	pollInterval time.Duration
-	monitor      PreemptionMonitor
-	sweeper      OrphanSweeper
-	project      string
-	active       map[string]context.CancelCauseFunc
+	mu              sync.Mutex
+	paused          bool
+	concurrency     int
+	pollInterval    time.Duration
+	quotaRetryDelay time.Duration
+	monitor         PreemptionMonitor
+	sweeper         OrphanSweeper
+	project         string
+	active          map[string]context.CancelCauseFunc
 
 	notifyCh chan struct{}
 	wg       sync.WaitGroup
@@ -75,21 +78,26 @@ func NewScheduler(st *store.Store, executor RunExecutor, cfg Config) *Scheduler 
 	if pollInterval <= 0 {
 		pollInterval = defaultPollInterval
 	}
+	quotaRetryDelay := cfg.QuotaRetryDelay
+	if quotaRetryDelay <= 0 {
+		quotaRetryDelay = defaultQuotaRetryDelay
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	return &Scheduler{
-		store:        st,
-		executor:     executor,
-		logger:       logger,
-		concurrency:  concurrency,
-		pollInterval: pollInterval,
-		sweeper:      cfg.OrphanSweeper,
-		project:      strings.TrimSpace(cfg.Project),
-		active:       make(map[string]context.CancelCauseFunc),
-		notifyCh:     make(chan struct{}, 1),
+		store:           st,
+		executor:        executor,
+		logger:          logger,
+		concurrency:     concurrency,
+		pollInterval:    pollInterval,
+		quotaRetryDelay: quotaRetryDelay,
+		sweeper:         cfg.OrphanSweeper,
+		project:         strings.TrimSpace(cfg.Project),
+		active:          make(map[string]context.CancelCauseFunc),
+		notifyCh:        make(chan struct{}, 1),
 	}
 }
 
@@ -347,7 +355,9 @@ func (s *Scheduler) admit(ctx context.Context) {
 			}()
 
 			if execErr := s.executor.ExecuteRun(rctx, id); execErr != nil {
-				if !errors.Is(execErr, statemachine.ErrPreempted) &&
+				if errors.Is(execErr, statemachine.ErrQuotaWaiting) {
+					s.logger.Warn("run paused waiting for harness quota refresh", "run_id", id, "reason", execErr)
+				} else if !errors.Is(execErr, statemachine.ErrPreempted) &&
 					!errors.Is(execErr, statemachine.ErrCancelled) &&
 					!errors.Is(execErr, context.Canceled) {
 					s.logger.Error("run execution returned error", "run_id", id, "error", execErr)
@@ -357,9 +367,14 @@ func (s *Scheduler) admit(ctx context.Context) {
 	}
 }
 
-// collectCandidates returns preempted runs first (FIFO), followed by queued runs (FIFO).
+// collectCandidates returns preempted runs first (FIFO), followed by eligible
+// waiting_quota runs whose retry cooldown has elapsed (FIFO), then queued runs (FIFO).
 func (s *Scheduler) collectCandidates(ctx context.Context) ([]store.Run, error) {
 	preempted, err := s.store.ListRuns(ctx, store.RunFilter{Status: "preempted"})
+	if err != nil {
+		return nil, err
+	}
+	waitingQuota, err := s.store.ListRuns(ctx, store.RunFilter{Status: "waiting_quota"})
 	if err != nil {
 		return nil, err
 	}
@@ -370,10 +385,20 @@ func (s *Scheduler) collectCandidates(ctx context.Context) ([]store.Run, error) 
 
 	// ListRuns returns newest first; reverse each bucket to preserve FIFO fairness.
 	slices.Reverse(preempted)
+	slices.Reverse(waitingQuota)
 	slices.Reverse(queued)
 
-	out := make([]store.Run, 0, len(preempted)+len(queued))
+	now := time.Now().UTC()
+	var eligibleQuota []store.Run
+	for _, r := range waitingQuota {
+		if r.UpdatedAt.IsZero() || now.Sub(r.UpdatedAt) >= s.quotaRetryDelay {
+			eligibleQuota = append(eligibleQuota, r)
+		}
+	}
+
+	out := make([]store.Run, 0, len(preempted)+len(eligibleQuota)+len(queued))
 	out = append(out, preempted...)
+	out = append(out, eligibleQuota...)
 	out = append(out, queued...)
 	return out, nil
 }

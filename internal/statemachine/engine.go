@@ -45,6 +45,9 @@ var (
 	// ErrPreempted indicates run execution was stopped due to host/CI preemption
 	// and checkpointed for later resumption.
 	ErrPreempted = errors.New("statemachine: run preempted")
+	// ErrQuotaWaiting indicates run execution paused because a harness hit a
+	// subscription/provider quota or rate-limit window and will resume later.
+	ErrQuotaWaiting = errors.New("statemachine: run waiting for harness quota")
 	// ErrCancelled indicates run execution was cancelled by an operator or caller context.
 	ErrCancelled = errors.New("statemachine: run cancelled")
 )
@@ -249,6 +252,8 @@ type agentRuntimeOptions struct {
 type stepSummary struct {
 	Summary          string   `json:"summary,omitempty"`
 	FailureReason    string   `json:"failure_reason,omitempty"`
+	QuotaWaiting     bool     `json:"quota_waiting,omitempty"`
+	QuotaHarness     string   `json:"quota_harness,omitempty"`
 	RiskFlag         bool     `json:"risk_flag,omitempty"`
 	RiskReason       string   `json:"risk_reason,omitempty"`
 	Questions        []string `json:"questions,omitempty"`
@@ -519,6 +524,10 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		if err != nil {
 			if ctx.Err() != nil {
 				return e.handleInterrupted(ctx, run, activeStep, cleanup)
+			}
+			var qErr *harness.QuotaError
+			if errors.As(err, &qErr) {
+				return e.handleQuotaWaiting(ctx, run, activeStep, cleanup, qErr)
 			}
 			return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("planner step failed: %v", err))
 		}
@@ -814,6 +823,10 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						if ctx.Err() != nil {
 							return e.handleInterrupted(ctx, run, activeStep, cleanup)
 						}
+						var qErr *harness.QuotaError
+						if errors.As(err, &qErr) {
+							return e.handleQuotaWaiting(ctx, run, activeStep, cleanup, qErr)
+						}
 						priorFailure = fmt.Sprintf("coder error (tier %d round %d): %v", tierIndex, round, err)
 						now := time.Now().UTC()
 						buildStep.Status = "failed"
@@ -1061,6 +1074,10 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 				if err != nil {
 					if ctx.Err() != nil {
 						return e.handleInterrupted(ctx, run, activeStep, cleanup)
+					}
+					var qErr *harness.QuotaError
+					if errors.As(err, &qErr) {
+						return e.handleQuotaWaiting(ctx, run, activeStep, cleanup, qErr)
 					}
 					priorFailure = fmt.Sprintf("reviewer error: %v", err)
 					now := time.Now().UTC()
@@ -1515,6 +1532,12 @@ func (e *Engine) runAgentStep(
 		return pluginhost.AgentRunResult{}, fmt.Errorf("sandbox exec (%s/%s): %w", pluginName, params.Step, err)
 	}
 
+	if qc, ok := adapter.(harness.QuotaClassifier); ok {
+		if qErr := qc.ClassifyQuotaError(execRes.ExitCode, []byte(execRes.Stdout), []byte(execRes.Stderr)); qErr != nil {
+			return pluginhost.AgentRunResult{}, qErr
+		}
+	}
+
 	hRes, err := adapter.ParseOutput([]byte(execRes.Stdout), []byte(execRes.Stderr))
 	if err != nil {
 		return pluginhost.AgentRunResult{}, fmt.Errorf("parse harness output (%s): %w", params.Harness, err)
@@ -1675,6 +1698,56 @@ func (e *Engine) handleInterrupted(ctx context.Context, run *store.Run, activeSt
 		"status":       run.Status,
 	})
 	return ErrCancelled
+}
+
+func (e *Engine) handleQuotaWaiting(ctx context.Context, run *store.Run, activeStep *store.Step, cleanup func(preserveWorkspace bool), qErr *harness.QuotaError) error {
+	// Preserve host workspace (same checkpoint behavior as preemption) while tearing down containers.
+	cleanup(true)
+
+	bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	now := time.Now().UTC()
+	label := formatQuotaWaitingSummary(qErr)
+	harnessName := ""
+	reason := ""
+	if qErr != nil {
+		harnessName = qErr.Harness
+		reason = qErr.Reason
+	}
+
+	if activeStep != nil {
+		activeStep.Status = "waiting_quota"
+		activeStep.FinishedAt = &now
+		activeStep.SummaryJSON = mustJSON(stepSummary{
+			Summary:       label,
+			QuotaWaiting:  true,
+			QuotaHarness:  harnessName,
+			FailureReason: reason,
+		})
+		_ = e.store.SaveStep(bgCtx, *activeStep)
+	}
+
+	run.Status = "waiting_quota"
+	run.FinishedAt = nil
+	_ = e.store.UpdateRun(bgCtx, *run)
+
+	e.appendEvent(bgCtx, run.ID, stepIDOf(activeStep), "run_waiting_quota", "system", "quota", map[string]any{
+		"harness": harnessName,
+		"summary": label,
+		"reason":  reason,
+	})
+	return fmt.Errorf("%w: %s", ErrQuotaWaiting, label)
+}
+
+func formatQuotaWaitingSummary(qErr *harness.QuotaError) string {
+	if qErr == nil || strings.TrimSpace(qErr.Harness) == "" {
+		return "waiting: quota"
+	}
+	if strings.EqualFold(strings.TrimSpace(qErr.Harness), "antigravity") {
+		return "waiting: Antigravity quota"
+	}
+	return fmt.Sprintf("waiting: %s quota", strings.TrimSpace(qErr.Harness))
 }
 
 func (e *Engine) failRun(ctx context.Context, run *store.Run, activeStep *store.Step, cleanupOnce func(), reason string) error {
@@ -1843,7 +1916,7 @@ func (e *Engine) persistStep(ctx context.Context, run *store.Run, step store.Ste
 func hasInterruptedStep(steps []store.Step, stepName string, tierIndex, round int) bool {
 	for _, st := range steps {
 		if st.StepName == stepName && st.TierIndex == tierIndex && st.Round == round {
-			if st.Status == "preempted" || st.Status == "running" {
+			if st.Status == "preempted" || st.Status == "waiting_quota" || st.Status == "running" {
 				return true
 			}
 		}

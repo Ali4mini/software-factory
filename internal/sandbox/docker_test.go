@@ -293,3 +293,21 @@ func TestDocker_TranslatesBindSourcesFromContainerStateDirToHostStateDir(t *test
 	}
 }
 
+func TestWrapCommandWithOAuthCopy_IncludesAntigravityCLIPath(t *testing.T) {
+	wrapped := wrapCommandWithOAuthCopy([]string{"agy", "--output-format", "stream-json", "-p", "hi"})
+	if len(wrapped) < 4 || wrapped[0] != "sh" || wrapped[1] != "-c" {
+		t.Fatalf("unexpected wrapped command: %v", wrapped)
+	}
+	script := wrapped[2]
+	for _, want := range []string{
+		".gemini/antigravity-cli",
+		"antigravity-cli",
+		"*.pb",
+		"*.db",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("OAuth copy script missing %q:\n%s", want, script)
+		}
+	}
+}
+

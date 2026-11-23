@@ -679,3 +679,49 @@ func TestWriteLock_DeterministicRoundTrip(t *testing.T) {
 		t.Fatalf("WriteLock not deterministic:\nfirst:\n%s\nsecond:\n%s", firstBytes, secondBytes)
 	}
 }
+
+func TestLoadConfig_AntigravityHarnessSelectableAcrossRolesAndTiers(t *testing.T) {
+	yml := `
+api_version: v1
+project:
+  name: agy-app
+  repo: acme/agy-app
+sandbox:
+  oauth_mount_path: /srv/factory-auth/antigravity
+verify:
+  test: "go test ./..."
+  lint: "golangci-lint run"
+crew:
+  planner:
+    harness: antigravity
+    tiers:
+      - model: gemini-3.8-flash
+      - model: gemini-4-neon
+  coder:
+    harness: antigravity
+    tiers:
+      - model: gemini-3.8-flash
+      - model: gemini-4-neon
+        harness: antigravity
+  reviewer:
+    harness: antigravity
+    tiers:
+      - model: gemini-4-neon
+retro:
+  enabled: true
+  harness: antigravity
+  model: gemini-4-neon
+`
+	p := writeTempFile(t, "factory.yaml", yml)
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load() with antigravity harness failed: %v", err)
+	}
+	if cfg.Crew.Planner.Harness != "antigravity" || cfg.Crew.Coder.Harness != "antigravity" || cfg.Crew.Reviewer.Harness != "antigravity" || cfg.Retro.Harness != "antigravity" {
+		t.Fatalf("expected antigravity harness across roles, got planner=%q coder=%q reviewer=%q retro=%q",
+			cfg.Crew.Planner.Harness, cfg.Crew.Coder.Harness, cfg.Crew.Reviewer.Harness, cfg.Retro.Harness)
+	}
+	if len(cfg.Crew.Coder.Tiers) != 2 || cfg.Crew.Coder.Tiers[0].Model != "gemini-3.8-flash" || cfg.Crew.Coder.Tiers[1].Model != "gemini-4-neon" {
+		t.Fatalf("unexpected coder tiers: %+v", cfg.Crew.Coder.Tiers)
+	}
+}

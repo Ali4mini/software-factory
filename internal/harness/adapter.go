@@ -47,11 +47,48 @@ type Adapter interface {
 	ParseOutput(stdout, stderr []byte) (Result, error)
 }
 
+// ErrQuotaExhausted is wrapped by QuotaError when a harness stops due to a
+// provider or subscription quota/rate-limit window rather than a task failure.
+var ErrQuotaExhausted = errors.New("harness quota exhausted")
+
+// QuotaError describes a quota or rate-limit stop from a harness CLI.
+type QuotaError struct {
+	Harness string
+	Reason  string
+}
+
+func (e *QuotaError) Error() string {
+	if e == nil {
+		return ErrQuotaExhausted.Error()
+	}
+	if e.Harness != "" && e.Reason != "" {
+		return fmt.Sprintf("%s quota exhausted: %s", e.Harness, e.Reason)
+	}
+	if e.Reason != "" {
+		return fmt.Sprintf("quota exhausted: %s", e.Reason)
+	}
+	if e.Harness != "" {
+		return fmt.Sprintf("%s quota exhausted", e.Harness)
+	}
+	return ErrQuotaExhausted.Error()
+}
+
+func (e *QuotaError) Unwrap() error {
+	return ErrQuotaExhausted
+}
+
 // CommandSpecAdapter is optionally implemented by adapters that produce
 // harness-specific environment wiring alongside the CLI command.
 type CommandSpecAdapter interface {
 	Adapter
 	BuildCommandSpec(inv Invocation) (CommandSpec, error)
+}
+
+// QuotaClassifier is optionally implemented by adapters that can detect
+// subscription/provider quota or rate-limit exits so the state machine can
+// transition the run into a waiting state instead of marking it failed.
+type QuotaClassifier interface {
+	ClassifyQuotaError(exitCode int, stdout, stderr []byte) *QuotaError
 }
 
 // Registry maps harness names (such as "claude-code" and "codex") to Adapter implementations.
@@ -74,6 +111,7 @@ func NewDefaultRegistry() *Registry {
 	_ = r.Register(NewCodexAdapter())
 	_ = r.Register(NewOpenCodeAdapter())
 	_ = r.Register(NewPiAdapter())
+	_ = r.Register(NewAntigravityAdapter())
 	return r
 }
 

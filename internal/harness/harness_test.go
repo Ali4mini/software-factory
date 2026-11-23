@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -235,10 +236,208 @@ func TestCodexAdapter_BuildCommandAndParseOutput(t *testing.T) {
 	})
 }
 
+func TestAntigravityAdapter_BuildCommandAndParseOutput(t *testing.T) {
+	adapter := NewAntigravityAdapter()
+	if adapter.Name() != "antigravity" {
+		t.Fatalf("Name() = %q, want %q", adapter.Name(), "antigravity")
+	}
+
+	t.Run("builds headless stream-json command with inline prompt and model", func(t *testing.T) {
+		spec, err := adapter.BuildCommandSpec(Invocation{
+			Prompt:        "Implement issue #1",
+			Model:         "gemini-4-neon",
+			WorkDir:       "/workspace",
+			MCPConfigPath: "/run/factory/mcp.json",
+		})
+		if err != nil {
+			t.Fatalf("BuildCommandSpec() error = %v", err)
+		}
+
+		wantCmd := []string{
+			"agy",
+			"--output-format", "stream-json",
+			"--dangerously-skip-permissions",
+			"--model", "gemini-4-neon",
+			"--add-dir", "/workspace",
+			"-p", "Implement issue #1",
+		}
+		if !slices.Equal(spec.Command, wantCmd) {
+			t.Fatalf("Command = %v, want %v", spec.Command, wantCmd)
+		}
+		if spec.Env["FACTORY_MCP_CONFIG"] != "/run/factory/mcp.json" {
+			t.Fatalf("Env[FACTORY_MCP_CONFIG] = %q, want /run/factory/mcp.json", spec.Env["FACTORY_MCP_CONFIG"])
+		}
+	})
+
+	t.Run("wraps prompt_file safely via sh positional args", func(t *testing.T) {
+		cmd, err := adapter.BuildCommand(Invocation{
+			PromptFile: "/workspace/.factory/prompt with spaces.md",
+			Model:      "gemini-3.8-flash",
+		})
+		if err != nil {
+			t.Fatalf("BuildCommand() error = %v", err)
+		}
+
+		assertSubsequence(t, cmd, []string{
+			"agy",
+			"--output-format", "stream-json",
+			"--dangerously-skip-permissions",
+			"--model", "gemini-3.8-flash",
+			"-p",
+		})
+		if !slices.Contains(cmd, "/workspace/.factory/prompt with spaces.md") {
+			t.Fatalf("expected command %v to include prompt_file path", cmd)
+		}
+	})
+
+	t.Run("validation errors", func(t *testing.T) {
+		if _, err := adapter.BuildCommand(Invocation{Model: "gemini-4-neon"}); err == nil {
+			t.Fatal("expected error when both Prompt and PromptFile are empty")
+		}
+		if _, err := adapter.BuildCommand(Invocation{Prompt: "hi", MaxTurns: -1}); err == nil {
+			t.Fatal("expected error for negative MaxTurns")
+		}
+		if _, err := adapter.BuildCommand(Invocation{Prompt: "hi", Model: "-bad-flag"}); err == nil {
+			t.Fatal("expected error for model starting with '-'")
+		}
+	})
+
+	t.Run("parses real agy stream-json NDJSON with result event and zero subscription cost", func(t *testing.T) {
+		ndjson := strings.Join([]string{
+			`{"event":"init","session_id":"sess-1","tools":["bash","edit_file"]}`,
+			`{"event":"step_update","status":"in_progress","delta":"Inspecting repo...","usage":{"input_tokens":400,"output_tokens":30}}`,
+			`{"event":"result","result":{"conversation_id":"conv-1","status":"COMPLETED","response":"Patch applied and verified.","error":"","duration_seconds":4.2,"num_turns":2,"usage":{"input_tokens":1850,"output_tokens":410,"thinking_tokens":120,"cache_read_tokens":500,"total_tokens":2380},"finished_reason":"stop"}}`,
+		}, "\n")
+
+		res, err := adapter.ParseOutput([]byte(ndjson), nil)
+		if err != nil {
+			t.Fatalf("ParseOutput() error = %v", err)
+		}
+		if res.Output != "Patch applied and verified." {
+			t.Errorf("Output = %q, want %q", res.Output, "Patch applied and verified.")
+		}
+		if res.TokensIn != 1850 || res.TokensOut != 410 {
+			t.Errorf("tokens = (%d, %d), want (1850, 410)", res.TokensIn, res.TokensOut)
+		}
+		if res.CostUSD != 0 {
+			t.Errorf("CostUSD = %v, want 0 (subscription)", res.CostUSD)
+		}
+	})
+
+	t.Run("parses type-based NDJSON stream and falls back to step_update usage when result omits usage", func(t *testing.T) {
+		ndjson := strings.Join([]string{
+			`{"type":"init","session_id":"sess-2"}`,
+			`{"type":"step_update","delta":"Working...","usage":{"input_tokens":600,"output_tokens":95}}`,
+			`{"type":"result","result":"All tests passing."}`,
+		}, "\n")
+
+		res, err := adapter.ParseOutput([]byte(ndjson), nil)
+		if err != nil {
+			t.Fatalf("ParseOutput() error = %v", err)
+		}
+		if res.Output != "All tests passing." {
+			t.Errorf("Output = %q, want %q", res.Output, "All tests passing.")
+		}
+		if res.TokensIn != 600 || res.TokensOut != 95 {
+			t.Errorf("tokens = (%d, %d), want (600, 95)", res.TokensIn, res.TokensOut)
+		}
+		if res.CostUSD != 0 {
+			t.Errorf("CostUSD = %v, want 0", res.CostUSD)
+		}
+	})
+
+	t.Run("non-json stdout falls back cleanly to raw text", func(t *testing.T) {
+		res, err := adapter.ParseOutput([]byte("plain agy text\n"), nil)
+		if err != nil {
+			t.Fatalf("ParseOutput() error = %v", err)
+		}
+		if res.Output != "plain agy text" {
+			t.Errorf("Output = %q, want %q", res.Output, "plain agy text")
+		}
+		if res.CostUSD != 0 {
+			t.Errorf("CostUSD = %v, want 0", res.CostUSD)
+		}
+	})
+}
+
+func TestAntigravityAdapter_ClassifyQuotaError(t *testing.T) {
+	adapter := NewAntigravityAdapter()
+
+	cases := []struct {
+		name      string
+		exitCode  int
+		stdout    string
+		stderr    string
+		wantQuota bool
+	}{
+		{
+			name:      "HTTP 429 in stderr with non-zero exit",
+			exitCode:  1,
+			stderr:    "API request failed with HTTP 429 Too Many Requests",
+			wantQuota: true,
+		},
+		{
+			name:      "quota exhausted in NDJSON result error even with exit 0",
+			exitCode:  0,
+			stdout:    `{"event":"result","result":{"status":"ERROR","error":"Quota exhausted for Gemini pool; resets in 5-hour refresh window.","finished_reason":"error"}}`,
+			wantQuota: true,
+		},
+		{
+			name:      "weekly limit in stderr",
+			exitCode:  1,
+			stderr:    "Error: weekly limit reached for Google AI Pro subscription",
+			wantQuota: true,
+		},
+		{
+			name:      "RESOURCE_EXHAUSTED in NDJSON error",
+			exitCode:  1,
+			stdout:    `{"event":"error","error":{"message":"rpc error: code = RESOURCE_EXHAUSTED"}}`,
+			wantQuota: true,
+		},
+		{
+			name:      "non-quota error does not classify as quota",
+			exitCode:  1,
+			stdout:    `{"event":"result","result":{"status":"ERROR","error":"Eligibility check failed: not available in your location."}}`,
+			wantQuota: false,
+		},
+		{
+			name:      "successful response mentioning 429 and rate limit is not a quota error",
+			exitCode:  0,
+			stdout:    `{"event":"result","result":{"status":"COMPLETED","response":"Added HTTP 429 rate limit retry middleware.","finished_reason":"stop"}}`,
+			wantQuota: false,
+		},
+		{
+			name:      "line number 1429 in stderr is not HTTP 429",
+			exitCode:  1,
+			stderr:    "syntax error at main.go:1429",
+			wantQuota: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			qErr := adapter.ClassifyQuotaError(tc.exitCode, []byte(tc.stdout), []byte(tc.stderr))
+			if tc.wantQuota {
+				if qErr == nil {
+					t.Fatalf("ClassifyQuotaError() = nil, want *QuotaError")
+				}
+				if !errors.Is(qErr, ErrQuotaExhausted) {
+					t.Errorf("errors.Is(qErr, ErrQuotaExhausted) = false")
+				}
+				if qErr.Harness != "antigravity" {
+					t.Errorf("qErr.Harness = %q, want antigravity", qErr.Harness)
+				}
+			} else if qErr != nil {
+				t.Fatalf("ClassifyQuotaError() = %v, want nil", qErr)
+			}
+		})
+	}
+}
+
 func TestRegistry_UnknownHarnessReturnsError(t *testing.T) {
 	reg := NewDefaultRegistry()
 
-	for _, name := range []string{"claude-code", "codex"} {
+	for _, name := range []string{"claude-code", "codex", "antigravity"} {
 		a, err := reg.Get(name)
 		if err != nil {
 			t.Fatalf("Get(%q) unexpected error = %v", name, err)
