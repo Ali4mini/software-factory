@@ -1,6 +1,5 @@
 import {
   FormEvent,
-  Fragment,
   useCallback,
   useEffect,
   useMemo,
@@ -8,7 +7,9 @@ import {
   useState,
 } from "react";
 import {
+  AlertCircle,
   ArrowLeft,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -23,6 +24,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Terminal,
+  X,
   XCircle,
 } from "lucide-react";
 import {
@@ -42,16 +44,18 @@ import {
   fetchRunEvents,
   rerunRun,
 } from "../api/client";
+import { PipelineProgress } from "../components/PipelineProgress";
+import { StatusPill } from "../components/StatusPill";
 import { useEventStream } from "../hooks/useEventStream";
 import {
   autoMergeStatus,
+  extractGateQuestion,
   extractStepSummary,
   formatCostUSD,
   formatDuration,
   formatTimestamp,
   formatTokenCount,
   isTerminalRunStatus,
-  runStatusBadgeClasses,
   sanitizeExternalUrl,
 } from "../utils/format";
 import {
@@ -65,8 +69,6 @@ export interface RunDetailPageProps {
   onBack: () => void;
   onRunUpdated?: () => void;
 }
-
-const PIPELINE_STEPS = ["spec", "build", "verify", "review", "release"];
 
 interface RawOutputCacheEntry {
   loading: boolean;
@@ -120,6 +122,26 @@ function artifactButtonLabel(
   return art.kind;
 }
 
+function StepStatusIcon({ status }: { status: string }) {
+  switch (status) {
+    case "completed":
+    case "done":
+      return <CheckCircle2 className="h-4 w-4 shrink-0 text-[#34D399]" />;
+    case "waiting_human":
+      return <AlertCircle className="h-4 w-4 shrink-0 text-[#B4F224]" />;
+    case "failed":
+      return <XCircle className="h-4 w-4 shrink-0 text-[#F87171]" />;
+    case "running":
+      return (
+        <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+          <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[#38BDF8]" />
+        </span>
+      );
+    default:
+      return <Clock className="h-4 w-4 shrink-0 text-[#71717A]" />;
+  }
+}
+
 export function RunDetailPage({
   runId,
   principal: propPrincipal,
@@ -136,12 +158,19 @@ export function RunDetailPage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
+  const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(
+    null
+  );
   const [artifactContent, setArtifactContent] = useState<string>("");
   const [artifactLoading, setArtifactLoading] = useState<boolean>(false);
   const [artifactError, setArtifactError] = useState<string | null>(null);
 
-  const [expandedStepIds, setExpandedStepIds] = useState<Record<string, boolean>>({});
+  const [expandedStepIds, setExpandedStepIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [expandedSummaryIds, setExpandedSummaryIds] = useState<
+    Record<string, boolean>
+  >({});
   const [rawOutputsByArtifactId, setRawOutputsByArtifactId] = useState<
     Record<string, RawOutputCacheEntry>
   >({});
@@ -198,7 +227,9 @@ export function RunDetailPage({
         return detailRes.artifacts?.[0]?.id ?? null;
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load run details");
+      setError(
+        err instanceof Error ? err.message : "Failed to load run details"
+      );
     } finally {
       setLoading(false);
     }
@@ -209,6 +240,7 @@ export function RunDetailPage({
     setSelectedArtifactId(null);
     setArtifactContent("");
     setExpandedStepIds({});
+    setExpandedSummaryIds({});
     setRawOutputsByArtifactId({});
     rawOutputRequestStateRef.current.clear();
     void loadRunData();
@@ -314,6 +346,11 @@ export function RunDetailPage({
     return map;
   }, [artifacts]);
 
+  const gateQuestion = useMemo(
+    () => extractGateQuestion(mergedEvents),
+    [mergedEvents]
+  );
+
   const loadRawOutputArtifact = useCallback(
     (artifactId: string) => {
       if (!artifactId) {
@@ -378,13 +415,13 @@ export function RunDetailPage({
   );
 
   const handleDownloadArtifact = useCallback(
-    async (artifactId: string, stepName: string) => {
+    async (artifactId: string, label: string) => {
       setDownloadingArtifactId(artifactId);
       try {
         await downloadArtifactAuthenticated(
           runId,
           artifactId,
-          `${runId}-${stepName}-${artifactId}.json`
+          `${runId}-${label}-${artifactId}`
         );
       } catch (err) {
         setActionError(
@@ -416,16 +453,15 @@ export function RunDetailPage({
 
   const isOperator = resolvedPrincipal?.role === "operator";
 
-  const handleAnswerSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!isOperator || !answerText.trim()) {
+  const submitAnswerText = async (text: string) => {
+    if (!isOperator || !text.trim()) {
       return;
     }
     setActionBusy(true);
     setActionError(null);
     setActionNotice(null);
     try {
-      await answerGate(runId, answerText.trim());
+      await answerGate(runId, text.trim());
       setAnswerText("");
       setActionNotice("Clarification answer submitted and run requeued.");
       await loadRunData();
@@ -437,6 +473,15 @@ export function RunDetailPage({
     } finally {
       setActionBusy(false);
     }
+  };
+
+  const handleAnswerSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    await submitAnswerText(answerText);
+  };
+
+  const handleApproveGate = async () => {
+    await submitAnswerText(answerText.trim() || "Approved — proceed.");
   };
 
   const handleCancel = async () => {
@@ -473,12 +518,12 @@ export function RunDetailPage({
           ? Number.parseInt(startTierInput.trim(), 10)
           : undefined;
       await rerunRun(runId, Number.isNaN(parsedTier) ? undefined : parsedTier);
-      setActionNotice("Run queued for rerun.");
+      setActionNotice("Run queued for retry.");
       await loadRunData();
       onRunUpdated?.();
     } catch (err) {
       setActionError(
-        err instanceof APIError ? err.message : "Failed to rerun"
+        err instanceof APIError ? err.message : "Failed to retry run"
       );
     } finally {
       setActionBusy(false);
@@ -491,12 +536,12 @@ export function RunDetailPage({
         <button
           type="button"
           onClick={onBack}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[#26262A] bg-[#131316] px-3 py-1.5 text-xs font-medium text-[#A1A1AA] hover:border-[#3F3F46] hover:text-[#EDEDED]"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
           <span>Back to Runs</span>
         </button>
-        <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-6 text-sm text-slate-400">
+        <div className="rounded-xl border border-[#26262A] bg-[#131316] p-6 font-mono text-xs text-[#71717A]">
           Loading run {runId}...
         </div>
       </div>
@@ -509,12 +554,12 @@ export function RunDetailPage({
         <button
           type="button"
           onClick={onBack}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[#26262A] bg-[#131316] px-3 py-1.5 text-xs font-medium text-[#A1A1AA] hover:border-[#3F3F46] hover:text-[#EDEDED]"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
           <span>Back to Runs</span>
         </button>
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-6 text-sm text-rose-200">
+        <div className="rounded-xl border border-[#F87171]/35 bg-[#F87171]/10 p-6 text-xs text-[#F87171]">
           {error || "Run not found."}
         </div>
       </div>
@@ -526,108 +571,103 @@ export function RunDetailPage({
   const mergeInfo = autoMergeStatus(run);
   const terminal = isTerminalRunStatus(run.status);
   const isHighRisk = run.risk_level === "high";
-  const selectedArtifact = artifacts.find((a) => a.id === selectedArtifactId) ?? null;
+  const selectedArtifact =
+    artifacts.find((a) => a.id === selectedArtifactId) ?? null;
 
   return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between gap-3">
+    <div className="space-y-5">
+      {/* Navigation & Stream Breadcrumb */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <button
           type="button"
           onClick={onBack}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[#26262A] bg-[#131316] px-3 py-1.5 text-xs font-medium text-[#A1A1AA] transition-colors hover:border-[#3F3F46] hover:text-[#EDEDED]"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
           <span>Back to Runs</span>
         </button>
-        <span className="font-mono text-xs text-slate-400">
-          Stream: {stream.status}
-        </span>
+
+        <div className="flex items-center gap-2 font-mono text-[11px] text-[#71717A]">
+          <span
+            className={`h-1.5 w-1.5 rounded-full ${
+              stream.status === "connected"
+                ? "bg-[#34D399]"
+                : stream.status === "reconnecting"
+                  ? "animate-pulse bg-[#FBBF24]"
+                  : "bg-[#71717A]"
+            }`}
+          />
+          <span>Stream: {stream.status}</span>
+        </div>
       </div>
 
-      {/* Run Header */}
-      <section className="rounded-xl border border-slate-800/90 bg-slate-900/60 p-6">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center gap-2.5">
+      {/* Header Card */}
+      <section className="rounded-xl border border-[#26262A] bg-[#131316] p-5">
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+          <div className="min-w-0 space-y-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <StatusPill status={run.status} size="md" />
               <span
-                className={`inline-flex items-center rounded-full border px-2.5 py-0.5 font-mono text-xs font-medium ${runStatusBadgeClasses(run.status)}`}
-              >
-                {run.status}
-              </span>
-              <span
-                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium ${
-                  isHighRisk
-                    ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
-                    : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                }`}
-              >
-                {isHighRisk ? (
-                  <ShieldAlert className="h-3.5 w-3.5" />
-                ) : (
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                )}
-                <span>Risk: {run.risk_level || "low"}</span>
-              </span>
-              <span
-                className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium ${mergeInfo.classes}`}
+                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${mergeInfo.classes}`}
               >
                 {mergeInfo.label}
               </span>
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[11px] ${
+                  isHighRisk
+                    ? "border-[#F87171]/35 bg-[#F87171]/10 text-[#F87171]"
+                    : "border-[#34D399]/30 bg-[#34D399]/10 text-[#34D399]"
+                }`}
+              >
+                {isHighRisk ? (
+                  <ShieldAlert className="h-3 w-3" />
+                ) : (
+                  <ShieldCheck className="h-3 w-3" />
+                )}
+                <span>Risk: {run.risk_level || "low"}</span>
+              </span>
             </div>
 
-            <h2 className="text-lg font-semibold text-slate-100">
+            <h2 className="text-lg font-semibold tracking-tight text-[#EDEDED]">
               #{run.issue_number} {run.issue_title}
             </h2>
 
-            <div className="flex flex-wrap items-center gap-4 text-xs text-slate-400">
-              <span className="font-mono text-slate-300">{run.id}</span>
-              <span className="inline-flex items-center gap-1 font-mono">
-                <GitBranch className="h-3.5 w-3.5 text-slate-500" />
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 font-mono text-xs tabular-nums text-[#A1A1AA]">
+              <span className="text-[#EDEDED]">{run.id}</span>
+              <span className="inline-flex items-center gap-1">
+                <GitBranch className="h-3.5 w-3.5 text-[#71717A]" />
                 {run.branch}
               </span>
-              <span className="font-mono">
+              <span className="text-[#71717A]">
                 Tier {run.current_tier} · Attempt {run.attempt_count}
               </span>
-              <span className="inline-flex items-center gap-1 font-mono">
-                <Clock className="h-3.5 w-3.5 text-slate-500" />
+              <span className="inline-flex items-center gap-1 text-[#A1A1AA]">
+                <Clock className="h-3.5 w-3.5 text-[#71717A]" />
                 {formatDuration(run.created_at, run.finished_at)}
               </span>
-              <span className="font-mono">
-                {formatTokenCount(stepUsageTotals.tokensIn + stepUsageTotals.tokensOut)} tokens ·{" "}
-                <strong className="text-slate-200">
+              <span>
+                {formatTokenCount(
+                  stepUsageTotals.tokensIn + stepUsageTotals.tokensOut
+                )}{" "}
+                tokens ·{" "}
+                <strong className="font-semibold text-[#EDEDED]">
                   {formatCostUSD(stepUsageTotals.costUSD)}
                 </strong>
               </span>
             </div>
-
-            {run.risk_reasons && run.risk_reasons.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                <span className="text-xs font-medium text-amber-300">
-                  Risk reasons:
-                </span>
-                {run.risk_reasons.map((reason, idx) => (
-                  <span
-                    key={idx}
-                    className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-xs text-amber-200"
-                  >
-                    {reason}
-                  </span>
-                ))}
-              </div>
-            )}
           </div>
 
-          {/* Direct GitHub Issue & PR Links */}
-          <div className="flex flex-wrap items-center gap-2">
+          {/* External Links & Run Actions */}
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             {safeIssueUrl && (
               <a
                 href={safeIssueUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-medium text-slate-200 hover:border-cyan-500/50 hover:text-cyan-300"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#26262A] bg-[#0E0E10] px-3 py-1.5 font-mono text-xs text-[#A1A1AA] transition-colors hover:border-[#3F3F46] hover:text-[#EDEDED]"
               >
                 <span>Issue #{run.issue_number}</span>
-                <ExternalLink className="h-3.5 w-3.5" />
+                <ExternalLink className="h-3 w-3" />
               </a>
             )}
             {safePrUrl && (
@@ -635,25 +675,27 @@ export function RunDetailPage({
                 href={safePrUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#38BDF8]/35 bg-[#38BDF8]/10 px-3 py-1.5 font-mono text-xs font-medium text-[#38BDF8] transition-colors hover:bg-[#38BDF8]/20"
               >
-                <GitPullRequest className="h-4 w-4" />
-                <span>{run.pr_number ? `PR #${run.pr_number}` : "Open GitHub PR"}</span>
-                <ExternalLink className="h-3.5 w-3.5" />
+                <GitPullRequest className="h-3.5 w-3.5" />
+                <span>
+                  {run.pr_number ? `View PR #${run.pr_number}` : "View PR"}
+                </span>
+                <ExternalLink className="h-3 w-3" />
               </a>
             )}
           </div>
         </div>
 
-        {/* Operator Action Controls */}
-        <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 pt-4">
+        {/* Operator Action Bar */}
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-[#26262A] pt-4">
           <div className="flex flex-wrap items-center gap-2">
             {!terminal && (
               <button
                 type="button"
                 disabled={!isOperator || actionBusy}
                 onClick={() => void handleCancel()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#F87171]/35 bg-[#F87171]/10 px-3 py-1.5 text-xs font-medium text-[#F87171] transition-colors hover:bg-[#F87171]/20 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <XCircle className="h-3.5 w-3.5" />
                 <span>Cancel Run</span>
@@ -667,7 +709,7 @@ export function RunDetailPage({
                   disabled={!isOperator || actionBusy}
                   value={startTierInput}
                   onChange={(e) => setStartTierInput(e.target.value)}
-                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 disabled:opacity-40"
+                  className="rounded-lg border border-[#26262A] bg-[#0E0E10] px-2.5 py-1.5 font-mono text-xs text-[#EDEDED] focus:border-[#B4F224] focus:outline-none disabled:opacity-40"
                 >
                   <option value="">Default tier (0)</option>
                   <option value="0">Tier 0</option>
@@ -679,78 +721,117 @@ export function RunDetailPage({
                   type="button"
                   disabled={!isOperator || actionBusy}
                   onClick={() => void handleRerun()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#26262A] bg-[#18181B] px-3 py-1.5 text-xs font-medium text-[#EDEDED] transition-colors hover:border-[#3F3F46] disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  <span>Rerun</span>
+                  <RotateCcw className="h-3.5 w-3.5 text-[#A1A1AA]" />
+                  <span>Retry</span>
                 </button>
               </div>
             )}
           </div>
 
           {!isOperator && (
-            <span className="text-xs text-slate-400">
-              Read-only view ({resolvedPrincipal?.role ?? "unauthenticated"}): operator role required for mutations.
+            <span className="font-mono text-[11px] text-[#71717A]">
+              Read-only ({resolvedPrincipal?.role ?? "unauthenticated"}): operator role required for actions.
             </span>
           )}
         </div>
 
         {actionError && (
-          <div className="mt-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+          <div className="mt-3 rounded-lg border border-[#F87171]/35 bg-[#F87171]/10 px-3 py-2 text-xs text-[#F87171]">
             {actionError}
           </div>
         )}
         {actionNotice && (
-          <div className="mt-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+          <div className="mt-3 rounded-lg border border-[#34D399]/35 bg-[#34D399]/10 px-3 py-2 text-xs text-[#34D399]">
             {actionNotice}
           </div>
         )}
       </section>
 
-      {/* Human Clarification Gate */}
+      {/* Prominent Human Decision Card (waiting_human) — Mobile & Desktop priority */}
       {run.status === "waiting_human" && (
-        <section className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-5">
-          <div className="flex items-start gap-3">
-            <MessageSquareWarning className="mt-0.5 h-5 w-5 shrink-0 text-amber-300" />
-            <div className="flex-1 space-y-3">
+        <section
+          data-testid="human-decision-card"
+          className="rounded-xl border border-[#B4F224]/55 bg-[#B4F224]/[0.07] p-5"
+        >
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-start">
+            <MessageSquareWarning className="mt-0.5 h-5 w-5 shrink-0 text-[#B4F224]" />
+            <div className="min-w-0 flex-1 space-y-3">
               <div>
-                <h3 className="text-sm font-semibold text-amber-200">
-                  Human Clarification Gate
-                </h3>
-                <p className="mt-0.5 text-xs text-amber-100/80">
-                  This run is paused waiting for operator clarification. Submitting an answer posts a comment on GitHub and requeues the run.
-                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded-full bg-[#B4F224] px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-[#0A0A0B]">
+                    Waiting for you
+                  </span>
+                  <h3 className="text-sm font-semibold text-[#EDEDED]">
+                    Human Clarification Gate
+                  </h3>
+                </div>
+                {gateQuestion ? (
+                  <p className="mt-2 rounded-lg border border-[#B4F224]/30 bg-[#0E0E10] px-3 py-2.5 text-sm text-[#EDEDED]">
+                    {gateQuestion}
+                  </p>
+                ) : (
+                  <p className="mt-1 text-xs text-[#A1A1AA]">
+                    This run is paused waiting for your decision or clarification. Submitting posts to GitHub and requeues the run.
+                  </p>
+                )}
               </div>
+
               <form
                 onSubmit={(e) => void handleAnswerSubmit(e)}
-                className="space-y-2.5"
+                className="space-y-3"
               >
-                <label
-                  htmlFor="gate-answer-input"
-                  className="block text-xs font-medium text-amber-200"
-                >
-                  Clarification Answer
-                </label>
-                <textarea
-                  id="gate-answer-input"
-                  rows={3}
-                  disabled={!isOperator || actionBusy}
-                  value={answerText}
-                  onChange={(e) => setAnswerText(e.target.value)}
-                  placeholder="Enter your clarification or decision for the planner..."
-                  className="w-full rounded-lg border border-amber-500/40 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-400 focus:outline-none disabled:opacity-50"
-                />
-                <div className="flex items-center gap-3">
+                <div>
+                  <label
+                    htmlFor="gate-answer-input"
+                    className="block text-xs font-medium text-[#EDEDED]"
+                  >
+                    Clarification Answer
+                  </label>
+                  <textarea
+                    id="gate-answer-input"
+                    rows={3}
+                    disabled={!isOperator || actionBusy}
+                    value={answerText}
+                    onChange={(e) => setAnswerText(e.target.value)}
+                    placeholder="Enter clarification or decision instructions for the agent..."
+                    className="mt-1.5 w-full rounded-lg border border-[#B4F224]/35 bg-[#0E0E10] px-3 py-2 text-sm text-[#EDEDED] placeholder:text-[#71717A] focus:border-[#B4F224] focus:outline-none disabled:opacity-50"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="submit"
                     disabled={!isOperator || actionBusy || !answerText.trim()}
-                    className="rounded-lg bg-amber-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
+                    className="inline-flex items-center justify-center rounded-lg bg-[#B4F224] px-4 py-2 text-xs font-semibold text-[#0A0A0B] transition-colors hover:bg-[#c6fa47] disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     Submit Answer
                   </button>
+
+                  <button
+                    type="button"
+                    disabled={!isOperator || actionBusy}
+                    onClick={() => void handleApproveGate()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#34D399]/40 bg-[#34D399]/10 px-3.5 py-2 text-xs font-medium text-[#34D399] transition-colors hover:bg-[#34D399]/20 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    <span>Approve</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!isOperator || actionBusy}
+                    onClick={() => void handleCancel()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#F87171]/35 bg-[#F87171]/10 px-3.5 py-2 text-xs font-medium text-[#F87171] transition-colors hover:bg-[#F87171]/20 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    <span>Reject</span>
+                  </button>
+
                   {!isOperator && (
-                    <span className="text-xs text-amber-200/80">
-                      Operator role required to submit gate answers.
+                    <span className="text-xs text-[#A1A1AA]">
+                      Operator role required to respond.
                     </span>
                   )}
                 </div>
@@ -760,59 +841,36 @@ export function RunDetailPage({
         </section>
       )}
 
-      {/* Pipeline Phases & Step Timeline */}
-      <section className="rounded-xl border border-slate-800/90 bg-slate-900/50 p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
-          <h3 className="text-sm font-semibold text-slate-100">Step Timeline</h3>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {PIPELINE_STEPS.map((phase, idx) => {
-              const active = run.current_step === phase;
-              const completed = steps.some(
-                (s) => s.step_name === phase && (s.status === "completed" || s.status === "done")
-              );
-              return (
-                <div key={phase} className="flex items-center gap-1.5">
-                  <span
-                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] ${
-                      active
-                        ? "border-cyan-500/50 bg-cyan-500/15 text-cyan-200"
-                        : completed
-                          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                          : "border-slate-800 bg-slate-950 text-slate-500"
-                    }`}
-                  >
-                    {completed && <CheckCircle2 className="h-3 w-3" />}
-                    {phase}
-                  </span>
-                  {idx < PIPELINE_STEPS.length - 1 && (
-                    <span className="text-slate-600">→</span>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
+      {/* Main Column + Side Column */}
+      <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_360px] lg:items-start">
+        {/* Left Main Column: Step Timeline + Live Event Log */}
+        <div className="min-w-0 space-y-5">
+          {/* Vertical Step Timeline */}
+          <section className="rounded-xl border border-[#26262A] bg-[#131316] p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#26262A] pb-3.5">
+              <h3 className="text-sm font-semibold text-[#EDEDED]">
+                Step Timeline
+              </h3>
+              <PipelineProgress
+                currentStep={run.current_step}
+                runStatus={run.status}
+                steps={steps}
+                variant="detailed"
+              />
+            </div>
 
-        {steps.length === 0 ? (
-          <p className="mt-4 text-xs text-slate-400">No steps recorded yet.</p>
-        ) : (
-          <div className="mt-4 overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-800 text-slate-400">
-                  <th className="py-2 pr-3 font-medium">Step</th>
-                  <th className="px-3 py-2 font-medium">Status</th>
-                  <th className="px-3 py-2 font-medium">Harness / Model</th>
-                  <th className="px-3 py-2 font-medium">Tier / Round</th>
-                  <th className="px-3 py-2 font-medium">Duration</th>
-                  <th className="px-3 py-2 font-medium">Tokens</th>
-                  <th className="px-3 py-2 font-medium">Cost</th>
-                  <th className="pl-3 py-2 font-medium">Raw Output</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
+            {steps.length === 0 ? (
+              <p className="mt-4 text-xs text-[#71717A]">
+                No steps recorded yet.
+              </p>
+            ) : (
+              <div className="mt-4 space-y-3">
                 {steps.map((step) => {
                   const summary = parseStepSummary(step.summary_json);
+                  const stepSummaryText =
+                    summary.summary?.trim() ||
+                    summary.failure_reason?.trim() ||
+                    null;
                   const linkedRawArtifact =
                     rawArtifactByStepId.get(step.id) ??
                     (summary.raw_output_artifact_id
@@ -826,72 +884,55 @@ export function RunDetailPage({
                     rawArtifactId || summary.raw_output_preview
                   );
                   const isExpanded = Boolean(expandedStepIds[step.id]);
+                  const isSummaryOpen = Boolean(expandedSummaryIds[step.id]);
                   const cacheEntry = rawArtifactId
                     ? rawOutputsByArtifactId[rawArtifactId]
                     : undefined;
                   const parsedRaw = cacheEntry?.parsed ?? null;
                   const effectiveExitCode =
-                    parsedRaw !== null
-                      ? parsedRaw.exit_code
-                      : summary.exit_code;
+                    parsedRaw !== null ? parsedRaw.exit_code : summary.exit_code;
 
                   return (
-                    <Fragment key={step.id}>
-                      <tr className="text-slate-200">
-                        <td className="py-2.5 pr-3 font-mono font-semibold text-slate-100">
-                          {step.step_name}
-                        </td>
-                        <td className="px-3 py-2.5">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span
-                              className={`inline-flex rounded-full border px-2 py-0.5 font-mono text-[11px] ${runStatusBadgeClasses(step.status)}`}
-                            >
-                              {step.status === "waiting_quota"
-                                ? extractStepSummary(step.summary_json) || step.status
-                                : step.status}
-                            </span>
-                            {step.status === "failed" && rawArtifactId && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  inspectRawOutputArtifact(
-                                    rawArtifactId,
-                                    step.id
-                                  )
-                                }
-                                className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[10px] text-rose-200 hover:bg-rose-500/20"
-                              >
-                                <Terminal className="h-3 w-3" />
-                                <span>Inspect failure</span>
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                        <td className="px-3 py-2.5 font-mono">
-                          <span className="text-slate-200">
-                            {step.harness || "—"}
+                    <div
+                      key={step.id}
+                      className="rounded-xl border border-[#26262A] bg-[#0E0E10] p-4"
+                    >
+                      {/* Card Header */}
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <StepStatusIcon status={step.status} />
+                          <span className="font-mono text-sm font-semibold text-[#EDEDED]">
+                            {step.step_name}
                           </span>
-                          {step.model && (
-                            <span className="ml-1.5 text-slate-400">
-                              / <span>{step.model}</span>
-                            </span>
+                          <StatusPill
+                            status={step.status}
+                            label={
+                              step.status === "waiting_quota"
+                                ? extractStepSummary(step.summary_json) ||
+                                  step.status
+                                : undefined
+                            }
+                          />
+                          <span className="rounded border border-[#26262A] bg-[#131316] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#71717A]">
+                            T{step.tier_index} · R{step.round}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          {step.status === "failed" && rawArtifactId && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                inspectRawOutputArtifact(rawArtifactId, step.id)
+                              }
+                              className="inline-flex items-center gap-1 rounded-md border border-[#F87171]/35 bg-[#F87171]/10 px-2 py-1 font-mono text-[11px] text-[#F87171] hover:bg-[#F87171]/20"
+                            >
+                              <Terminal className="h-3 w-3" />
+                              <span>Inspect failure</span>
+                            </button>
                           )}
-                        </td>
-                        <td className="px-3 py-2.5 font-mono text-slate-300">
-                          T{step.tier_index} · R{step.round}
-                        </td>
-                        <td className="px-3 py-2.5 font-mono text-slate-300">
-                          {formatDuration(step.started_at, step.finished_at)}
-                        </td>
-                        <td className="px-3 py-2.5 font-mono text-slate-300">
-                          {formatTokenCount(step.tokens_in)} in /{" "}
-                          {formatTokenCount(step.tokens_out)} out
-                        </td>
-                        <td className="px-3 py-2.5 font-mono text-slate-300">
-                          {formatCostUSD(step.estimated_cost_usd)}
-                        </td>
-                        <td className="pl-3 py-2.5">
-                          {hasRawOutput ? (
+
+                          {hasRawOutput && (
                             <button
                               type="button"
                               aria-expanded={isExpanded}
@@ -899,297 +940,438 @@ export function RunDetailPage({
                               onClick={() =>
                                 toggleStepRawOutput(step.id, rawArtifactId)
                               }
-                              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-slate-200 hover:border-cyan-500/50 hover:text-cyan-200"
+                              className="inline-flex items-center gap-1 rounded-md border border-[#26262A] bg-[#131316] px-2.5 py-1 font-mono text-[11px] text-[#EDEDED] transition-colors hover:border-[#3F3F46]"
                             >
                               {isExpanded ? (
-                                <ChevronDown className="h-3.5 w-3.5" />
+                                <ChevronDown className="h-3.5 w-3.5 text-[#A1A1AA]" />
                               ) : (
-                                <ChevronRight className="h-3.5 w-3.5" />
+                                <ChevronRight className="h-3.5 w-3.5 text-[#A1A1AA]" />
                               )}
-                              <span>{isExpanded ? "Hide output" : "Raw output"}</span>
+                              <span>
+                                {isExpanded ? "Hide output" : "Raw output"}
+                              </span>
                             </button>
-                          ) : (
-                            <span className="font-mono text-[11px] text-slate-500">
-                              —
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Agent, Duration, Tokens & Cost Meta Row */}
+                      <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-xs tabular-nums text-[#A1A1AA]">
+                        <span>
+                          <span className="text-[#EDEDED]">
+                            {step.harness || "—"}
+                          </span>
+                          {step.model && (
+                            <span className="text-[#71717A]">
+                              {" "}
+                              / <span>{step.model}</span>
                             </span>
                           )}
-                        </td>
-                      </tr>
+                        </span>
+                        <span className="text-[#71717A]">
+                          {formatDuration(step.started_at, step.finished_at)}
+                        </span>
+                        <span>
+                          {formatTokenCount(step.tokens_in)} in /{" "}
+                          {formatTokenCount(step.tokens_out)} out
+                        </span>
+                        <span className="text-[#EDEDED]">
+                          {formatCostUSD(step.estimated_cost_usd)}
+                        </span>
+                      </div>
 
+                      {/* Expandable Summary */}
+                      {stepSummaryText && (
+                        <div className="mt-2.5 border-t border-[#26262A]/80 pt-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedSummaryIds((prev) => ({
+                                ...prev,
+                                [step.id]: !prev[step.id],
+                              }))
+                            }
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-[#A1A1AA] hover:text-[#EDEDED]"
+                          >
+                            {isSummaryOpen ? (
+                              <ChevronDown className="h-3 w-3" />
+                            ) : (
+                              <ChevronRight className="h-3 w-3" />
+                            )}
+                            <span>Step summary</span>
+                          </button>
+                          {isSummaryOpen ? (
+                            <p className="mt-1.5 rounded-lg border border-[#26262A] bg-[#131316] px-3 py-2 font-mono text-xs leading-relaxed text-[#EDEDED]">
+                              {stepSummaryText}
+                            </p>
+                          ) : (
+                            <p className="mt-1 truncate font-mono text-xs text-[#71717A]">
+                              {stepSummaryText}
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Raw Output Panel */}
                       {isExpanded && (
-                        <tr
+                        <div
                           id={`step-raw-output-${step.id}`}
                           data-testid={`step-raw-output-${step.id}`}
-                          className="bg-slate-950/60"
+                          className="mt-3 space-y-2.5 rounded-lg border border-[#26262A] bg-[#131316] p-3"
                         >
-                          <td colSpan={8} className="px-4 py-3">
-                            <div className="space-y-2.5 rounded-lg border border-slate-800 bg-slate-950 p-3">
-                              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
-                                <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-                                  <span className="inline-flex items-center gap-1 text-slate-300">
-                                    <Terminal className="h-3.5 w-3.5 text-cyan-400" />
-                                    <span>Raw Agent Output ({step.step_name})</span>
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#26262A] pb-2">
+                            <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                              <span className="inline-flex items-center gap-1 text-[#A1A1AA]">
+                                <Terminal className="h-3.5 w-3.5 text-[#71717A]" />
+                                <span>
+                                  Raw Agent Output ({step.step_name})
+                                </span>
+                              </span>
+                              {!parsedRaw?.timed_out &&
+                                effectiveExitCode !== undefined && (
+                                  <span
+                                    className={`rounded-full border px-2 py-0.5 text-[10px] tabular-nums ${
+                                      effectiveExitCode === 0
+                                        ? "border-[#34D399]/30 bg-[#34D399]/10 text-[#34D399]"
+                                        : "border-[#F87171]/35 bg-[#F87171]/10 text-[#F87171]"
+                                    }`}
+                                  >
+                                    exit {effectiveExitCode}
                                   </span>
-                                  {!parsedRaw?.timed_out &&
-                                    effectiveExitCode !== undefined && (
-                                      <span
-                                        className={`rounded-full border px-2 py-0.5 text-[10px] ${
-                                          effectiveExitCode === 0
-                                            ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                                            : "border-rose-500/40 bg-rose-500/10 text-rose-300"
-                                        }`}
-                                      >
-                                        exit {effectiveExitCode}
-                                      </span>
-                                    )}
-                                  {parsedRaw?.timed_out && (
-                                    <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-200">
-                                      timed out
-                                    </span>
-                                  )}
-                                  {summary.truncated && (
-                                    <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-200">
-                                      inline preview truncated — full copy in artifact store
-                                    </span>
-                                  )}
-                                </div>
-
-                                {rawArtifactId && (
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setSelectedArtifactId(rawArtifactId)
-                                      }
-                                      className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-[11px] text-slate-300 hover:border-cyan-500/50 hover:text-cyan-200"
-                                    >
-                                      Open in Artifacts
-                                    </button>
-                                    <button
-                                      type="button"
-                                      disabled={
-                                        downloadingArtifactId === rawArtifactId
-                                      }
-                                      onClick={() =>
-                                        void handleDownloadArtifact(
-                                          rawArtifactId,
-                                          step.step_name
-                                        )
-                                      }
-                                      className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-50"
-                                    >
-                                      <Download className="h-3 w-3" />
-                                      <span>
-                                        {downloadingArtifactId === rawArtifactId
-                                          ? "Downloading..."
-                                          : "Download full artifact"}
-                                      </span>
-                                    </button>
-                                  </div>
                                 )}
-                              </div>
+                              {parsedRaw?.timed_out && (
+                                <span className="rounded-full border border-[#FBBF24]/35 bg-[#FBBF24]/10 px-2 py-0.5 text-[10px] text-[#FBBF24]">
+                                  timed out
+                                </span>
+                              )}
+                              {summary.truncated && (
+                                <span className="rounded-full border border-[#FBBF24]/35 bg-[#FBBF24]/10 px-2 py-0.5 text-[10px] text-[#FBBF24]">
+                                  inline preview truncated — full copy in artifact store
+                                </span>
+                              )}
+                            </div>
 
-                              {cacheEntry?.loading ? (
-                                <div className="text-xs text-slate-400">
-                                  Loading full raw output artifact...
-                                </div>
-                              ) : cacheEntry?.error ? (
-                                <div className="space-y-2">
-                                  <div className="rounded border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-200">
-                                    {cacheEntry.error}
+                            {rawArtifactId && (
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSelectedArtifactId(rawArtifactId)
+                                  }
+                                  className="rounded border border-[#26262A] bg-[#0E0E10] px-2 py-0.5 font-mono text-[11px] text-[#A1A1AA] hover:border-[#3F3F46] hover:text-[#EDEDED]"
+                                >
+                                  Open in Artifacts
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={
+                                    downloadingArtifactId === rawArtifactId
+                                  }
+                                  onClick={() =>
+                                    void handleDownloadArtifact(
+                                      rawArtifactId,
+                                      `${step.step_name}.json`
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 rounded border border-[#26262A] bg-[#0E0E10] px-2 py-0.5 font-mono text-[11px] text-[#EDEDED] hover:border-[#3F3F46] disabled:opacity-50"
+                                >
+                                  <Download className="h-3 w-3" />
+                                  <span>
+                                    {downloadingArtifactId === rawArtifactId
+                                      ? "Downloading..."
+                                      : "Download full artifact"}
+                                  </span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          {cacheEntry?.loading ? (
+                            <div className="text-xs text-[#71717A]">
+                              Loading full raw output artifact...
+                            </div>
+                          ) : cacheEntry?.error ? (
+                            <div className="space-y-2">
+                              <div className="rounded border border-[#F87171]/35 bg-[#F87171]/10 px-2.5 py-1.5 text-xs text-[#F87171]">
+                                {cacheEntry.error}
+                              </div>
+                              {summary.raw_output_preview && (
+                                <div>
+                                  <div className="mb-1 font-mono text-[10px] uppercase tracking-wide text-[#71717A]">
+                                    Inline Preview
                                   </div>
-                                  {summary.raw_output_preview && (
-                                    <div>
-                                      <div className="mb-1 font-mono text-[10px] uppercase tracking-wide text-slate-400">
-                                        Inline Preview
-                                      </div>
-                                      <pre className="max-h-72 overflow-auto rounded border border-slate-800 bg-slate-900/70 p-2.5 font-mono text-xs text-slate-200 whitespace-pre-wrap">
-                                        {summary.raw_output_preview}
-                                      </pre>
-                                    </div>
-                                  )}
-                                </div>
-                              ) : parsedRaw ? (
-                                <div className="space-y-2.5">
-                                  {parsedRaw.error && (
-                                    <div className="rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 font-mono text-xs text-rose-200">
-                                      Error: {parsedRaw.error}
-                                    </div>
-                                  )}
-                                  <div>
-                                    <div className="mb-1 font-mono text-[10px] uppercase tracking-wide text-slate-400">
-                                      Stdout / Model Response
-                                    </div>
-                                    <pre className="max-h-72 overflow-auto rounded border border-slate-800 bg-slate-900/70 p-2.5 font-mono text-xs leading-relaxed text-slate-200 whitespace-pre-wrap">
-                                      {parsedRaw.stdout || "(empty stdout)"}
-                                    </pre>
-                                  </div>
-                                  {parsedRaw.parsed_text &&
-                                    parsedRaw.parsed_text !== parsedRaw.stdout && (
-                                      <div>
-                                        <div className="mb-1 font-mono text-[10px] uppercase tracking-wide text-slate-400">
-                                          Extracted Agent Text
-                                        </div>
-                                        <pre className="max-h-60 overflow-auto rounded border border-slate-800 bg-slate-900/70 p-2.5 font-mono text-xs leading-relaxed text-slate-200 whitespace-pre-wrap">
-                                          {parsedRaw.parsed_text}
-                                        </pre>
-                                      </div>
-                                    )}
-                                  {parsedRaw.stderr && (
-                                    <div>
-                                      <div className="mb-1 font-mono text-[10px] uppercase tracking-wide text-amber-300">
-                                        Stderr
-                                      </div>
-                                      <pre className="max-h-48 overflow-auto rounded border border-amber-500/30 bg-amber-500/5 p-2.5 font-mono text-xs leading-relaxed text-amber-100 whitespace-pre-wrap">
-                                        {parsedRaw.stderr}
-                                      </pre>
-                                    </div>
-                                  )}
-                                </div>
-                              ) : cacheEntry?.rawText !== null &&
-                                cacheEntry?.rawText !== undefined ? (
-                                <pre className="max-h-72 overflow-auto rounded border border-slate-800 bg-slate-900/70 p-2.5 font-mono text-xs leading-relaxed text-slate-200 whitespace-pre-wrap">
-                                  {cacheEntry.rawText || "(empty artifact)"}
-                                </pre>
-                              ) : summary.raw_output_preview ? (
-                                <pre className="max-h-72 overflow-auto rounded border border-slate-800 bg-slate-900/70 p-2.5 font-mono text-xs leading-relaxed text-slate-200 whitespace-pre-wrap">
-                                  {summary.raw_output_preview}
-                                </pre>
-                              ) : (
-                                <div className="text-xs text-slate-400">
-                                  No raw output available.
+                                  <pre className="max-h-72 overflow-auto rounded border border-[#26262A] bg-[#0E0E10] p-2.5 font-mono text-xs text-[#EDEDED] whitespace-pre-wrap">
+                                    {summary.raw_output_preview}
+                                  </pre>
                                 </div>
                               )}
                             </div>
-                          </td>
-                        </tr>
+                          ) : parsedRaw ? (
+                            <div className="space-y-2.5">
+                              {parsedRaw.error && (
+                                <div className="rounded border border-[#F87171]/35 bg-[#F87171]/10 px-2.5 py-1.5 font-mono text-xs text-[#F87171]">
+                                  Error: {parsedRaw.error}
+                                </div>
+                              )}
+                              <div>
+                                <div className="mb-1 font-mono text-[10px] uppercase tracking-wide text-[#71717A]">
+                                  Stdout / Model Response
+                                </div>
+                                <pre className="max-h-72 overflow-auto rounded border border-[#26262A] bg-[#0E0E10] p-2.5 font-mono text-xs leading-relaxed text-[#EDEDED] whitespace-pre-wrap">
+                                  {parsedRaw.stdout || "(empty stdout)"}
+                                </pre>
+                              </div>
+                              {parsedRaw.parsed_text &&
+                                parsedRaw.parsed_text !== parsedRaw.stdout && (
+                                  <div>
+                                    <div className="mb-1 font-mono text-[10px] uppercase tracking-wide text-[#71717A]">
+                                      Extracted Agent Text
+                                    </div>
+                                    <pre className="max-h-60 overflow-auto rounded border border-[#26262A] bg-[#0E0E10] p-2.5 font-mono text-xs leading-relaxed text-[#EDEDED] whitespace-pre-wrap">
+                                      {parsedRaw.parsed_text}
+                                    </pre>
+                                  </div>
+                                )}
+                              {parsedRaw.stderr && (
+                                <div>
+                                  <div className="mb-1 font-mono text-[10px] uppercase tracking-wide text-[#FBBF24]">
+                                    Stderr
+                                  </div>
+                                  <pre className="max-h-48 overflow-auto rounded border border-[#FBBF24]/25 bg-[#FBBF24]/5 p-2.5 font-mono text-xs leading-relaxed text-[#EDEDED] whitespace-pre-wrap">
+                                    {parsedRaw.stderr}
+                                  </pre>
+                                </div>
+                              )}
+                            </div>
+                          ) : cacheEntry?.rawText !== null &&
+                            cacheEntry?.rawText !== undefined ? (
+                            <pre className="max-h-72 overflow-auto rounded border border-[#26262A] bg-[#0E0E10] p-2.5 font-mono text-xs leading-relaxed text-[#EDEDED] whitespace-pre-wrap">
+                              {cacheEntry.rawText || "(empty artifact)"}
+                            </pre>
+                          ) : summary.raw_output_preview ? (
+                            <pre className="max-h-72 overflow-auto rounded border border-[#26262A] bg-[#0E0E10] p-2.5 font-mono text-xs leading-relaxed text-[#EDEDED] whitespace-pre-wrap">
+                              {summary.raw_output_preview}
+                            </pre>
+                          ) : (
+                            <div className="text-xs text-[#71717A]">
+                              No raw output available.
+                            </div>
+                          )}
+                        </div>
                       )}
-                    </Fragment>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
-
-      {/* Artifacts Viewer & Live Event Log */}
-      <div className="grid gap-6 lg:grid-cols-2">
-        <section className="rounded-xl border border-slate-800/90 bg-slate-900/50 p-5">
-          <div className="flex items-center gap-2 border-b border-slate-800/80 pb-3">
-            <FileText className="h-4 w-4 text-cyan-400" />
-            <h3 className="text-sm font-semibold text-slate-100">Artifacts</h3>
-          </div>
-
-          {artifacts.length === 0 ? (
-            <p className="mt-4 text-xs text-slate-400">No artifacts recorded yet.</p>
-          ) : (
-            <div className="mt-3 space-y-3">
-              <div className="flex flex-wrap gap-2">
-                {artifacts.map((art) => {
-                  const active = art.id === selectedArtifactId;
-                  return (
-                    <button
-                      key={art.id}
-                      type="button"
-                      onClick={() => setSelectedArtifactId(art.id)}
-                      className={`rounded-lg border px-2.5 py-1 font-mono text-xs transition-colors ${
-                        active
-                          ? "border-cyan-500/50 bg-cyan-500/15 text-cyan-200"
-                          : "border-slate-800 bg-slate-950 text-slate-300 hover:border-slate-700"
-                      }`}
-                    >
-                      {artifactButtonLabel(art, stepsById)}
-                    </button>
+                    </div>
                   );
                 })}
               </div>
+            )}
+          </section>
 
-              {selectedArtifact && (
-                <div className="text-[11px] font-mono text-slate-500">
-                  {selectedArtifact.content_path} · sha256:{" "}
-                  {selectedArtifact.sha256.slice(0, 12)}
-                </div>
-              )}
-
-              {artifactLoading ? (
-                <div className="rounded-lg border border-slate-800 bg-slate-950 p-4 text-xs text-slate-400">
-                  Loading artifact...
-                </div>
-              ) : artifactError ? (
-                <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
-                  {artifactError}
-                </div>
-              ) : (
-                <pre className="max-h-96 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-xs leading-relaxed text-slate-200 whitespace-pre-wrap">
-                  {artifactContent || "(empty artifact)"}
-                </pre>
-              )}
+          {/* Timestamped Monospace Event Log */}
+          <section className="rounded-xl border border-[#26262A] bg-[#131316] p-5">
+            <div className="flex items-center justify-between border-b border-[#26262A] pb-3">
+              <h3 className="text-sm font-semibold text-[#EDEDED]">
+                Event Log
+              </h3>
+              <span className="font-mono text-[11px] tabular-nums text-[#71717A]">
+                {mergedEvents.length} events
+              </span>
             </div>
-          )}
-        </section>
 
-        {/* Live Event Log */}
-        <section className="rounded-xl border border-slate-800/90 bg-slate-900/50 p-5">
-          <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
-            <h3 className="text-sm font-semibold text-slate-100">Live Event Log</h3>
-            <span className="font-mono text-xs text-slate-400">
-              {mergedEvents.length} events
-            </span>
-          </div>
-
-          {mergedEvents.length === 0 ? (
-            <p className="mt-4 text-xs text-slate-400">No events recorded yet.</p>
-          ) : (
-            <div className="mt-3 max-h-[28rem] space-y-2 overflow-y-auto pr-1">
-              {mergedEvents.map((ev, idx) => {
-                const rawArtId = parseEventRawOutputArtifactId(ev.payload_json);
-                return (
-                  <div
-                    key={ev.id > 0 ? ev.id : `live-${idx}`}
-                    className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-slate-500">
-                          #{ev.id || "•"}
-                        </span>
-                        <span className="font-mono font-semibold text-cyan-300">
-                          {ev.event_type}
-                        </span>
-                        <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                          {ev.actor_type}:{ev.actor_id}
+            {mergedEvents.length === 0 ? (
+              <p className="mt-4 text-xs text-[#71717A]">
+                No events recorded yet.
+              </p>
+            ) : (
+              <div className="mt-3 max-h-[26rem] space-y-2 overflow-y-auto pr-1">
+                {mergedEvents.map((ev, idx) => {
+                  const rawArtId = parseEventRawOutputArtifactId(ev.payload_json);
+                  return (
+                    <div
+                      key={ev.id > 0 ? ev.id : `live-${idx}`}
+                      className="rounded-lg border border-[#26262A] bg-[#0E0E10] p-3 font-mono text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="tabular-nums text-[#52525B]">
+                            #{ev.id || "•"}
+                          </span>
+                          <span className="font-semibold text-[#EDEDED]">
+                            {ev.event_type}
+                          </span>
+                          <span className="rounded border border-[#26262A] bg-[#131316] px-1.5 py-0.5 text-[10px] text-[#A1A1AA]">
+                            {ev.actor_type}:{ev.actor_id}
+                          </span>
+                        </div>
+                        <span className="text-[11px] tabular-nums text-[#71717A]">
+                          {formatTimestamp(ev.created_at)}
                         </span>
                       </div>
-                      <span className="font-mono text-[11px] text-slate-500">
-                        {formatTimestamp(ev.created_at)}
-                      </span>
+                      {ev.payload_json && ev.payload_json !== "{}" && (
+                        <pre className="mt-2 overflow-x-auto text-[11px] text-[#A1A1AA] whitespace-pre-wrap">
+                          {ev.payload_json}
+                        </pre>
+                      )}
+                      {rawArtId && (
+                        <div className="mt-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              inspectRawOutputArtifact(rawArtId, ev.step_id)
+                            }
+                            className="inline-flex items-center gap-1 rounded border border-[#F87171]/35 bg-[#F87171]/10 px-2 py-0.5 text-[11px] text-[#F87171] hover:bg-[#F87171]/20"
+                          >
+                            <Terminal className="h-3 w-3" />
+                            <span>View raw output ({rawArtId})</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
-                    {ev.payload_json && ev.payload_json !== "{}" && (
-                      <pre className="mt-2 overflow-x-auto font-mono text-[11px] text-slate-300 whitespace-pre-wrap">
-                        {ev.payload_json}
-                      </pre>
-                    )}
-                    {rawArtId && (
-                      <div className="mt-2">
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+
+        {/* Right Side Column: Risk Card + Artifacts List */}
+        <aside className="space-y-5">
+          {/* Risk Card */}
+          <section className="rounded-xl border border-[#26262A] bg-[#131316] p-5">
+            <div className="flex items-center justify-between border-b border-[#26262A] pb-3">
+              <h3 className="text-sm font-semibold text-[#EDEDED]">Risk</h3>
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-medium ${
+                  isHighRisk
+                    ? "border-[#F87171]/35 bg-[#F87171]/10 text-[#F87171]"
+                    : "border-[#34D399]/30 bg-[#34D399]/10 text-[#34D399]"
+                }`}
+              >
+                {isHighRisk ? (
+                  <ShieldAlert className="h-3 w-3" />
+                ) : (
+                  <ShieldCheck className="h-3 w-3" />
+                )}
+                <span>{isHighRisk ? "High" : "Low"}</span>
+              </span>
+            </div>
+
+            <div className="mt-3 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-[#71717A]">Merge policy</span>
+                <span
+                  className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${mergeInfo.classes}`}
+                >
+                  {mergeInfo.label}
+                </span>
+              </div>
+
+              <div>
+                <div className="text-[11px] font-medium text-[#71717A]">
+                  Reasons
+                </div>
+                {run.risk_reasons && run.risk_reasons.length > 0 ? (
+                  <ul className="mt-1.5 space-y-1">
+                    {run.risk_reasons.map((reason, idx) => (
+                      <li
+                        key={idx}
+                        className="rounded-md border border-[#FBBF24]/25 bg-[#FBBF24]/10 px-2.5 py-1.5 font-mono text-[11px] text-[#FBBF24]"
+                      >
+                        {reason}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="mt-1 text-xs text-[#71717A]">
+                    No elevated risk signals detected.
+                  </p>
+                )}
+              </div>
+            </div>
+          </section>
+
+          {/* Artifacts Card */}
+          <section className="rounded-xl border border-[#26262A] bg-[#131316] p-5">
+            <div className="flex items-center justify-between border-b border-[#26262A] pb-3">
+              <div className="flex items-center gap-2">
+                <FileText className="h-4 w-4 text-[#A1A1AA]" />
+                <h3 className="text-sm font-semibold text-[#EDEDED]">
+                  Artifacts
+                </h3>
+              </div>
+              <span className="font-mono text-[11px] tabular-nums text-[#71717A]">
+                {artifacts.length}
+              </span>
+            </div>
+
+            {artifacts.length === 0 ? (
+              <p className="mt-4 text-xs text-[#71717A]">
+                No artifacts recorded yet.
+              </p>
+            ) : (
+              <div className="mt-3 space-y-3">
+                <div className="space-y-1.5">
+                  {artifacts.map((art) => {
+                    const active = art.id === selectedArtifactId;
+                    const busyDownload = downloadingArtifactId === art.id;
+                    return (
+                      <div
+                        key={art.id}
+                        className={`flex items-center gap-1.5 rounded-lg border p-1 transition-colors ${
+                          active
+                            ? "border-[#3F3F46] bg-[#18181B]"
+                            : "border-[#26262A] bg-[#0E0E10]"
+                        }`}
+                      >
                         <button
                           type="button"
-                          onClick={() =>
-                            inspectRawOutputArtifact(rawArtId, ev.step_id)
-                          }
-                          className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 font-mono text-[11px] text-rose-200 hover:bg-rose-500/20"
+                          onClick={() => setSelectedArtifactId(art.id)}
+                          className={`min-w-0 flex-1 truncate rounded px-2 py-1 text-left font-mono text-xs ${
+                            active ? "text-[#EDEDED]" : "text-[#A1A1AA] hover:text-[#EDEDED]"
+                          }`}
                         >
-                          <Terminal className="h-3 w-3" />
-                          <span>View raw output ({rawArtId})</span>
+                          {artifactButtonLabel(art, stepsById)}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyDownload}
+                          aria-label="Download artifact"
+                          title="Download artifact"
+                          onClick={() =>
+                            void handleDownloadArtifact(art.id, art.kind)
+                          }
+                          className="shrink-0 rounded p-1.5 text-[#71717A] transition-colors hover:bg-[#26262A] hover:text-[#EDEDED] disabled:opacity-40"
+                        >
+                          <Download className="h-3.5 w-3.5" />
                         </button>
                       </div>
-                    )}
+                    );
+                  })}
+                </div>
+
+                {selectedArtifact && (
+                  <div className="truncate font-mono text-[10px] text-[#71717A]">
+                    {selectedArtifact.content_path} · sha256:{" "}
+                    {selectedArtifact.sha256.slice(0, 12)}
                   </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
+                )}
+
+                {artifactLoading ? (
+                  <div className="rounded-lg border border-[#26262A] bg-[#0E0E10] p-3 font-mono text-xs text-[#71717A]">
+                    Loading artifact...
+                  </div>
+                ) : artifactError ? (
+                  <div className="rounded-lg border border-[#F87171]/35 bg-[#F87171]/10 p-3 text-xs text-[#F87171]">
+                    {artifactError}
+                  </div>
+                ) : (
+                  <pre className="max-h-80 overflow-auto rounded-lg border border-[#26262A] bg-[#0E0E10] p-3 font-mono text-xs leading-relaxed text-[#EDEDED] whitespace-pre-wrap">
+                    {artifactContent || "(empty artifact)"}
+                  </pre>
+                )}
+              </div>
+            )}
+          </section>
+        </aside>
       </div>
     </div>
   );

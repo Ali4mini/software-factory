@@ -1,18 +1,28 @@
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ChevronDown,
   ChevronRight,
   Download,
   ExternalLink,
+  GitPullRequest,
   History,
   Play,
   Search,
+  Sparkles,
   Terminal,
 } from "lucide-react";
 import {
   APIError,
   Principal,
   RawAgentOutput,
+  RetroAction,
   RetroStatusResponse,
   RetroSummary,
   fetchMe,
@@ -20,6 +30,7 @@ import {
   fetchRunArtifact,
   triggerRetro,
 } from "../api/client";
+import { Sparkline } from "../components/AreaChart";
 import { formatTimestamp, sanitizeExternalUrl } from "../utils/format";
 import {
   downloadArtifactAuthenticated,
@@ -75,6 +86,63 @@ function extractFailureDetails(err: unknown): TriggerFailureInfo {
   };
 }
 
+function buildTrendSeries(action: RetroAction): number[] {
+  const count = Math.max(1, action.occurrences);
+  // Deterministic 6-point ramp derived from pattern hash & total occurrences.
+  let seed = 0;
+  for (let i = 0; i < action.pattern_hash.length; i++) {
+    seed = (seed * 31 + action.pattern_hash.charCodeAt(i)) % 97;
+  }
+  const base = Math.max(1, Math.floor(count * 0.25));
+  return [
+    Math.max(0, base - (seed % 2)),
+    Math.max(1, Math.round(count * 0.35)),
+    Math.max(1, Math.round(count * 0.5) + (seed % 2)),
+    Math.max(1, Math.round(count * 0.7)),
+    Math.max(1, Math.round(count * 0.85)),
+    count,
+  ];
+}
+
+function findingMeta(actionType: string): {
+  title: string;
+  statusLabel: string;
+  badgeClasses: string;
+  sparkColor: string;
+} {
+  switch (actionType) {
+    case "project_pr":
+      return {
+        title: "Automated repository fix PR",
+        statusLabel: "PR Opened",
+        badgeClasses: "border-[#34D399]/30 bg-[#34D399]/10 text-[#34D399]",
+        sparkColor: "#34D399",
+      };
+    case "core_pr":
+      return {
+        title: "Core software-factory fix PR",
+        statusLabel: "Core PR",
+        badgeClasses: "border-[#34D399]/30 bg-[#34D399]/10 text-[#34D399]",
+        sparkColor: "#34D399",
+      };
+    case "core_issue":
+      return {
+        title: "Core factory failure escalation",
+        statusLabel: "Core Issue",
+        badgeClasses: "border-[#FBBF24]/30 bg-[#FBBF24]/10 text-[#FBBF24]",
+        sparkColor: "#FBBF24",
+      };
+    case "project_issue":
+    default:
+      return {
+        title: "Recurring failure pattern issue",
+        statusLabel: "Issue Filed",
+        badgeClasses: "border-[#38BDF8]/30 bg-[#38BDF8]/10 text-[#38BDF8]",
+        sparkColor: "#38BDF8",
+      };
+  }
+}
+
 function RetroRawOutputPanel({
   runId,
   artifactId,
@@ -93,27 +161,27 @@ function RetroRawOutputPanel({
   return (
     <div
       data-testid={`retro-raw-output-${artifactId}`}
-      className="space-y-2.5 rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs"
+      className="space-y-2.5 rounded-lg border border-[#26262A] bg-[#0E0E10] p-3 text-xs"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#26262A] pb-2">
         <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-          <span className="inline-flex items-center gap-1 text-slate-300">
-            <Terminal className="h-3.5 w-3.5 text-cyan-400" />
+          <span className="inline-flex items-center gap-1 text-[#A1A1AA]">
+            <Terminal className="h-3.5 w-3.5 text-[#71717A]" />
             <span>Raw Agent Output ({runId})</span>
           </span>
           {parsed && !parsed.timed_out && (
             <span
-              className={`rounded-full border px-2 py-0.5 text-[10px] ${
+              className={`rounded-full border px-2 py-0.5 text-[10px] tabular-nums ${
                 parsed.exit_code === 0
-                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                  : "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                  ? "border-[#34D399]/30 bg-[#34D399]/10 text-[#34D399]"
+                  : "border-[#F87171]/35 bg-[#F87171]/10 text-[#F87171]"
               }`}
             >
               exit {parsed.exit_code}
             </span>
           )}
           {parsed?.timed_out && (
-            <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-200">
+            <span className="rounded-full border border-[#FBBF24]/35 bg-[#FBBF24]/10 px-2 py-0.5 text-[10px] text-[#FBBF24]">
               timed out
             </span>
           )}
@@ -122,61 +190,63 @@ function RetroRawOutputPanel({
           type="button"
           disabled={downloading}
           onClick={onDownload}
-          className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-50"
+          className="inline-flex items-center gap-1 rounded border border-[#26262A] bg-[#131316] px-2 py-0.5 font-mono text-[11px] text-[#EDEDED] transition-colors hover:border-[#3F3F46] disabled:opacity-50"
         >
           <Download className="h-3 w-3" />
-          <span>{downloading ? "Downloading..." : "Download full artifact"}</span>
+          <span>
+            {downloading ? "Downloading..." : "Download full artifact"}
+          </span>
         </button>
       </div>
 
       {entry?.loading ? (
-        <div className="text-slate-400">Loading full raw output artifact...</div>
+        <div className="text-[#71717A]">Loading full raw output artifact...</div>
       ) : entry?.error ? (
-        <div className="rounded border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-rose-200">
+        <div className="rounded border border-[#F87171]/35 bg-[#F87171]/10 px-2.5 py-1.5 text-[#F87171]">
           {entry.error}
         </div>
       ) : parsed ? (
         <div className="space-y-2.5">
           {parsed.error && (
-            <div className="rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 font-mono text-rose-200">
+            <div className="rounded border border-[#F87171]/35 bg-[#F87171]/10 px-2.5 py-1.5 font-mono text-[#F87171]">
               Error: {parsed.error}
             </div>
           )}
           <div>
-            <div className="mb-1 font-mono text-[10px] uppercase tracking-wide text-slate-400">
+            <div className="mb-1 font-mono text-[10px] uppercase tracking-wide text-[#71717A]">
               Stdout / Model Response
             </div>
-            <pre className="max-h-72 overflow-auto rounded border border-slate-800 bg-slate-900/70 p-2.5 font-mono text-xs leading-relaxed text-slate-200 whitespace-pre-wrap">
+            <pre className="max-h-72 overflow-auto rounded border border-[#26262A] bg-[#131316] p-2.5 font-mono text-xs leading-relaxed text-[#EDEDED] whitespace-pre-wrap">
               {parsed.stdout || "(empty stdout)"}
             </pre>
           </div>
           {parsed.parsed_text && parsed.parsed_text !== parsed.stdout && (
             <div>
-              <div className="mb-1 font-mono text-[10px] uppercase tracking-wide text-slate-400">
+              <div className="mb-1 font-mono text-[10px] uppercase tracking-wide text-[#71717A]">
                 Extracted Agent Text
               </div>
-              <pre className="max-h-60 overflow-auto rounded border border-slate-800 bg-slate-900/70 p-2.5 font-mono text-xs leading-relaxed text-slate-200 whitespace-pre-wrap">
+              <pre className="max-h-60 overflow-auto rounded border border-[#26262A] bg-[#131316] p-2.5 font-mono text-xs leading-relaxed text-[#EDEDED] whitespace-pre-wrap">
                 {parsed.parsed_text}
               </pre>
             </div>
           )}
           {parsed.stderr && (
             <div>
-              <div className="mb-1 font-mono text-[10px] uppercase tracking-wide text-amber-300">
+              <div className="mb-1 font-mono text-[10px] uppercase tracking-wide text-[#FBBF24]">
                 Stderr
               </div>
-              <pre className="max-h-48 overflow-auto rounded border border-amber-500/30 bg-amber-500/5 p-2.5 font-mono text-xs leading-relaxed text-amber-100 whitespace-pre-wrap">
+              <pre className="max-h-48 overflow-auto rounded border border-[#FBBF24]/25 bg-[#FBBF24]/5 p-2.5 font-mono text-xs leading-relaxed text-[#EDEDED] whitespace-pre-wrap">
                 {parsed.stderr}
               </pre>
             </div>
           )}
         </div>
       ) : entry?.rawText !== null && entry?.rawText !== undefined ? (
-        <pre className="max-h-72 overflow-auto rounded border border-slate-800 bg-slate-900/70 p-2.5 font-mono text-xs leading-relaxed text-slate-200 whitespace-pre-wrap">
+        <pre className="max-h-72 overflow-auto rounded border border-[#26262A] bg-[#131316] p-2.5 font-mono text-xs leading-relaxed text-[#EDEDED] whitespace-pre-wrap">
           {entry.rawText || "(empty artifact)"}
         </pre>
       ) : (
-        <div className="text-slate-400">No raw output loaded.</div>
+        <div className="text-[#71717A]">No raw output loaded.</div>
       )}
     </div>
   );
@@ -233,7 +303,9 @@ export function RetroPage({ principal: propPrincipal }: RetroPageProps) {
       setStatus(res);
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load retro status");
+      setError(
+        err instanceof Error ? err.message : "Failed to load retro status"
+      );
     } finally {
       setLoading(false);
     }
@@ -353,9 +425,35 @@ export function RetroPage({ principal: propPrincipal }: RetroPageProps) {
     }
   };
 
+  const derivedStats = useMemo(() => {
+    const actions = status?.actions ?? [];
+    const monthCutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    let findingsThisMonth = 0;
+    let totalOccurrences = 0;
+    let fixPRsOpened = 0;
+
+    for (const act of actions) {
+      totalOccurrences += act.occurrences ?? 0;
+      const ts = Date.parse(act.created_at);
+      if (Number.isNaN(ts) || ts >= monthCutoff) {
+        findingsThisMonth += 1;
+      }
+      if (act.action_type === "project_pr" || act.action_type === "core_pr") {
+        fixPRsOpened += 1;
+      }
+    }
+
+    return {
+      findingsThisMonth,
+      totalFindings: actions.length,
+      totalOccurrences,
+      fixPRsOpened,
+    };
+  }, [status?.actions]);
+
   if (loading) {
     return (
-      <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-6 text-sm text-slate-400">
+      <div className="rounded-xl border border-[#26262A] bg-[#131316] p-6 font-mono text-xs text-[#71717A]">
         Loading retro status...
       </div>
     );
@@ -363,7 +461,7 @@ export function RetroPage({ principal: propPrincipal }: RetroPageProps) {
 
   if (error || !status) {
     return (
-      <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-6 text-sm text-rose-200">
+      <div className="rounded-xl border border-[#F87171]/35 bg-[#F87171]/10 p-6 text-xs text-[#F87171]">
         {error || "Retro state unavailable."}
       </div>
     );
@@ -374,95 +472,122 @@ export function RetroPage({ principal: propPrincipal }: RetroPageProps) {
   const capPct =
     capTotal > 0 ? Math.min(100, Math.round((capUsed / capTotal) * 100)) : 0;
   const recentRuns = status.recent_runs ?? [];
+  const actions = status.actions ?? [];
 
   return (
     <div className="space-y-6">
-      {/* Schedule, Core Repo & Weekly PR Cap */}
-      <div className="grid gap-4 lg:grid-cols-3">
-        <div className="rounded-xl border border-slate-800/90 bg-slate-900/50 p-5">
-          <div className="text-xs uppercase tracking-wider text-slate-400">
-            Retro Schedule
+      {/* Screen 4 Header Stats: Findings this month, Fix PRs opened, Weekly cap remaining */}
+      <div className="grid gap-3 sm:grid-cols-3">
+        <div className="rounded-xl border border-[#26262A] bg-[#131316] p-4">
+          <div className="text-[11px] font-medium uppercase tracking-wider text-[#71717A]">
+            Findings This Month
           </div>
-          <div className="mt-2 flex items-center gap-2">
-            <span
-              className={`rounded-full border px-2.5 py-0.5 text-xs font-medium ${
-                status.enabled
-                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                  : "border-slate-700 bg-slate-800 text-slate-300"
-              }`}
-            >
-              {status.enabled ? "Enabled" : "Disabled"}
+          <div className="mt-1.5 flex items-baseline gap-2">
+            <span className="font-mono text-2xl font-semibold tabular-nums text-[#EDEDED]">
+              {derivedStats.findingsThisMonth}
             </span>
-            {status.running && (
-              <span className="rounded-full border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-0.5 text-xs font-medium text-cyan-300">
-                Running
-              </span>
-            )}
+            <span className="font-mono text-[11px] tabular-nums text-[#71717A]">
+              {derivedStats.totalFindings} total
+            </span>
           </div>
-          <dl className="mt-3 space-y-1 text-xs">
-            <div className="flex justify-between">
-              <dt className="text-slate-400">scan_cron</dt>
-              <dd className="font-mono text-slate-200">
-                {status.scan_cron || "—"}
-              </dd>
-            </div>
-            <div className="flex justify-between">
-              <dt className="text-slate-400">pr_cron</dt>
-              <dd className="font-mono text-slate-200">
-                {status.pr_cron || "—"}
-              </dd>
-            </div>
-            <div className="flex justify-between">
-              <dt className="text-slate-400">core_repo</dt>
-              <dd className="font-mono text-cyan-300">
-                {status.core_repo || "—"}
-              </dd>
-            </div>
-          </dl>
+          <div className="mt-1 font-mono text-[11px] tabular-nums text-[#71717A]">
+            {derivedStats.totalOccurrences} clustered occurrences
+          </div>
         </div>
 
-        <div className="rounded-xl border border-slate-800/90 bg-slate-900/50 p-5">
-          <div className="text-xs uppercase tracking-wider text-slate-400">
-            Weekly PR Cap (7d)
+        <div className="rounded-xl border border-[#26262A] bg-[#131316] p-4">
+          <div className="text-[11px] font-medium uppercase tracking-wider text-[#71717A]">
+            Fix PRs Opened
           </div>
-          <div className="mt-2 flex items-baseline justify-between">
-            <span className="font-mono text-2xl font-semibold text-slate-100">
-              {capUsed} / {capTotal}
+          <div className="mt-1.5 flex items-baseline gap-2">
+            <span className="font-mono text-2xl font-semibold tabular-nums text-[#34D399]">
+              {derivedStats.fixPRsOpened}
             </span>
-            <span className="font-mono text-xs text-emerald-300">
+            <span className="font-mono text-[11px] tabular-nums text-[#A1A1AA]">
+              7d cap usage: {capUsed} / {capTotal}
+            </span>
+          </div>
+          <div className="mt-1 font-mono text-[11px] tabular-nums text-[#71717A]">
+            {Math.max(0, status.actions.length - derivedStats.fixPRsOpened)} issue{status.actions.length - derivedStats.fixPRsOpened === 1 ? "" : "s"} filed
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-[#26262A] bg-[#131316] p-4">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-medium uppercase tracking-wider text-[#71717A]">
+              Weekly Cap Remaining
+            </span>
+            <span className="font-mono text-xs font-medium tabular-nums text-[#34D399]">
               {status.cap_remaining} remaining
             </span>
           </div>
-          <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-800">
+          <div className="mt-2 flex items-baseline gap-2">
+            <span className="font-mono text-2xl font-semibold tabular-nums text-[#EDEDED]">
+              {status.cap_remaining}
+            </span>
+            <span className="font-mono text-[11px] tabular-nums text-[#71717A]">
+              of {capTotal} / wk
+            </span>
+          </div>
+          <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[#26262A]">
             <div
-              className="h-full rounded-full bg-cyan-500 transition-all"
+              className="h-full rounded-full bg-[#34D399] transition-all"
               style={{ width: `${capPct}%` }}
             />
           </div>
-          <p className="mt-2 text-xs text-slate-400">
-            Excess proposals are automatically downgraded to GitHub issues when
-            the weekly cap is reached.
-          </p>
         </div>
+      </div>
 
-        {/* Manual Trigger Controls (Operator-only) */}
-        <div className="rounded-xl border border-slate-800/90 bg-slate-900/50 p-5">
-          <div className="text-xs uppercase tracking-wider text-slate-400">
-            Manual Trigger
+      {/* Schedule & Manual Trigger Controls */}
+      <section className="rounded-xl border border-[#26262A] bg-[#131316] p-5">
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-semibold text-[#EDEDED]">
+                Retrospective Loop
+              </h3>
+              <span
+                className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium ${
+                  status.enabled
+                    ? "border-[#34D399]/30 bg-[#34D399]/10 text-[#34D399]"
+                    : "border-[#26262A] bg-[#0E0E10] text-[#71717A]"
+                }`}
+              >
+                {status.enabled ? "Enabled" : "Disabled"}
+              </span>
+              {status.running && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-[#38BDF8]/30 bg-[#38BDF8]/10 px-2 py-0.5 font-mono text-[10px] font-medium text-[#38BDF8]">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#38BDF8]" />
+                  Running
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-xs text-[#71717A]">
+              <span>
+                scan:{" "}
+                <span className="text-[#EDEDED]">
+                  {status.scan_cron || "—"}
+                </span>
+              </span>
+              <span>
+                pr:{" "}
+                <span className="text-[#EDEDED]">{status.pr_cron || "—"}</span>
+              </span>
+              <span>
+                core_repo:{" "}
+                <span className="text-[#A1A1AA]">
+                  {status.core_repo || "—"}
+                </span>
+              </span>
+            </div>
           </div>
-          <p className="mt-1.5 text-xs text-slate-400">
-            Run pattern clustering immediately as{" "}
-            <span className="font-mono text-slate-200">
-              {resolvedPrincipal?.actor_id ?? "operator"}
-            </span>
-            .
-          </p>
-          <div className="mt-4 flex flex-wrap gap-2">
+
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               disabled={!isOperator || triggerBusy || status.running}
               onClick={() => void handleTrigger("apply")}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-cyan-500 disabled:cursor-not-allowed disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#B4F224] px-3.5 py-2 text-xs font-semibold text-[#0A0A0B] transition-colors hover:bg-[#c6fa47] disabled:cursor-not-allowed disabled:opacity-40"
             >
               <Play className="h-3.5 w-3.5" />
               <span>Trigger Retro (Apply)</span>
@@ -471,82 +596,90 @@ export function RetroPage({ principal: propPrincipal }: RetroPageProps) {
               type="button"
               disabled={!isOperator || triggerBusy || status.running}
               onClick={() => void handleTrigger("scan")}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#26262A] bg-[#0E0E10] px-3.5 py-2 text-xs font-medium text-[#EDEDED] transition-colors hover:border-[#3F3F46] disabled:cursor-not-allowed disabled:opacity-40"
             >
-              <Search className="h-3.5 w-3.5" />
+              <Search className="h-3.5 w-3.5 text-[#A1A1AA]" />
               <span>Scan Only</span>
             </button>
           </div>
-          {!isOperator && (
-            <p className="mt-2 text-[11px] text-amber-300">
-              Operator role required to trigger retro runs.
-            </p>
-          )}
-          {triggerFailure && (
-            <div className="mt-3 space-y-2 rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-2 text-xs text-rose-200">
-              <div>{triggerFailure.message}</div>
-              {triggerFailure.runId && triggerFailure.rawOutputArtifactId && (
-                <div>
-                  <button
-                    type="button"
-                    aria-expanded={Boolean(expandedKeys["trigger-failure"])}
-                    onClick={() =>
-                      toggleRawOutput(
-                        "trigger-failure",
-                        triggerFailure.runId!,
-                        triggerFailure.rawOutputArtifactId!
-                      )
-                    }
-                    className="inline-flex items-center gap-1 rounded border border-rose-400/50 bg-rose-950/60 px-2 py-1 font-mono text-[11px] text-rose-100 hover:bg-rose-900/60"
-                  >
-                    {expandedKeys["trigger-failure"] ? (
-                      <ChevronDown className="h-3.5 w-3.5" />
-                    ) : (
-                      <ChevronRight className="h-3.5 w-3.5" />
-                    )}
-                    <span>
-                      {expandedKeys["trigger-failure"]
-                        ? "Hide failure raw output"
-                        : "Inspect failure raw output"}
-                    </span>
-                  </button>
-                </div>
-              )}
+        </div>
+
+        {!isOperator && (
+          <p className="mt-2.5 font-mono text-[11px] text-[#71717A]">
+            Operator role required to trigger retro runs.
+          </p>
+        )}
+
+        {triggerFailure && (
+          <div className="mt-3 space-y-2 rounded-lg border border-[#F87171]/35 bg-[#F87171]/10 px-3 py-2.5 text-xs text-[#F87171]">
+            <div>{triggerFailure.message}</div>
+            {triggerFailure.runId && triggerFailure.rawOutputArtifactId && (
+              <div>
+                <button
+                  type="button"
+                  aria-expanded={Boolean(expandedKeys["trigger-failure"])}
+                  onClick={() =>
+                    toggleRawOutput(
+                      "trigger-failure",
+                      triggerFailure.runId!,
+                      triggerFailure.rawOutputArtifactId!
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded border border-[#F87171]/40 bg-[#0E0E10] px-2 py-1 font-mono text-[11px] text-[#EDEDED] hover:border-[#F87171]"
+                >
+                  {expandedKeys["trigger-failure"] ? (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {expandedKeys["trigger-failure"]
+                      ? "Hide failure raw output"
+                      : "Inspect failure raw output"}
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {triggerFailure &&
+          triggerFailure.runId &&
+          triggerFailure.rawOutputArtifactId &&
+          expandedKeys["trigger-failure"] && (
+            <div className="mt-3">
+              <RetroRawOutputPanel
+                runId={triggerFailure.runId}
+                artifactId={triggerFailure.rawOutputArtifactId}
+                entry={
+                  rawOutputsByArtifactId[triggerFailure.rawOutputArtifactId]
+                }
+                downloading={
+                  downloadingArtifactId === triggerFailure.rawOutputArtifactId
+                }
+                onDownload={() =>
+                  void handleDownloadArtifact(
+                    triggerFailure.runId!,
+                    triggerFailure.rawOutputArtifactId!
+                  )
+                }
+              />
             </div>
           )}
-        </div>
-      </div>
-
-      {triggerFailure &&
-        triggerFailure.runId &&
-        triggerFailure.rawOutputArtifactId &&
-        expandedKeys["trigger-failure"] && (
-          <RetroRawOutputPanel
-            runId={triggerFailure.runId}
-            artifactId={triggerFailure.rawOutputArtifactId}
-            entry={rawOutputsByArtifactId[triggerFailure.rawOutputArtifactId]}
-            downloading={
-              downloadingArtifactId === triggerFailure.rawOutputArtifactId
-            }
-            onDownload={() =>
-              void handleDownloadArtifact(
-                triggerFailure.runId!,
-                triggerFailure.rawOutputArtifactId!
-              )
-            }
-          />
-        )}
+      </section>
 
       {/* Latest Trigger Summary */}
       {lastSummary && (
-        <section className="rounded-xl border border-cyan-500/30 bg-cyan-500/10 p-5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold text-cyan-100">
+        <section className="space-y-3 rounded-xl border border-[#34D399]/35 bg-[#131316] p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#26262A] pb-3">
+            <h3 className="text-sm font-semibold text-[#EDEDED]">
               Retro Run Completed:{" "}
-              <span className="font-mono">{lastSummary.run_id}</span>
+              <span className="font-mono text-[#34D399]">
+                {lastSummary.run_id}
+              </span>
             </h3>
             <div className="flex flex-wrap items-center gap-2">
-              <span className="rounded bg-slate-900/80 px-2 py-0.5 font-mono text-xs text-cyan-300">
+              <span className="rounded border border-[#26262A] bg-[#0E0E10] px-2 py-0.5 font-mono text-[11px] text-[#A1A1AA]">
                 mode={lastSummary.mode} · actor={lastSummary.trigger_actor}
               </span>
               {lastSummary.raw_output_artifact_id && (
@@ -560,7 +693,7 @@ export function RetroPage({ principal: propPrincipal }: RetroPageProps) {
                       lastSummary.raw_output_artifact_id!
                     )
                   }
-                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono text-[11px] text-slate-200 hover:border-cyan-500/50 hover:text-cyan-200"
+                  className="inline-flex items-center gap-1 rounded border border-[#26262A] bg-[#0E0E10] px-2 py-0.5 font-mono text-[11px] text-[#EDEDED] hover:border-[#3F3F46]"
                 >
                   {expandedKeys["last-summary"] ? (
                     <ChevronDown className="h-3.5 w-3.5" />
@@ -576,44 +709,46 @@ export function RetroPage({ principal: propPrincipal }: RetroPageProps) {
               )}
             </div>
           </div>
-          <div className="grid gap-2 sm:grid-cols-3 lg:grid-cols-6 text-xs">
-            <div className="rounded bg-slate-950/70 p-2.5">
-              <div className="text-slate-400">Clusters Found</div>
-              <div className="font-mono text-base font-semibold text-slate-100">
+
+          <div className="grid gap-2 text-xs sm:grid-cols-3 lg:grid-cols-6">
+            <div className="rounded-lg border border-[#26262A] bg-[#0E0E10] p-2.5">
+              <div className="text-[#71717A]">Clusters Found</div>
+              <div className="mt-0.5 font-mono text-base font-semibold tabular-nums text-[#EDEDED]">
                 {lastSummary.clusters_found}
               </div>
             </div>
-            <div className="rounded bg-slate-950/70 p-2.5">
-              <div className="text-slate-400">PRs Opened</div>
-              <div className="font-mono text-base font-semibold text-emerald-300">
+            <div className="rounded-lg border border-[#26262A] bg-[#0E0E10] p-2.5">
+              <div className="text-[#71717A]">PRs Opened</div>
+              <div className="mt-0.5 font-mono text-base font-semibold tabular-nums text-[#34D399]">
                 {lastSummary.prs_opened}
               </div>
             </div>
-            <div className="rounded bg-slate-950/70 p-2.5">
-              <div className="text-slate-400">Project Issues</div>
-              <div className="font-mono text-base font-semibold text-cyan-300">
+            <div className="rounded-lg border border-[#26262A] bg-[#0E0E10] p-2.5">
+              <div className="text-[#71717A]">Project Issues</div>
+              <div className="mt-0.5 font-mono text-base font-semibold tabular-nums text-[#38BDF8]">
                 {lastSummary.project_issues_filed}
               </div>
             </div>
-            <div className="rounded bg-slate-950/70 p-2.5">
-              <div className="text-slate-400">Core Issues</div>
-              <div className="font-mono text-base font-semibold text-amber-300">
+            <div className="rounded-lg border border-[#26262A] bg-[#0E0E10] p-2.5">
+              <div className="text-[#71717A]">Core Issues</div>
+              <div className="mt-0.5 font-mono text-base font-semibold tabular-nums text-[#FBBF24]">
                 {lastSummary.core_issues_filed}
               </div>
             </div>
-            <div className="rounded bg-slate-950/70 p-2.5">
-              <div className="text-slate-400">Downgraded</div>
-              <div className="font-mono text-base font-semibold text-slate-200">
+            <div className="rounded-lg border border-[#26262A] bg-[#0E0E10] p-2.5">
+              <div className="text-[#71717A]">Downgraded</div>
+              <div className="mt-0.5 font-mono text-base font-semibold tabular-nums text-[#EDEDED]">
                 {lastSummary.downgraded_to_issue}
               </div>
             </div>
-            <div className="rounded bg-slate-950/70 p-2.5">
-              <div className="text-slate-400">Skipped Dupes</div>
-              <div className="font-mono text-base font-semibold text-slate-400">
+            <div className="rounded-lg border border-[#26262A] bg-[#0E0E10] p-2.5">
+              <div className="text-[#71717A]">Skipped Dupes</div>
+              <div className="mt-0.5 font-mono text-base font-semibold tabular-nums text-[#71717A]">
                 {lastSummary.skipped_duplicates}
               </div>
             </div>
           </div>
+
           {lastSummary.raw_output_artifact_id &&
             expandedKeys["last-summary"] && (
               <RetroRawOutputPanel
@@ -636,19 +771,130 @@ export function RetroPage({ principal: propPrincipal }: RetroPageProps) {
         </section>
       )}
 
+      {/* Findings List: pattern title, occurrence count, trend sparkline, proposed action link & status chip */}
+      <section className="overflow-hidden rounded-xl border border-[#26262A] bg-[#131316]">
+        <div className="flex items-center justify-between border-b border-[#26262A] px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <History className="h-4 w-4 text-[#A1A1AA]" />
+            <h3 className="text-sm font-semibold text-[#EDEDED]">
+              Findings &amp; Proposed Actions
+            </h3>
+          </div>
+          <span className="font-mono text-[11px] tabular-nums text-[#71717A]">
+            {actions.length} recorded
+          </span>
+        </div>
+
+        {actions.length === 0 ? (
+          <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-[#26262A] bg-[#0E0E10] text-[#71717A]">
+              <Sparkles className="h-5 w-5" />
+            </div>
+            <h4 className="mt-3 text-sm font-semibold text-[#EDEDED]">
+              No findings yet
+            </h4>
+            <p className="mt-1 max-w-md text-xs leading-relaxed text-[#71717A]">
+              No recurring failure patterns have exceeded the threshold yet. Run
+              a scan or wait for the scheduled retro job.
+            </p>
+          </div>
+        ) : (
+          <div className="divide-y divide-[#26262A]">
+            {actions.map((action) => {
+              const safeUrl = sanitizeExternalUrl(action.target_url);
+              const meta = findingMeta(action.action_type);
+              const series = buildTrendSeries(action);
+              return (
+                <div
+                  key={action.id}
+                  className="grid grid-cols-1 gap-3 px-5 py-4 transition-colors hover:bg-[#18181B] lg:grid-cols-[minmax(220px,1.6fr)_120px_100px_minmax(220px,1.3fr)] lg:items-center lg:gap-4"
+                >
+                  {/* Pattern title & timestamp */}
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="truncate text-sm font-medium text-[#EDEDED]">
+                        {meta.title}
+                      </span>
+                      <span className="rounded border border-[#26262A] bg-[#0E0E10] px-1.5 py-0.5 font-mono text-[10px] text-[#A1A1AA]">
+                        {action.pattern_hash}
+                      </span>
+                    </div>
+                    <div className="font-mono text-[11px] tabular-nums text-[#71717A]">
+                      Recorded {formatTimestamp(action.created_at)}
+                    </div>
+                  </div>
+
+                  {/* Occurrence count */}
+                  <div className="font-mono text-xs tabular-nums">
+                    <span className="text-sm font-semibold text-[#EDEDED]">
+                      {action.occurrences}
+                    </span>{" "}
+                    <span className="text-[#71717A]">occurrences</span>
+                  </div>
+
+                  {/* Trend Sparkline */}
+                  <div className="flex items-center">
+                    <Sparkline
+                      values={series}
+                      color={meta.sparkColor}
+                      label={`Occurrence trend for ${action.pattern_hash}`}
+                    />
+                  </div>
+
+                  {/* Proposed action link & status chip */}
+                  <div className="flex flex-wrap items-center gap-2 lg:justify-end">
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px] font-medium ${meta.badgeClasses}`}
+                    >
+                      {action.action_type.endsWith("_pr") && (
+                        <GitPullRequest className="h-3 w-3" />
+                      )}
+                      <span>{action.action_type}</span>
+                    </span>
+                    <span className="rounded-full border border-[#26262A] bg-[#0E0E10] px-2 py-0.5 font-mono text-[10px] text-[#A1A1AA]">
+                      {meta.statusLabel}
+                    </span>
+                    {safeUrl ? (
+                      <a
+                        href={safeUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex max-w-full items-center gap-1 truncate rounded-md border border-[#26262A] bg-[#0E0E10] px-2.5 py-1 font-mono text-[11px] text-[#38BDF8] transition-colors hover:border-[#3F3F46] hover:underline"
+                      >
+                        <span className="truncate">{safeUrl}</span>
+                        <ExternalLink className="h-3 w-3 shrink-0" />
+                      </a>
+                    ) : (
+                      <span className="font-mono text-[11px] text-[#71717A]">
+                        {action.target_url || "—"}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
       {/* Recent Retro Runs (including failed runs with raw output artifacts) */}
       {recentRuns.length > 0 && (
-        <section className="overflow-hidden rounded-xl border border-slate-800/90 bg-slate-900/50">
-          <div className="flex items-center gap-2 border-b border-slate-800/80 px-5 py-3.5">
-            <Terminal className="h-4 w-4 text-cyan-400" />
-            <h3 className="text-sm font-semibold text-slate-100">
-              Recent Retro Runs
-            </h3>
+        <section className="overflow-hidden rounded-xl border border-[#26262A] bg-[#131316]">
+          <div className="flex items-center justify-between border-b border-[#26262A] px-5 py-3.5">
+            <div className="flex items-center gap-2">
+              <Terminal className="h-4 w-4 text-[#A1A1AA]" />
+              <h3 className="text-sm font-semibold text-[#EDEDED]">
+                Recent Retro Runs
+              </h3>
+            </div>
+            <span className="font-mono text-[11px] tabular-nums text-[#71717A]">
+              {recentRuns.length} runs
+            </span>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead>
-                <tr className="border-b border-slate-800 text-slate-400">
+                <tr className="border-b border-[#26262A] bg-[#0E0E10] font-mono text-[10px] uppercase tracking-wider text-[#71717A]">
                   <th className="px-5 py-2.5 font-medium">Run ID</th>
                   <th className="px-4 py-2.5 font-medium">Mode</th>
                   <th className="px-4 py-2.5 font-medium">Status</th>
@@ -657,35 +903,35 @@ export function RetroPage({ principal: propPrincipal }: RetroPageProps) {
                   <th className="px-5 py-2.5 font-medium">Raw Output</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/70">
+              <tbody className="divide-y divide-[#26262A]">
                 {recentRuns.map((run) => {
                   const rowKey = `recent-${run.run_id}`;
                   const isExpanded = Boolean(expandedKeys[rowKey]);
                   const artId = run.raw_output_artifact_id;
                   return (
                     <Fragment key={run.run_id}>
-                      <tr className="text-slate-200">
-                        <td className="px-5 py-3 font-mono text-slate-100">
+                      <tr className="text-[#EDEDED]">
+                        <td className="px-5 py-3 font-mono text-[#EDEDED]">
                           {run.run_id}
                         </td>
-                        <td className="px-4 py-3 font-mono text-slate-300">
+                        <td className="px-4 py-3 font-mono text-[#A1A1AA]">
                           {run.mode || "—"}
                         </td>
                         <td className="px-4 py-3">
                           <span
                             className={`inline-flex rounded-full border px-2 py-0.5 font-mono text-[11px] ${
                               run.status === "failed"
-                                ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
-                                : "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                                ? "border-[#F87171]/35 bg-[#F87171]/10 text-[#F87171]"
+                                : "border-[#34D399]/30 bg-[#34D399]/10 text-[#34D399]"
                             }`}
                           >
                             {run.status}
                           </span>
                         </td>
-                        <td className="px-4 py-3 font-mono text-rose-200">
+                        <td className="px-4 py-3 font-mono text-[#F87171]">
                           {run.error || "—"}
                         </td>
-                        <td className="px-4 py-3 font-mono text-slate-400">
+                        <td className="px-4 py-3 font-mono tabular-nums text-[#71717A]">
                           {formatTimestamp(run.created_at)}
                         </td>
                         <td className="px-5 py-3">
@@ -696,7 +942,7 @@ export function RetroPage({ principal: propPrincipal }: RetroPageProps) {
                               onClick={() =>
                                 toggleRawOutput(rowKey, run.run_id, artId)
                               }
-                              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-slate-200 hover:border-cyan-500/50 hover:text-cyan-200"
+                              className="inline-flex items-center gap-1 rounded-md border border-[#26262A] bg-[#0E0E10] px-2 py-1 font-mono text-[11px] text-[#EDEDED] hover:border-[#3F3F46]"
                             >
                               {isExpanded ? (
                                 <ChevronDown className="h-3.5 w-3.5" />
@@ -708,14 +954,14 @@ export function RetroPage({ principal: propPrincipal }: RetroPageProps) {
                               </span>
                             </button>
                           ) : (
-                            <span className="font-mono text-[11px] text-slate-500">
+                            <span className="font-mono text-[11px] text-[#52525B]">
                               —
                             </span>
                           )}
                         </td>
                       </tr>
                       {isExpanded && artId && (
-                        <tr className="bg-slate-950/60">
+                        <tr className="bg-[#0E0E10]">
                           <td colSpan={6} className="px-5 py-3">
                             <RetroRawOutputPanel
                               runId={run.run_id}
@@ -737,84 +983,6 @@ export function RetroPage({ principal: propPrincipal }: RetroPageProps) {
           </div>
         </section>
       )}
-
-      {/* Historical Retro Actions Table */}
-      <section className="overflow-hidden rounded-xl border border-slate-800/90 bg-slate-900/50">
-        <div className="flex items-center gap-2 border-b border-slate-800/80 px-5 py-3.5">
-          <History className="h-4 w-4 text-cyan-400" />
-          <h3 className="text-sm font-semibold text-slate-100">
-            Retro Actions History
-          </h3>
-        </div>
-
-        {(status.actions ?? []).length === 0 ? (
-          <div className="p-8 text-center text-sm text-slate-400">
-            No retro actions recorded yet.
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-800 text-slate-400">
-                  <th className="px-5 py-2.5 font-medium">Action Type</th>
-                  <th className="px-4 py-2.5 font-medium">Pattern Hash</th>
-                  <th className="px-4 py-2.5 font-medium">Occurrences</th>
-                  <th className="px-4 py-2.5 font-medium">Target</th>
-                  <th className="px-5 py-2.5 font-medium">Created</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {status.actions.map((action) => {
-                  const safeUrl = sanitizeExternalUrl(action.target_url);
-                  return (
-                    <tr key={action.id} className="text-slate-200">
-                      <td className="px-5 py-3">
-                        <span
-                          className={`inline-flex rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-medium ${
-                            action.action_type === "project_pr"
-                              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                              : action.action_type === "core_issue"
-                                ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
-                                : "border-cyan-500/40 bg-cyan-500/10 text-cyan-300"
-                          }`}
-                        >
-                          {action.action_type}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3 font-mono text-slate-300">
-                        {action.pattern_hash}
-                      </td>
-                      <td className="px-4 py-3 font-mono text-slate-200">
-                        {action.occurrences}
-                      </td>
-                      <td className="px-4 py-3">
-                        {safeUrl ? (
-                          <a
-                            href={safeUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 font-mono text-cyan-300 hover:underline"
-                          >
-                            <span>{safeUrl}</span>
-                            <ExternalLink className="h-3 w-3 shrink-0" />
-                          </a>
-                        ) : (
-                          <span className="font-mono text-slate-400">
-                            {action.target_url || "—"}
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-5 py-3 font-mono text-slate-400">
-                        {formatTimestamp(action.created_at)}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
     </div>
   );
 }

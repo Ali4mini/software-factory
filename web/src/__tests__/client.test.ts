@@ -696,4 +696,48 @@ describe("API Client & SSE Hook", () => {
       verify: { test: "go test -race ./...", lint: "golangci-lint run" },
     });
   });
+
+  it("submitTask posts to /api/v1/submit with Bearer auth", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          run_id: "run-sub-1",
+          issue_number: 311,
+          issue_url: "https://github.com/acme/demo/issues/311",
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }
+      )
+    );
+
+    const client = new FactoryAPIClient({
+      token: "op-token",
+      fetchImpl: fetchMock,
+    });
+
+    const res = await client.submitTask({
+      title: "Fix queue backoff jitter",
+      body: "Use bounded exponential jitter",
+      labels: ["backend"],
+    });
+
+    expect(res).toEqual({
+      run_id: "run-sub-1",
+      issue_number: 311,
+      issue_url: "https://github.com/acme/demo/issues/311",
+    });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/v1/submit");
+    expect(init?.method).toBe("POST");
+    expect((init?.headers as Record<string, string>)["Authorization"]).toBe(
+      "Bearer op-token"
+    );
+    expect(JSON.parse(String(init?.body))).toEqual({
+      title: "Fix queue backoff jitter",
+      body: "Use bounded exponential jitter",
+      labels: ["backend"],
+    });
+  });
 });
