@@ -417,7 +417,9 @@ func preflightServePort(ctx context.Context, prober *ports.Prober, bindAddr, hos
 		if err != nil {
 			return fmt.Errorf("invalid FACTORY_HOST_BIND_ADDR %q: %w", hostBind, err)
 		}
-		res := prober.CheckPortAvailable(ctx, host, port, projectName)
+		// In container mode, inspect Docker published ports only; never fall back to
+		// container-namespace net.Listen against a host/VPN IP when Docker is unavailable.
+		res := prober.CheckDockerPortAvailable(ctx, host, port, projectName)
 		if !res.Available {
 			return fmt.Errorf("%w: %s", ports.ErrPortConflict, res.Detail)
 		}

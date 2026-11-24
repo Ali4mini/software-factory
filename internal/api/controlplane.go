@@ -95,15 +95,19 @@ func ResolveRuntimePorts(getenv func(string) string, bindAddr string) *RuntimePo
 
 	coreHost := ports.DefaultHost
 	corePort := ports.DefaultCorePort
+	hasExplicitCorePort := false
 	if rawCoreBind != "" {
 		if h, p, err := ports.ParseHostPort(rawCoreBind, ports.DefaultHost, ports.DefaultCorePort); err == nil {
 			coreHost = h
 			corePort = p
+			hasExplicitCorePort = true
 		}
 	}
-	if rawCorePort := strings.TrimSpace(getenv("FACTORY_CORE_PORT")); rawCorePort != "" {
-		if p, err := strconv.Atoi(rawCorePort); err == nil && p >= 1 && p <= ports.MaxPort {
-			corePort = p
+	if !hasExplicitCorePort {
+		if rawCorePort := strings.TrimSpace(getenv("FACTORY_CORE_PORT")); rawCorePort != "" {
+			if p, err := strconv.Atoi(rawCorePort); err == nil && p >= 1 && p <= ports.MaxPort {
+				corePort = p
+			}
 		}
 	}
 

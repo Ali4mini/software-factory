@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -56,13 +57,17 @@ type Prober struct {
 	ListenCheck func(host string, port int) error
 	// Docker optionally lists running containers to identify Docker published ports and owners.
 	Docker ContainerLister
+	// SelfHostname returns the current process hostname (defaults to os.Hostname) used to
+	// match this container's own ID prefix when factory.project labels are absent.
+	SelfHostname func() (string, error)
 }
 
 // NewProber constructs a Prober with the default TCP listen check and optional Docker client.
 func NewProber(docker ContainerLister) *Prober {
 	return &Prober{
-		ListenCheck: defaultListenCheck,
-		Docker:      docker,
+		ListenCheck:  defaultListenCheck,
+		Docker:       docker,
+		SelfHostname: os.Hostname,
 	}
 }
 
@@ -93,6 +98,18 @@ func (p *Prober) listenCheck(host string, port int) error {
 		return p.ListenCheck(host, port)
 	}
 	return defaultListenCheck(host, port)
+}
+
+func (p *Prober) selfHostname() string {
+	fn := os.Hostname
+	if p != nil && p.SelfHostname != nil {
+		fn = p.SelfHostname
+	}
+	h, err := fn()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(h)
 }
 
 // FindDockerOwners lists running Docker containers and indexes published TCP host ports.
@@ -162,6 +179,12 @@ func (p *Prober) findFreePortWithOwners(host string, startPort int, exclude map[
 // AllocatePair scans upward from startCore and startDashboard to pick two distinct free
 // host TCP ports on host. Defaults are 8080 and 8081 when start ports are <= 0.
 func (p *Prober) AllocatePair(ctx context.Context, host string, startCore, startDashboard int) (int, int, error) {
+	return p.AllocatePairExcluding(ctx, host, startCore, startDashboard, nil)
+}
+
+// AllocatePairExcluding behaves like AllocatePair while also treating ports in reserved
+// (for example, ports already written to sibling stamped .env files) as unavailable.
+func (p *Prober) AllocatePairExcluding(ctx context.Context, host string, startCore, startDashboard int, reserved map[int]bool) (int, int, error) {
 	host = normalizeHost(host)
 	if startCore <= 0 {
 		startCore = DefaultCorePort
@@ -178,12 +201,20 @@ func (p *Prober) AllocatePair(ctx context.Context, host string, startCore, start
 
 	dockerOwners, _ := p.FindDockerOwners(ctx)
 
-	corePort, err := p.findFreePortWithOwners(host, startCore, nil, dockerOwners)
+	corePort, err := p.findFreePortWithOwners(host, startCore, reserved, dockerOwners)
 	if err != nil {
 		return 0, 0, fmt.Errorf("allocate core API port: %w", err)
 	}
 
-	dashPort, err := p.findFreePortWithOwners(host, startDashboard, map[int]bool{corePort: true}, dockerOwners)
+	dashExclude := make(map[int]bool, len(reserved)+1)
+	for port, used := range reserved {
+		if used {
+			dashExclude[port] = true
+		}
+	}
+	dashExclude[corePort] = true
+
+	dashPort, err := p.findFreePortWithOwners(host, startDashboard, dashExclude, dockerOwners)
 	if err != nil {
 		return 0, 0, fmt.Errorf("allocate dashboard port: %w", err)
 	}
@@ -192,7 +223,7 @@ func (p *Prober) AllocatePair(ctx context.Context, host string, startCore, start
 }
 
 // CheckPortAvailable verifies whether host:port is free OR already owned by ownProject's
-// running Docker stack (labeled factory.project=<ownProject>).
+// running Docker stack (labeled factory.project=<ownProject>) or by this container itself.
 func (p *Prober) CheckPortAvailable(ctx context.Context, host string, port int, ownProject string) PortCheckResult {
 	host = normalizeHost(host)
 	ownProject = strings.TrimSpace(ownProject)
@@ -208,39 +239,8 @@ func (p *Prober) CheckPortAvailable(ctx context.Context, host string, port int, 
 	}
 
 	dockerOwners, _ := p.FindDockerOwners(ctx)
-	matched := matchingOwners(dockerOwners[port], host)
-	if len(matched) > 0 {
-		var selfOwner *PortOwner
-		for i := range matched {
-			o := matched[i]
-			if ownProject != "" && o.Project == ownProject {
-				if selfOwner == nil {
-					cp := o
-					selfOwner = &cp
-				}
-				continue
-			}
-			cp := o
-			return PortCheckResult{
-				Host:      host,
-				Port:      port,
-				Available: false,
-				Conflict:  &cp,
-				Detail:    formatConflictDetail(addr, o),
-			}
-		}
-		if selfOwner != nil {
-			return PortCheckResult{
-				Host:        host,
-				Port:        port,
-				Available:   true,
-				OwnedBySelf: true,
-				Detail: fmt.Sprintf(
-					"port %s is already bound by this factory's running stack (project=%s, container=%s)",
-					addr, ownProject, selfOwner.ContainerName,
-				),
-			}
-		}
+	if res, decided := p.evaluateDockerOwners(host, port, ownProject, dockerOwners); decided {
+		return res
 	}
 
 	if err := p.listenCheck(host, port); err != nil {
@@ -258,6 +258,124 @@ func (p *Prober) CheckPortAvailable(ctx context.Context, host string, port int, 
 		Available: true,
 		Detail:    fmt.Sprintf("port %s is free", addr),
 	}
+}
+
+// CheckDockerPortAvailable inspects only running Docker containers for conflicts on host:port
+// without falling back to a container-namespace net.Listen probe. This is intended for
+// containerized startup preflight where host VPN IPs are not bindable inside the container.
+func (p *Prober) CheckDockerPortAvailable(ctx context.Context, host string, port int, ownProject string) PortCheckResult {
+	host = normalizeHost(host)
+	ownProject = strings.TrimSpace(ownProject)
+	addr := FormatHostPort(host, port)
+
+	if port < 1 || port > MaxPort {
+		return PortCheckResult{
+			Host:      host,
+			Port:      port,
+			Available: false,
+			Detail:    fmt.Sprintf("invalid port %d (must be 1..%d)", port, MaxPort),
+		}
+	}
+
+	if p == nil || p.Docker == nil {
+		return PortCheckResult{
+			Host:      host,
+			Port:      port,
+			Available: true,
+			Detail:    fmt.Sprintf("docker port inspection unavailable; skipping host port check for %s", addr),
+		}
+	}
+
+	dockerOwners, err := p.FindDockerOwners(ctx)
+	if err != nil {
+		return PortCheckResult{
+			Host:      host,
+			Port:      port,
+			Available: true,
+			Detail:    fmt.Sprintf("docker port inspection unavailable (%v); skipping host port check for %s", err, addr),
+		}
+	}
+
+	if res, decided := p.evaluateDockerOwners(host, port, ownProject, dockerOwners); decided {
+		return res
+	}
+
+	return PortCheckResult{
+		Host:      host,
+		Port:      port,
+		Available: true,
+		Detail:    fmt.Sprintf("port %s has no conflicting Docker containers", addr),
+	}
+}
+
+func (p *Prober) evaluateDockerOwners(host string, port int, ownProject string, dockerOwners map[int][]PortOwner) (PortCheckResult, bool) {
+	matched := matchingOwners(dockerOwners[port], host)
+	if len(matched) == 0 {
+		return PortCheckResult{}, false
+	}
+
+	addr := FormatHostPort(host, port)
+	selfHost := p.selfHostname()
+
+	var selfOwner *PortOwner
+	for i := range matched {
+		o := matched[i]
+		if isSelfContainer(o, ownProject, selfHost) {
+			if selfOwner == nil {
+				cp := o
+				selfOwner = &cp
+			}
+			continue
+		}
+		cp := o
+		return PortCheckResult{
+			Host:      host,
+			Port:      port,
+			Available: false,
+			Conflict:  &cp,
+			Detail:    formatConflictDetail(addr, o),
+		}, true
+	}
+
+	if selfOwner != nil {
+		projectDesc := ownProject
+		if projectDesc == "" {
+			projectDesc = selfOwner.Project
+		}
+		detail := fmt.Sprintf("port %s is already bound by this factory's running stack (container=%s)", addr, selfOwner.ContainerName)
+		if projectDesc != "" {
+			detail = fmt.Sprintf(
+				"port %s is already bound by this factory's running stack (project=%s, container=%s)",
+				addr, projectDesc, selfOwner.ContainerName,
+			)
+		}
+		return PortCheckResult{
+			Host:        host,
+			Port:        port,
+			Available:   true,
+			OwnedBySelf: true,
+			Detail:      detail,
+		}, true
+	}
+
+	return PortCheckResult{}, false
+}
+
+func isSelfContainer(owner PortOwner, ownProject, selfHostname string) bool {
+	if ownProject != "" && owner.Project == ownProject {
+		return true
+	}
+	// When factory.project label is missing, Docker sets the container hostname to the
+	// 12-character prefix of the container ID.
+	if owner.Project == "" && selfHostname != "" && owner.ContainerID != "" {
+		if owner.ContainerID == selfHostname {
+			return true
+		}
+		if len(selfHostname) >= 12 && strings.HasPrefix(owner.ContainerID, selfHostname) {
+			return true
+		}
+	}
+	return false
 }
 
 func formatConflictDetail(addr string, owner PortOwner) string {
@@ -300,9 +418,17 @@ func matchingOwners(owners []PortOwner, targetHost string) []PortOwner {
 	return out
 }
 
+func canonicalHost(h string) string {
+	trimmed := strings.TrimSpace(h)
+	if strings.EqualFold(trimmed, "localhost") {
+		return DefaultHost
+	}
+	return trimmed
+}
+
 func hostOverlaps(boundIP, targetHost string) bool {
-	b := strings.TrimSpace(boundIP)
-	t := strings.TrimSpace(targetHost)
+	b := canonicalHost(boundIP)
+	t := canonicalHost(targetHost)
 	if b == "" || b == "0.0.0.0" || b == "::" {
 		return true
 	}
@@ -325,8 +451,9 @@ func FormatHostPort(host string, port int) string {
 	return net.JoinHostPort(normalizeHost(host), strconv.Itoa(port))
 }
 
-// ParseHostPort parses a host:port, :port, or bare port string, falling back to
-// defaultHost and defaultPort when omitted.
+// ParseHostPort parses a host:port, :port, or bare port string.
+// When raw is empty or a bare port ("8080"), defaultHost is applied.
+// When raw starts with ":" (e.g. ":8080"), wildcard "0.0.0.0" is preserved.
 func ParseHostPort(raw, defaultHost string, defaultPort int) (string, int, error) {
 	defaultHost = normalizeHost(defaultHost)
 	trimmed := strings.TrimSpace(raw)
@@ -355,9 +482,60 @@ func ParseHostPort(raw, defaultHost string, defaultPort int) (string, int, error
 		return "", 0, fmt.Errorf("invalid port in %q (must be 1..%d)", raw, MaxPort)
 	}
 	if strings.TrimSpace(host) == "" {
-		host = defaultHost
+		host = "0.0.0.0"
 	}
 	return strings.TrimSpace(host), p, nil
+}
+
+// ScanSiblingReservedPorts scans sibling directories under filepath.Dir(outDir)
+// (ignoring outDir itself) for .env files and returns all ports already assigned to
+// FACTORY_BIND_ADDR, FACTORY_CORE_PORT, or FACTORY_DASHBOARD_PORT.
+func ScanSiblingReservedPorts(outDir string) map[int]bool {
+	reserved := make(map[int]bool)
+	trimmed := strings.TrimSpace(outDir)
+	if trimmed == "" {
+		return reserved
+	}
+
+	absOut, err := filepath.Abs(trimmed)
+	if err != nil {
+		absOut = filepath.Clean(trimmed)
+	}
+	parentDir := filepath.Dir(absOut)
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		return reserved
+	}
+
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		siblingDir := filepath.Join(parentDir, entry.Name())
+		if siblingDir == absOut {
+			continue
+		}
+		vals, err := ParseDotEnv(filepath.Join(siblingDir, ".env"))
+		if err != nil {
+			continue
+		}
+		if rawBind := strings.TrimSpace(vals["FACTORY_BIND_ADDR"]); rawBind != "" {
+			if _, p, pErr := ParseHostPort(rawBind, DefaultHost, DefaultCorePort); pErr == nil && p >= 1 && p <= MaxPort {
+				reserved[p] = true
+			}
+		}
+		if rawCore := strings.TrimSpace(vals["FACTORY_CORE_PORT"]); rawCore != "" {
+			if p, pErr := strconv.Atoi(rawCore); pErr == nil && p >= 1 && p <= MaxPort {
+				reserved[p] = true
+			}
+		}
+		if rawDash := strings.TrimSpace(vals["FACTORY_DASHBOARD_PORT"]); rawDash != "" {
+			if _, p, pErr := ParseHostPort(rawDash, DefaultHost, DefaultDashboardPort); pErr == nil && p >= 1 && p <= MaxPort {
+				reserved[p] = true
+			}
+		}
+	}
+	return reserved
 }
 
 // ParseDotEnv reads key=value pairs from a .env file, ignoring comments and blank lines.

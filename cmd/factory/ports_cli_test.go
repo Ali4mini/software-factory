@@ -17,9 +17,13 @@ import (
 
 type stubDockerLister struct {
 	containers []container.Summary
+	err        error
 }
 
 func (s *stubDockerLister) ContainerList(_ context.Context, _ container.ListOptions) ([]container.Summary, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
 	return s.containers, nil
 }
 
@@ -81,6 +85,69 @@ func TestStamp_AutoAssignsPortsAndWritesDotEnv(t *testing.T) {
 	}
 	if !strings.Contains(out2.String(), "127.0.0.1:8082") || !strings.Contains(out2.String(), "8083") {
 		t.Fatalf("expected stdout to print chosen ports 8082/8083, got:\n%s", out2.String())
+	}
+}
+
+func TestStamp_BackToBackOfflineStampingReservesSiblingPorts(t *testing.T) {
+	origProber := stampPortProber
+	t.Cleanup(func() { stampPortProber = origProber })
+
+	// No listeners running at all — every live port probe succeeds.
+	stampPortProber = func() *ports.Prober {
+		return &ports.Prober{
+			ListenCheck: func(_ string, _ int) error { return nil },
+			Docker:      &stubDockerLister{},
+		}
+	}
+
+	parent := t.TempDir()
+	dirA := filepath.Join(parent, "a")
+	dirB := filepath.Join(parent, "b")
+
+	var outA, errA bytes.Buffer
+	if code := runCLI([]string{
+		"stamp", "--template", "web", "--project", "factory-a", "--repo", "acme/a", "--out", dirA,
+	}, &outA, &errA); code != 0 {
+		t.Fatalf("stamp a failed (%d): %s", code, errA.String())
+	}
+
+	var outB, errB bytes.Buffer
+	if code := runCLI([]string{
+		"stamp", "--template", "web", "--project", "factory-b", "--repo", "acme/b", "--out", dirB,
+	}, &outB, &errB); code != 0 {
+		t.Fatalf("stamp b failed (%d): %s", code, errB.String())
+	}
+
+	envA, err := ports.ParseDotEnv(filepath.Join(dirA, ".env"))
+	if err != nil {
+		t.Fatalf("read a/.env: %v", err)
+	}
+	envB, err := ports.ParseDotEnv(filepath.Join(dirB, ".env"))
+	if err != nil {
+		t.Fatalf("read b/.env: %v", err)
+	}
+
+	if envA["FACTORY_BIND_ADDR"] != "127.0.0.1:8080" || envA["FACTORY_CORE_PORT"] != "8080" || envA["FACTORY_DASHBOARD_PORT"] != "8081" {
+		t.Fatalf("expected factory a to get 8080/8081, got %+v", envA)
+	}
+	if envB["FACTORY_BIND_ADDR"] != "127.0.0.1:8082" || envB["FACTORY_CORE_PORT"] != "8082" || envB["FACTORY_DASHBOARD_PORT"] != "8083" {
+		t.Fatalf("expected factory b to get 8082/8083 without starting a, got %+v", envB)
+	}
+
+	// Re-stamping factory a with --force ignores a's own .env and keeps 8080/81 (skipping b's 8082/8083).
+	outA.Reset()
+	errA.Reset()
+	if code := runCLI([]string{
+		"stamp", "--template", "web", "--project", "factory-a", "--repo", "acme/a", "--out", dirA, "--force",
+	}, &outA, &errA); code != 0 {
+		t.Fatalf("re-stamp a --force failed (%d): %s", code, errA.String())
+	}
+	envAForce, err := ports.ParseDotEnv(filepath.Join(dirA, ".env"))
+	if err != nil {
+		t.Fatalf("read a/.env after --force: %v", err)
+	}
+	if envAForce["FACTORY_CORE_PORT"] != "8080" || envAForce["FACTORY_DASHBOARD_PORT"] != "8081" {
+		t.Fatalf("expected re-stamp a --force to keep 8080/8081, got %+v", envAForce)
 	}
 }
 
@@ -271,6 +338,21 @@ func TestPreflightServePort(t *testing.T) {
 		}
 		if err := preflightServePort(context.Background(), prober, ":8080", "127.0.0.1:8082", "alpha"); err != nil {
 			t.Fatalf("expected no false positive inside container when host port 8082 is owned by alpha, got: %v", err)
+		}
+	})
+
+	t.Run("inside_container_vpn_ip_does_not_crash_when_docker_inspection_fails", func(t *testing.T) {
+		prober := &ports.Prober{
+			ListenCheck: func(host string, _ int) error {
+				if host == "10.10.0.5" {
+					return errors.New("bind: cannot assign requested address")
+				}
+				return nil
+			},
+			Docker: &stubDockerLister{err: errors.New("docker daemon unavailable")},
+		}
+		if err := preflightServePort(context.Background(), prober, ":8080", "10.10.0.5:8082", "alpha"); err != nil {
+			t.Fatalf("expected container mode to skip host VPN IP listen probe when Docker fails, got: %v", err)
 		}
 	})
 }

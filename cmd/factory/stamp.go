@@ -110,12 +110,12 @@ func runStamp(args []string, stdout, stderr io.Writer) error {
 		host = ports.DefaultHost
 	}
 
-	corePort, dashPort, err := resolveStampPorts(host, *apiPortFlag, *dashboardPortFlag)
+	targetDir := strings.TrimSpace(*outDir)
+	corePort, dashPort, err := resolveStampPorts(targetDir, host, *apiPortFlag, *dashboardPortFlag)
 	if err != nil {
 		return err
 	}
 
-	targetDir := strings.TrimSpace(*outDir)
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		return fmt.Errorf("create output directory %s: %w", targetDir, err)
 	}
@@ -205,7 +205,7 @@ func runStamp(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func resolveStampPorts(host string, explicitAPI, explicitDash int) (int, int, error) {
+func resolveStampPorts(outDir, host string, explicitAPI, explicitDash int) (int, int, error) {
 	if explicitAPI > 0 && explicitDash > 0 {
 		return explicitAPI, explicitDash, nil
 	}
@@ -218,19 +218,23 @@ func resolveStampPorts(host string, explicitAPI, explicitDash int) (int, int, er
 		prober = ports.DefaultProber()
 	}
 
+	reserved := ports.ScanSiblingReservedPorts(outDir)
+
 	if explicitAPI == 0 && explicitDash == 0 {
-		return prober.AllocatePair(ctx, host, ports.DefaultCorePort, ports.DefaultDashboardPort)
+		return prober.AllocatePairExcluding(ctx, host, ports.DefaultCorePort, ports.DefaultDashboardPort, reserved)
 	}
 
 	if explicitAPI == 0 {
-		corePort, err := prober.FindFreePort(ctx, host, ports.DefaultCorePort, map[int]bool{explicitDash: true})
+		reserved[explicitDash] = true
+		corePort, err := prober.FindFreePort(ctx, host, ports.DefaultCorePort, reserved)
 		if err != nil {
 			return 0, 0, fmt.Errorf("allocate core API port: %w", err)
 		}
 		return corePort, explicitDash, nil
 	}
 
-	dashPort, err := prober.FindFreePort(ctx, host, ports.DefaultDashboardPort, map[int]bool{explicitAPI: true})
+	reserved[explicitAPI] = true
+	dashPort, err := prober.FindFreePort(ctx, host, ports.DefaultDashboardPort, reserved)
 	if err != nil {
 		return 0, 0, fmt.Errorf("allocate dashboard port: %w", err)
 	}

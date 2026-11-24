@@ -1021,6 +1021,32 @@ func TestControlPlane_ConfigExposesRuntimePorts(t *testing.T) {
 		t.Fatalf("unexpected ResolveRuntimePorts output: %+v", resolved)
 	}
 
+	// Customizing only FACTORY_HOST_BIND_ADDR must take precedence over a stale FACTORY_CORE_PORT.
+	hostBindWins := ResolveRuntimePorts(func(key string) string {
+		switch key {
+		case "FACTORY_HOST_BIND_ADDR":
+			return "127.0.0.1:8084"
+		case "FACTORY_CORE_PORT":
+			return "8080"
+		default:
+			return ""
+		}
+	}, ":8080")
+	if hostBindWins.BindAddr != "127.0.0.1:8084" || hostBindWins.CorePort != 8084 {
+		t.Fatalf("expected FACTORY_HOST_BIND_ADDR port 8084 to take precedence over FACTORY_CORE_PORT, got %+v", hostBindWins)
+	}
+
+	// When no bind address is provided, FACTORY_CORE_PORT acts as fallback.
+	fallbackCore := ResolveRuntimePorts(func(key string) string {
+		if key == "FACTORY_CORE_PORT" {
+			return "8090"
+		}
+		return ""
+	}, "")
+	if fallbackCore.BindAddr != "127.0.0.1:8090" || fallbackCore.CorePort != 8090 {
+		t.Fatalf("expected FACTORY_CORE_PORT fallback 8090, got %+v", fallbackCore)
+	}
+
 	srv := NewServer(ServerDeps{
 		Config: testControlPlaneConfig(),
 		Ports:  resolved,

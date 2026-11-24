@@ -194,6 +194,67 @@ func TestCheckPortAvailable(t *testing.T) {
 		}
 	})
 
+	t.Run("self_container_matched_by_hostname_when_project_label_missing", func(t *testing.T) {
+		docker := &fakeContainerLister{
+			containers: []container.Summary{
+				{
+					ID:     "abcdef1234567890fedcba",
+					Names:  []string{"/unlabeled-core"},
+					Labels: map[string]string{},
+					Ports:  []container.Port{{IP: "10.0.0.5", PublicPort: 8080, PrivatePort: 8080, Type: "tcp"}},
+				},
+			},
+		}
+		p := &Prober{
+			ListenCheck:  func(_ string, _ int) error { return errors.New("address not available") },
+			Docker:       docker,
+			SelfHostname: func() (string, error) { return "abcdef123456", nil },
+		}
+		res := p.CheckDockerPortAvailable(context.Background(), "10.0.0.5", 8080, "alpha")
+		if !res.Available || !res.OwnedBySelf {
+			t.Fatalf("expected self container matched by hostname prefix to pass, got %+v", res)
+		}
+	})
+
+	t.Run("docker_only_check_skips_listen_on_docker_error", func(t *testing.T) {
+		listenCalled := false
+		p := &Prober{
+			ListenCheck: func(_ string, _ int) error {
+				listenCalled = true
+				return errors.New("cannot assign requested address")
+			},
+			Docker: &fakeContainerLister{err: errors.New("docker socket unreachable")},
+		}
+		res := p.CheckDockerPortAvailable(context.Background(), "10.99.0.1", 8080, "alpha")
+		if !res.Available {
+			t.Fatalf("expected CheckDockerPortAvailable to pass when Docker is unreachable, got %+v", res)
+		}
+		if listenCalled {
+			t.Fatalf("CheckDockerPortAvailable must not fall back to container-namespace net.Listen")
+		}
+	})
+
+	t.Run("localhost_overlaps_127_0_0_1", func(t *testing.T) {
+		docker := &fakeContainerLister{
+			containers: []container.Summary{
+				{
+					ID:     "ctr-beta",
+					Names:  []string{"/factory-beta-core"},
+					Labels: map[string]string{"factory.project": "beta"},
+					Ports:  []container.Port{{IP: "127.0.0.1", PublicPort: 8080, PrivatePort: 8080, Type: "tcp"}},
+				},
+			},
+		}
+		p := &Prober{
+			ListenCheck: func(_ string, _ int) error { return nil },
+			Docker:      docker,
+		}
+		res := p.CheckPortAvailable(context.Background(), "localhost", 8080, "alpha")
+		if res.Available || res.Conflict == nil || res.Conflict.Project != "beta" {
+			t.Fatalf("expected localhost to overlap 127.0.0.1 container binding, got %+v", res)
+		}
+	})
+
 	t.Run("held_by_non_docker_listener_fails_naming_port", func(t *testing.T) {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -224,7 +285,7 @@ func TestParseHostPort(t *testing.T) {
 	}{
 		{"", "127.0.0.1", 8080, "127.0.0.1", 8080, false},
 		{"8082", "127.0.0.1", 8080, "127.0.0.1", 8082, false},
-		{":8082", "127.0.0.1", 8080, "127.0.0.1", 8082, false},
+		{":8082", "127.0.0.1", 8080, "0.0.0.0", 8082, false},
 		{"10.0.0.5:9090", "127.0.0.1", 8080, "10.0.0.5", 9090, false},
 		{"[::1]:8085", "127.0.0.1", 8080, "::1", 8085, false},
 		{"127.0.0.1:0", "127.0.0.1", 8080, "", 0, true},
