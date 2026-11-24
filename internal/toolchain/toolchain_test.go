@@ -243,3 +243,90 @@ func TestCheckSandboxImage(t *testing.T) {
 		}
 	})
 }
+
+func TestDetectRepo_AnchoredDockerTagsRustChannelAndPriorityFallback(t *testing.T) {
+	repoDir := t.TempDir()
+
+	// FROM node:lts-alpine3.20 must NOT parse 3.20; FROM python:latest must let pyproject.toml fill 3.11;
+	// rust-toolchain.toml channel="stable" must NOT emit rust:stable-slim-bookworm.
+	if err := os.WriteFile(filepath.Join(repoDir, "Dockerfile"), []byte(
+		"FROM node:lts-alpine3.20 AS fe\nFROM python:bookworm-20241104 AS be\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "pyproject.toml"), []byte(
+		"[project]\nrequires-python = \">=3.11\"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "rust-toolchain.toml"), []byte(
+		"[toolchain]\nchannel = \"stable\"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dt, err := DetectRepo(repoDir, Overrides{})
+	if err != nil {
+		t.Fatalf("DetectRepo: %v", err)
+	}
+	got := map[string]ToolSpec{}
+	for _, s := range dt.Tools {
+		got[s.Name] = s
+	}
+	if got["node"].Version != "22" {
+		t.Fatalf("expected node default 22 (not 3.20 from alpine3.20), got %+v", got["node"])
+	}
+	if got["python"].Version != "3.11" {
+		t.Fatalf("expected python 3.11 from pyproject.toml fallback (not 20241104 or default 3.12), got %+v", got["python"])
+	}
+	if got["rust"].Version != "1.80" {
+		t.Fatalf("expected rust numeric default 1.80 (not 'stable'), got %+v", got["rust"])
+	}
+}
+
+func TestGenerateDockerfile_PythonRubyRustPermsAndUnknownToolRejected(t *testing.T) {
+	if _, err := ParseToolSpec("unknownlang@1.0"); err == nil {
+		t.Fatalf("expected unknown toolchain to be rejected by ParseToolSpec")
+	}
+
+	dt, err := DetectRepo("", Overrides{Tools: []string{"python@3.12", "ruby@3.3", "rust@1.80"}})
+	if err != nil {
+		t.Fatalf("DetectRepo: %v", err)
+	}
+	df := GenerateDockerfile("polyglot", dt)
+	for _, want := range []string{
+		"FROM python:3.12-slim-bookworm",
+		"ruby-full",
+		"COPY --from=rust:1.80-slim-bookworm /usr/local/cargo /usr/local/cargo",
+		"chown -R dev:dev /usr/local/cargo /usr/local/rustup",
+	} {
+		if !strings.Contains(df, want) {
+			t.Fatalf("Dockerfile missing %q:\n%s", want, df)
+		}
+	}
+}
+
+func TestImageNotFoundStderrClassificationAndRequiredPreflightBinaries(t *testing.T) {
+	if !isImageNotFoundStderr("Error: No such image: factory-x:latest") {
+		t.Fatal("expected No such image to be classified as not found")
+	}
+	if !isImageNotFoundStderr("Error response from daemon: No such object: factory-x:latest") {
+		t.Fatal("expected No such object to be classified as not found")
+	}
+	if isImageNotFoundStderr("permission denied while trying to connect to the Docker daemon socket") {
+		t.Fatal("permission denied must NOT be classified as image not found")
+	}
+	if isImageNotFoundStderr("Cannot connect to the Docker daemon at unix:///var/run/docker.sock") {
+		t.Fatal("daemon connection error must NOT be classified as image not found")
+	}
+
+	bins := RequiredPreflightBinaries(&config.Config{
+		Sandbox: config.SandboxConfig{Toolchains: []string{"go@1.22", "rust@1.80"}},
+		Verify:  config.VerifyConfig{Test: "pytest -q", Lint: "ruff check ."},
+	})
+	for _, want := range []string{"pytest", "ruff", "go", "cargo"} {
+		if !slices.Contains(bins, want) {
+			t.Fatalf("expected RequiredPreflightBinaries to contain %q, got %v", want, bins)
+		}
+	}
+}

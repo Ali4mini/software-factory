@@ -92,6 +92,56 @@ func TestStamp_AutoDetectsNodeAndPythonAndBuildsSandboxImage(t *testing.T) {
 	if builtDir != filepath.Join(outDir, ".devcontainer") {
 		t.Fatalf("expected builder dir %q, got %q", filepath.Join(outDir, ".devcontainer"), builtDir)
 	}
+
+	composeBytes, err := os.ReadFile(filepath.Join(outDir, "docker-compose.yml"))
+	if err != nil {
+		t.Fatalf("read docker-compose.yml: %v", err)
+	}
+	if !strings.Contains(string(composeBytes), "./.devcontainer:/etc/factory/.devcontainer:ro") {
+		t.Fatalf("expected stamped docker-compose.yml to mount .devcontainer read-only:\n%s", string(composeBytes))
+	}
+}
+
+func TestStamp_PythonOnlyRepoDoesNotInjectNode(t *testing.T) {
+	repoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repoDir, "pyproject.toml"), []byte("[project]\nrequires-python = \">=3.12\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := filepath.Join(t.TempDir(), "stamped-pyonly")
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{
+		"stamp",
+		"--template", "web",
+		"--project", "pyapi",
+		"--repo", "acme/pyapi",
+		"--repo-dir", repoDir,
+		"--skip-sandbox-build",
+		"--out", outDir,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("stamp exited %d, stderr=%s", code, stderr.String())
+	}
+
+	cfg, err := config.Load(filepath.Join(outDir, "factory.yaml"))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if cfg.Verify.Test != "pytest" {
+		t.Fatalf("expected python verify.test=pytest, got %q", cfg.Verify.Test)
+	}
+
+	dfBytes, err := os.ReadFile(filepath.Join(outDir, ".devcontainer", "Dockerfile"))
+	if err != nil {
+		t.Fatalf("read Dockerfile: %v", err)
+	}
+	df := string(dfBytes)
+	if !strings.Contains(df, "FROM python:3.12-slim-bookworm") {
+		t.Fatalf("expected python base image:\n%s", df)
+	}
+	if strings.Contains(df, "COPY --from=node:") {
+		t.Fatalf("Python-only repo must NOT inject node into Dockerfile:\n%s", df)
+	}
 }
 
 func TestStamp_WebTemplateAlwaysSetsSandboxImageAndSupportsOverrides(t *testing.T) {
@@ -228,6 +278,26 @@ crew:
 		}
 		if !strings.Contains(stdout.String(), "[PASS] sandbox_image") || !strings.Contains(stdout.String(), "[PASS] sandbox_verify_tools") {
 			t.Fatalf("expected PASS lines for sandbox checks, got:\n%s", stdout.String())
+		}
+	})
+
+	t.Run("configured_sandbox_toolchains_checked", func(t *testing.T) {
+		tcCfgPath := filepath.Join(dir, "factory-tc.yaml")
+		tcRaw := strings.Replace(rawCfg, "image: factory-komak-sandbox:latest", "image: factory-komak-sandbox:latest\n  toolchains:\n    - go@1.22", 1)
+		if err := os.WriteFile(tcCfgPath, []byte(tcRaw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		doctorSandboxInspector = &fakeDoctorInspector{
+			exists:   true,
+			versions: map[string]string{"npm": "10.5.0", "pytest": "pytest 8.3.0"}, // go is missing
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{"doctor", "--config", tcCfgPath, "--sandbox-only"}, &stdout, &stderr)
+		if code == 0 {
+			t.Fatalf("expected doctor to fail when configured sandbox.toolchains binary 'go' is missing, stdout=%s", stdout.String())
+		}
+		if !strings.Contains(stdout.String(), `"go"`) {
+			t.Fatalf("expected missing 'go' in doctor output:\n%s", stdout.String())
 		}
 	})
 }

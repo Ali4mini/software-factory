@@ -27,12 +27,7 @@ func (DockerCLIInspector) ImageExists(ctx context.Context, image string) (bool, 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		msg := strings.ToLower(stderr.String())
-		if strings.Contains(msg, "no such image") || strings.Contains(msg, "no such object") {
-			return false, nil
-		}
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && !strings.Contains(msg, "cannot connect to the docker daemon") {
+		if isImageNotFoundStderr(stderr.String()) {
 			return false, nil
 		}
 		return false, fmt.Errorf("docker image inspect %s: %w (%s)", image, err, strings.TrimSpace(stderr.String()))
@@ -40,9 +35,16 @@ func (DockerCLIInspector) ImageExists(ctx context.Context, image string) (bool, 
 	return true, nil
 }
 
-// ProbeBinary checks that binary exists on PATH inside image and runs `<binary> --version`.
+func isImageNotFoundStderr(stderr string) bool {
+	msg := strings.ToLower(stderr)
+	return strings.Contains(msg, "no such image") ||
+		strings.Contains(msg, "no such object") ||
+		strings.Contains(msg, "not found")
+}
+
+// ProbeBinary checks that binary exists on PATH inside image and succeeds on `--version` or `version`.
 func (DockerCLIInspector) ProbeBinary(ctx context.Context, image, binary string) (string, error) {
-	script := `if ! command -v "$1" >/dev/null 2>&1; then exit 127; fi; ("$1" --version 2>&1 || "$1" version 2>&1 || true) | head -n 1`
+	script := `if ! command -v "$1" >/dev/null 2>&1; then exit 127; fi; out=$("$1" --version 2>&1) || out=$("$1" version 2>&1) || exit 1; printf '%s\n' "$out" | head -n 1`
 	cmd := exec.CommandContext(ctx, "docker", "run", "--rm", "--entrypoint", "sh", image, "-c", script, "_", binary)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

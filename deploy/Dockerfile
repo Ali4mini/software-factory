@@ -27,7 +27,7 @@ RUN mkdir -p /out && \
 
 FROM alpine:3.21
 
-RUN apk add --no-cache git ca-certificates tzdata openssh-client gnupg && \
+RUN apk add --no-cache git ca-certificates tzdata openssh-client gnupg docker-cli && \
     mkdir -p /data /etc/factory
 
 COPY --from=builder /out/factory /usr/local/bin/factory

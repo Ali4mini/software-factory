@@ -43,8 +43,8 @@ const (
 )
 
 type toolCandidate struct {
-	spec     ToolSpec
-	priority signalPriority
+	spec            ToolSpec
+	versionPriority signalPriority
 }
 
 var (
@@ -79,6 +79,7 @@ var (
 	}
 
 	reVersionNumber     = regexp.MustCompile(`(\d+(?:\.\d+){0,2})`)
+	reDockerTagVersion  = regexp.MustCompile(`^[vV]?(\d+(?:\.\d+){0,2})(?:$|[^0-9])`)
 	reGoModVersion      = regexp.MustCompile(`(?m)^\s*go\s+(\d+\.\d+(?:\.\d+)?)\b`)
 	rePyprojectRequires = regexp.MustCompile(`(?m)^\s*requires-python\s*=\s*["']([^"']+)["']`)
 	reGemfileRuby       = regexp.MustCompile(`(?m)^\s*ruby\s+["']([^"']+)["']`)
@@ -101,8 +102,8 @@ func ParseToolSpec(raw string) (ToolSpec, error) {
 		version = strings.TrimSpace(s[idx+1:])
 	}
 	name = normalizeToolName(name)
-	if name == "" {
-		return ToolSpec{}, fmt.Errorf("invalid toolchain spec %q", raw)
+	if !isSupportedTool(name) {
+		return ToolSpec{}, fmt.Errorf("unsupported toolchain %q (supported: go, node, python, ruby, rust)", raw)
 	}
 	version = strings.TrimPrefix(version, "v")
 	return ToolSpec{
@@ -110,6 +111,11 @@ func ParseToolSpec(raw string) (ToolSpec, error) {
 		Version: version,
 		Source:  "override",
 	}, nil
+}
+
+func isSupportedTool(name string) bool {
+	_, ok := defaultToolVersions[name]
+	return ok
 }
 
 func normalizeToolName(name string) string {
@@ -142,31 +148,22 @@ func DetectRepo(repoDir string, overrides Overrides) (*DetectedToolchain, error)
 		version = strings.TrimSpace(strings.TrimPrefix(version, "v"))
 		existing, ok := candidates[name]
 		if !ok {
-			candidates[name] = toolCandidate{
-				spec:     ToolSpec{Name: name, Version: version, Source: source},
-				priority: prio,
-			}
-			return
-		}
-		// Upgrade if higher priority, or same priority with a version where existing had none.
-		if prio > existing.priority {
+			vPrio := signalPriority(0)
 			if version != "" {
-				candidates[name] = toolCandidate{
-					spec:     ToolSpec{Name: name, Version: version, Source: source},
-					priority: prio,
-				}
-			} else if existing.spec.Version == "" {
-				candidates[name] = toolCandidate{
-					spec:     ToolSpec{Name: name, Version: "", Source: source},
-					priority: prio,
-				}
+				vPrio = prio
+			}
+			candidates[name] = toolCandidate{
+				spec:            ToolSpec{Name: name, Version: version, Source: source},
+				versionPriority: vPrio,
 			}
 			return
 		}
-		if prio == existing.priority && existing.spec.Version == "" && version != "" {
+		// Fill in or upgrade version whenever the new signal has a concrete version
+		// and either existing has no version or the new signal has strictly higher priority.
+		if version != "" && (existing.spec.Version == "" || prio > existing.versionPriority) {
 			candidates[name] = toolCandidate{
-				spec:     ToolSpec{Name: name, Version: version, Source: source},
-				priority: prio,
+				spec:            ToolSpec{Name: name, Version: version, Source: source},
+				versionPriority: prio,
 			}
 		}
 	}
@@ -360,7 +357,7 @@ func parseDockerfileSignals(path, relSource string) []ToolSpec {
 		if toolName == "" {
 			continue
 		}
-		ver := extractLeadingVersion(tag)
+		ver := extractDockerTagVersion(tag)
 		found = append(found, ToolSpec{
 			Name:    toolName,
 			Version: ver,
@@ -452,12 +449,21 @@ func parseRustToolchainVersion(path string) string {
 	}
 	text := string(data)
 	if m := reRustChannel.FindStringSubmatch(text); len(m) == 2 {
-		if ver := extractLeadingVersion(m[1]); ver != "" {
-			return ver
-		}
-		return strings.TrimSpace(m[1])
+		return extractDockerTagVersion(m[1])
 	}
 	return parseSimpleVersionFile(path)
+}
+
+func extractDockerTagVersion(tag string) string {
+	s := strings.TrimSpace(tag)
+	if s == "" {
+		return ""
+	}
+	m := reDockerTagVersion.FindStringSubmatch(s)
+	if len(m) == 2 {
+		return m[1]
+	}
+	return ""
 }
 
 func extractLeadingVersion(raw string) string {

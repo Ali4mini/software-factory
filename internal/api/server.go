@@ -136,6 +136,8 @@ type Server struct {
 	sandboxChecker       SandboxStatusChecker
 	sandboxBuilder       SandboxImageBuilder
 	sandboxBuilding      atomic.Bool
+	sandboxBuildMu       sync.Mutex
+	sandboxBuildErr      string
 	githubPlugin         string
 	ports                *RuntimePorts
 	version              string
@@ -489,6 +491,22 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil || s.plugins == nil {
 		writeError(w, http.StatusServiceUnavailable, "server dependencies not initialized")
 		return
+	}
+	if s.sandboxChecker != nil {
+		sbCtx, sbCancel := context.WithTimeout(r.Context(), healthCheckTimeout)
+		sbStatus := s.currentSandboxImageStatus(sbCtx)
+		sbCancel()
+		if sbStatus != nil && !sbStatus.Ready {
+			msg := "sandbox image not built"
+			if !sbStatus.Configured {
+				msg = "sandbox image not configured"
+			}
+			if sbStatus.Reason != "" {
+				msg = fmt.Sprintf("%s: %s", msg, sbStatus.Reason)
+			}
+			writeError(w, http.StatusConflict, msg)
+			return
+		}
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxSubmitBodyBytes)

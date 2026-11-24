@@ -34,9 +34,11 @@ sandbox:
 {{- end }}
 
 verify:
-  build: "npm run build"
-  test: "npm test"
-  lint: "npm run lint"
+{{- if .VerifyBuild }}
+  build: "{{.VerifyBuild}}"
+{{- end }}
+  test: "{{if .VerifyTest}}{{.VerifyTest}}{{else}}npm test{{end}}"
+  lint: "{{if .VerifyLint}}{{.VerifyLint}}{{else}}npm run lint{{end}}"
 
 crew:
   max_rounds_per_tier: 2

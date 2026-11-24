@@ -410,6 +410,46 @@ func tokenizeShellSegment(seg string) []string {
 	return tokens
 }
 
+// ToolchainsToBinaries maps configured sandbox.toolchains entries (e.g. "python@3.12", "node@20")
+// to their primary runtime binaries so preflight doctor checks verify them as well.
+func ToolchainsToBinaries(toolchains []string) []string {
+	toolToBin := map[string]string{
+		"node":   "node",
+		"python": "python3",
+		"go":     "go",
+		"ruby":   "ruby",
+		"rust":   "cargo",
+	}
+	seen := make(map[string]struct{}, len(toolchains))
+	var out []string
+	for _, raw := range toolchains {
+		spec, err := ParseToolSpec(raw)
+		if err != nil {
+			continue
+		}
+		bin, ok := toolToBin[spec.Name]
+		if !ok {
+			continue
+		}
+		if _, exists := seen[bin]; exists {
+			continue
+		}
+		seen[bin] = struct{}{}
+		out = append(out, bin)
+	}
+	return out
+}
+
+// RequiredPreflightBinaries combines verify-command binaries and configured sandbox.toolchains binaries.
+func RequiredPreflightBinaries(cfg *config.Config) []string {
+	if cfg == nil {
+		return nil
+	}
+	bins := ExtractVerifyBinaries(cfg.Verify)
+	tcBins := ToolchainsToBinaries(cfg.Sandbox.Toolchains)
+	return dedupeTrimmed(append(bins, tcBins...))
+}
+
 // MergeVerifyTools attaches verify binaries to dt and ensures any runtime inferred from
 // verify binaries (e.g. pytest -> python, npm -> node) is present in dt.Tools.
 func MergeVerifyTools(dt *DetectedToolchain, v config.VerifyConfig) {

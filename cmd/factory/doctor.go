@@ -96,7 +96,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 			cursorRequired = true
 		}
 		gitSigning = cfg.Git.Signing
-		verifyBinaries = toolchain.ExtractVerifyBinaries(cfg.Verify)
+		verifyBinaries = toolchain.RequiredPreflightBinaries(cfg)
 		checkSandbox = true
 	}
 

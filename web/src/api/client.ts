@@ -23,6 +23,8 @@ export interface SandboxImageStatus {
   ready: boolean;
   reason?: string;
   can_build: boolean;
+  building?: boolean;
+  last_build_error?: string;
 }
 
 export interface HealthResponse {

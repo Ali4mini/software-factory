@@ -447,6 +447,11 @@ func (c *Config) Validate() error {
 	if c.Sandbox.StepTimeout <= 0 {
 		return fmt.Errorf("sandbox.step_timeout must be > 0, got %v", c.Sandbox.StepTimeout)
 	}
+	for i, tc := range c.Sandbox.Toolchains {
+		if !isValidToolchainSpec(tc) {
+			return fmt.Errorf("sandbox.toolchains[%d] unsupported toolchain %q (supported: go, node, python, ruby, rust)", i, tc)
+		}
+	}
 
 	if strings.TrimSpace(c.Verify.Test) == "" {
 		return errors.New("verify.test is required")
@@ -956,4 +961,21 @@ func validateCronField(field string, minVal, maxVal int) error {
 		}
 	}
 	return nil
+}
+
+func isValidToolchainSpec(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	name := s
+	if idx := strings.IndexAny(s, "@:"); idx >= 0 {
+		name = strings.TrimSpace(s[:idx])
+	}
+	switch strings.ToLower(name) {
+	case "node", "nodejs", "node.js", "python", "python3", "py", "go", "golang", "ruby", "rb", "rust", "cargo":
+		return true
+	default:
+		return false
+	}
 }

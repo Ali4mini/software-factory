@@ -73,12 +73,16 @@ describe("Sandbox Image Guard Banner", () => {
       if (url === "/api/v1/sandbox/build" && method === "POST") {
         built = true;
         return Promise.resolve(
-          okJSON({
-            configured: true,
-            image: "factory-komak-sandbox:latest",
-            ready: true,
-            can_build: true,
-          })
+          new Response(
+            JSON.stringify({
+              configured: true,
+              image: "factory-komak-sandbox:latest",
+              ready: true,
+              building: false,
+              can_build: true,
+            }),
+            { status: 202, headers: { "Content-Type": "application/json" } }
+          )
         );
       }
       if (url.startsWith("/api/v1/events/stream")) {

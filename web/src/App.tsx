@@ -238,7 +238,11 @@ export function App() {
     try {
       const updated = await buildSandboxImage();
       setSandboxStatus(updated);
+      if (!updated.building) {
+        setSandboxBuilding(false);
+      }
     } catch (err) {
+      setSandboxBuilding(false);
       setSandboxBuildError(
         err instanceof APIError
           ? err.message
@@ -246,10 +250,34 @@ export function App() {
             ? err.message
             : "Failed to build sandbox image"
       );
-    } finally {
-      setSandboxBuilding(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (!sandboxStatus?.building) {
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void fetchSandboxStatus()
+        .then((next) => {
+          if (cancelled) {
+            return;
+          }
+          setSandboxStatus(next);
+          if (!next.building) {
+            setSandboxBuilding(false);
+          }
+        })
+        .catch(() => {
+          // Keep polling until the build finishes or user resyncs.
+        });
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [sandboxStatus?.building]);
 
   useEffect(() => {
     void refreshSnapshot();

@@ -81,6 +81,9 @@ func GenerateDockerfile(projectName string, dt *DetectedToolchain) string {
 	if hasTool(toolMap, "python") || hasTool(toolMap, "ruby") || hasTool(toolMap, "rust") {
 		aptPkgs = append(aptPkgs, "build-essential")
 	}
+	if hasTool(toolMap, "ruby") && baseTool != "ruby" {
+		aptPkgs = append(aptPkgs, "ruby-full")
+	}
 	for _, pkg := range dt.ExtraPackages {
 		if !slices.Contains(aptPkgs, pkg) {
 			aptPkgs = append(aptPkgs, pkg)
@@ -141,6 +144,9 @@ func GenerateDockerfile(projectName string, dt *DetectedToolchain) string {
 	b.WriteString("  && groupadd --gid 1000 dev \\\n")
 	b.WriteString("  && useradd --uid 1000 --gid 1000 -m -s /bin/bash dev \\\n")
 	b.WriteString("  && mkdir -p /workspace \\\n")
+	if hasTool(toolMap, "rust") {
+		b.WriteString("  && chown -R dev:dev /usr/local/cargo /usr/local/rustup \\\n")
+	}
 	b.WriteString("  && chown -R dev:dev /workspace\n\n")
 	b.WriteString("USER dev\n")
 	b.WriteString("WORKDIR /workspace\n")

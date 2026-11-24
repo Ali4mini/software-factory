@@ -21,6 +21,8 @@ export function SandboxImageBanner({
   }
 
   const isOperator = principal?.role === "operator";
+  const isBuilding = building || Boolean(status.building);
+  const displayError = buildError || status.last_build_error || null;
   const title = status.configured
     ? "Sandbox image not built"
     : "Sandbox image not configured";
@@ -47,13 +49,13 @@ export function SandboxImageBanner({
             <p className="font-mono text-[11px] text-amber-200/80">
               Setup: <code>{setupHint}</code>
             </p>
-            {buildError && (
-              <p
+            {displayError && (
+              <pre
                 data-testid="sandbox-build-error"
-                className="mt-1 rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs text-rose-200"
+                className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 font-mono text-xs text-rose-200"
               >
-                {buildError}
-              </p>
+                {displayError}
+              </pre>
             )}
           </div>
         </div>
@@ -62,11 +64,11 @@ export function SandboxImageBanner({
           <button
             type="button"
             data-testid="sandbox-build-now-btn"
-            disabled={building}
+            disabled={isBuilding}
             onClick={onBuildNow}
             className="inline-flex items-center gap-2 rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
           >
-            {building ? (
+            {isBuilding ? (
               <>
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 <span>Building Sandbox...</span>
