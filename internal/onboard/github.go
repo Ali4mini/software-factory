@@ -279,42 +279,67 @@ func (c *GitHubClient) VerifyTokenPermissions(ctx context.Context, owner, repo s
 
 	// 2. Contents read probe.
 	contentsURL := fmt.Sprintf("%s/repos/%s/%s/contents", c.BaseURL, url.PathEscape(owner), url.PathEscape(repo))
-	if status, _, _, err := c.do(ctx, http.MethodGet, contentsURL, nil); err == nil && status == http.StatusForbidden {
+	if status, _, _, err := c.do(ctx, http.MethodGet, contentsURL, nil); err != nil {
+		addMissing("contents:read (probe failed)")
+	} else if status == http.StatusForbidden || status == http.StatusUnauthorized {
 		addMissing("contents:read")
+	} else if status != http.StatusOK && status != http.StatusNotFound {
+		addMissing(fmt.Sprintf("contents:read (HTTP %d)", status))
 	}
 
-	// 3. Issues read probe.
+	// 3. Contents write probe (non-destructive: POST empty body {} to /git/blobs returns 422 when authorized,
+	// 409 on an empty repository when authorized, and 403/401 when missing contents:write).
+	blobsURL := fmt.Sprintf("%s/repos/%s/%s/git/blobs", c.BaseURL, url.PathEscape(owner), url.PathEscape(repo))
+	if status, _, _, err := c.do(ctx, http.MethodPost, blobsURL, map[string]any{}); err != nil {
+		addMissing("contents:write (probe failed)")
+	} else if status == http.StatusForbidden || status == http.StatusUnauthorized {
+		addMissing("contents:write")
+	} else if status != http.StatusUnprocessableEntity && status != http.StatusConflict && status != http.StatusOK && status != http.StatusCreated {
+		addMissing(fmt.Sprintf("contents:write (HTTP %d)", status))
+	}
+
+	// 4. Issues read probe.
 	issuesURL := fmt.Sprintf("%s/repos/%s/%s/issues?per_page=1&state=all", c.BaseURL, url.PathEscape(owner), url.PathEscape(repo))
 	if status, _, _, err := c.do(ctx, http.MethodGet, issuesURL, nil); err != nil {
-		addMissing("issues:read")
+		addMissing("issues:read (probe failed)")
 	} else if status == http.StatusForbidden || status == http.StatusUnauthorized {
 		addMissing("issues:read")
+	} else if status != http.StatusOK {
+		addMissing(fmt.Sprintf("issues:read (HTTP %d)", status))
 	}
 
-	// 4. Issues write probe (non-destructive: POST existing label "factory" returns 422 already_exists when authorized, 403 when missing issues:write).
+	// 5. Issues write probe (non-destructive: POST empty body {} to /labels always returns 422 Validation Failed
+	// when authorized and never creates a label; returns 403/401 when missing issues:write).
 	if !knownIssuesWrite {
 		labelsURL := fmt.Sprintf("%s/repos/%s/%s/labels", c.BaseURL, url.PathEscape(owner), url.PathEscape(repo))
-		if status, _, _, err := c.do(ctx, http.MethodPost, labelsURL, map[string]string{"name": "factory"}); err == nil {
-			if status == http.StatusForbidden || status == http.StatusUnauthorized {
-				addMissing("issues:write")
-			}
+		if status, _, _, err := c.do(ctx, http.MethodPost, labelsURL, map[string]any{}); err != nil {
+			addMissing("issues:write (probe failed)")
+		} else if status == http.StatusForbidden || status == http.StatusUnauthorized {
+			addMissing("issues:write")
+		} else if status != http.StatusUnprocessableEntity && status != http.StatusOK && status != http.StatusCreated {
+			addMissing(fmt.Sprintf("issues:write (HTTP %d)", status))
 		}
 	}
 
-	// 5. Pull requests read probe.
+	// 6. Pull requests read probe.
 	pullsURL := fmt.Sprintf("%s/repos/%s/%s/pulls?per_page=1&state=all", c.BaseURL, url.PathEscape(owner), url.PathEscape(repo))
 	if status, _, _, err := c.do(ctx, http.MethodGet, pullsURL, nil); err != nil {
-		addMissing("pull-requests:read")
+		addMissing("pull-requests:read (probe failed)")
 	} else if status == http.StatusForbidden || status == http.StatusUnauthorized {
 		addMissing("pull-requests:read")
+	} else if status != http.StatusOK {
+		addMissing(fmt.Sprintf("pull-requests:read (HTTP %d)", status))
 	}
 
-	// 6. Pull requests write probe (non-destructive: POST empty body {} returns 422 Validation Failed when authorized, 403 when missing pull-requests:write).
+	// 7. Pull requests write probe (non-destructive: POST empty body {} returns 422 Validation Failed
+	// when authorized, 403/401 when missing pull-requests:write).
 	pullsPostURL := fmt.Sprintf("%s/repos/%s/%s/pulls", c.BaseURL, url.PathEscape(owner), url.PathEscape(repo))
-	if status, _, _, err := c.do(ctx, http.MethodPost, pullsPostURL, map[string]any{}); err == nil {
-		if status == http.StatusForbidden || status == http.StatusUnauthorized {
-			addMissing("pull-requests:write")
-		}
+	if status, _, _, err := c.do(ctx, http.MethodPost, pullsPostURL, map[string]any{}); err != nil {
+		addMissing("pull-requests:write (probe failed)")
+	} else if status == http.StatusForbidden || status == http.StatusUnauthorized {
+		addMissing("pull-requests:write")
+	} else if status != http.StatusUnprocessableEntity && status != http.StatusOK && status != http.StatusCreated {
+		addMissing(fmt.Sprintf("pull-requests:write (HTTP %d)", status))
 	}
 
 	if len(missing) > 0 {

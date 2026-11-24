@@ -58,9 +58,10 @@ func WriteOrUpdateDotEnv(outDir string, cfg DotEnvConfig) (DotEnvResult, error) 
 		existing = make(map[string]string)
 	}
 
-	// Resolve effective values: preserve existing non-empty values on re-run when not overridden.
+	// Resolve effective values: explicit config takes precedence where provided,
+	// otherwise preserve existing values from .env on re-run.
 	projectName := firstNonEmpty(existing["FACTORY_PROJECT"], cfg.ProjectName)
-	bindHost := firstNonEmpty(existing["FACTORY_VPN_BIND_ADDR"], cfg.BindHost, ports.DefaultHost)
+	bindHost := firstNonEmpty(cfg.BindHost, existing["FACTORY_VPN_BIND_ADDR"], ports.DefaultHost)
 	corePort := cfg.CorePort
 	if corePort <= 0 {
 		if p, ok := parsePortFromEnv(existing["FACTORY_CORE_PORT"], existing["FACTORY_BIND_ADDR"]); ok {
@@ -119,18 +120,39 @@ func WriteOrUpdateDotEnv(outDir string, cfg DotEnvConfig) (DotEnvResult, error) 
 		return res, fmt.Errorf("create output directory %s: %w", outDir, err)
 	}
 
-	// Write directly with 0600 permissions and enforce chmod so secrets are never world-readable.
-	f, err := os.OpenFile(envPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	// Write atomically via a same-directory 0600 temp file + Sync + Close + Rename
+	// so .env is never partially written or world-readable.
+	tmpFile, err := os.CreateTemp(outDir, ".env.tmp.*")
 	if err != nil {
-		return res, fmt.Errorf("open %s: %w", envPath, err)
+		return res, fmt.Errorf("create temp file for %s: %w", envPath, err)
 	}
-	if _, writeErr := f.WriteString(rendered); writeErr != nil {
-		_ = f.Close()
-		return res, fmt.Errorf("write %s: %w", envPath, writeErr)
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if chmodErr := tmpFile.Chmod(0o600); chmodErr != nil {
+		_ = tmpFile.Close()
+		return res, fmt.Errorf("chmod 0600 %s: %w", tmpPath, chmodErr)
 	}
-	if closeErr := f.Close(); closeErr != nil {
-		return res, fmt.Errorf("close %s: %w", envPath, closeErr)
+	if _, writeErr := tmpFile.WriteString(rendered); writeErr != nil {
+		_ = tmpFile.Close()
+		return res, fmt.Errorf("write %s: %w", tmpPath, writeErr)
 	}
+	if syncErr := tmpFile.Sync(); syncErr != nil {
+		_ = tmpFile.Close()
+		return res, fmt.Errorf("sync %s: %w", tmpPath, syncErr)
+	}
+	if closeErr := tmpFile.Close(); closeErr != nil {
+		return res, fmt.Errorf("close %s: %w", tmpPath, closeErr)
+	}
+	if renameErr := os.Rename(tmpPath, envPath); renameErr != nil {
+		return res, fmt.Errorf("rename %s -> %s: %w", tmpPath, envPath, renameErr)
+	}
+	cleanupTmp = false
 	if chmodErr := os.Chmod(envPath, 0o600); chmodErr != nil {
 		return res, fmt.Errorf("chmod 0600 %s: %w", envPath, chmodErr)
 	}
@@ -178,12 +200,18 @@ func formatDotEnvValue(v string) string {
 	if v == "" {
 		return ""
 	}
+	if strings.ContainsAny(v, "\r\n") {
+		v = strings.ReplaceAll(v, "\r", "")
+		v = strings.ReplaceAll(v, "\n", "")
+	}
+	// Single-quote values with whitespace, JSON punctuation, or '#' when they contain no single quote
+	// so both Docker Compose and ports.ParseDotEnv round-trip them without escaping.
 	if strings.ContainsAny(v, " \t\"{}[]#") && !strings.Contains(v, "'") {
 		return "'" + v + "'"
 	}
-	if strings.ContainsAny(v, " \t'{}[]#") {
-		return strconv.Quote(v)
-	}
+	// When the value contains a single quote, avoid strconv.Quote (which escapes `"` to `\"`
+	// and does not round-trip through ports.ParseDotEnv). Leaving it unquoted preserves
+	// embedded quotes and JSON structure verbatim.
 	return v
 }
 

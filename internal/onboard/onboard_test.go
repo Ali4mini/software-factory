@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/ports"
@@ -25,10 +26,13 @@ type mockGitHubState struct {
 	labels                 map[string]bool
 	branchProtected        bool
 	forbidContentsRead     bool
+	forbidContentsWrite    bool
 	forbidIssuesRead       bool
 	forbidIssuesWrite      bool
 	forbidPullsRead        bool
 	forbidPullsWrite       bool
+	failGetRepoStatus      int
+	failPullsWriteStatus   int
 	forceLabel422OnCreate  bool
 	labelCreateCalls       int
 	branchProtectPutCalls  int
@@ -49,6 +53,11 @@ func newMockGitHubServer(t *testing.T, state *mockGitHubState) *httptest.Server 
 
 		switch {
 		case r.Method == http.MethodGet && p == "/repos/acme/app":
+			if state.failGetRepoStatus != 0 {
+				w.WriteHeader(state.failGetRepoStatus)
+				_ = json.NewEncoder(w).Encode(map[string]string{"message": "Bad credentials"})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"full_name":      "acme/app",
 				"default_branch": state.defaultBranch,
@@ -91,6 +100,11 @@ func newMockGitHubServer(t *testing.T, state *mockGitHubState) *httptest.Server 
 				Name string `json:"name"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			if strings.TrimSpace(body.Name) == "" {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_ = json.NewEncoder(w).Encode(map[string]string{"message": "Validation Failed"})
+				return
+			}
 			if state.forceLabel422OnCreate || state.labels[strings.ToLower(body.Name)] {
 				w.WriteHeader(http.StatusUnprocessableEntity)
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -103,6 +117,15 @@ func newMockGitHubServer(t *testing.T, state *mockGitHubState) *httptest.Server 
 			state.labels[strings.ToLower(body.Name)] = true
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]string{"name": body.Name})
+
+		case r.Method == http.MethodPost && p == "/repos/acme/app/git/blobs":
+			if state.forbidContentsWrite {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"message": "Resource not accessible by personal access token"})
+				return
+			}
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_ = json.NewEncoder(w).Encode(map[string]string{"message": "Validation Failed"})
 
 		case r.Method == http.MethodGet && p == "/repos/acme/app/issues":
 			if state.forbidIssuesRead {
@@ -124,6 +147,11 @@ func newMockGitHubServer(t *testing.T, state *mockGitHubState) *httptest.Server 
 			if state.forbidPullsWrite {
 				w.WriteHeader(http.StatusForbidden)
 				_ = json.NewEncoder(w).Encode(map[string]string{"message": "Resource not accessible by personal access token"})
+				return
+			}
+			if state.failPullsWriteStatus != 0 {
+				w.WriteHeader(state.failPullsWriteStatus)
+				_ = json.NewEncoder(w).Encode(map[string]string{"message": "Internal Server Error"})
 				return
 			}
 			w.WriteHeader(http.StatusUnprocessableEntity)
@@ -465,6 +493,21 @@ func TestOnboardMissingTokenPermissions(t *testing.T) {
 			wantMissing: "contents:write",
 		},
 		{
+			name: "missing_contents_write_blob_probe",
+			mutateState: func(s *mockGitHubState) {
+				s.permissions = RepoPermissions{Pull: true, Push: true}
+				s.forbidContentsWrite = true
+			},
+			wantMissing: "contents:write",
+		},
+		{
+			name: "unexpected_500_probe_fails",
+			mutateState: func(s *mockGitHubState) {
+				s.failPullsWriteStatus = http.StatusInternalServerError
+			},
+			wantMissing: "pull-requests:write (HTTP 500)",
+		},
+		{
 			name: "missing_issues_read",
 			mutateState: func(s *mockGitHubState) {
 				s.forbidIssuesRead = true
@@ -760,5 +803,211 @@ func TestPrintTokenInstructions(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("token instructions missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestOnboardGetRepoFailureAbortsCleanly(t *testing.T) {
+	state := &mockGitHubState{
+		failGetRepoStatus: http.StatusUnauthorized,
+	}
+	srv := newMockGitHubServer(t, state)
+	defer srv.Close()
+
+	outDir := filepath.Join(t.TempDir(), "badtok")
+	insideContainer := false
+	report, err := Run(context.Background(), Options{
+		Repo:                  "acme/app",
+		Project:               "badtok",
+		OutDir:                outDir,
+		OAuthMount:            createLoginsDir(t, true, true, true),
+		GitHubAPIURL:          srv.URL,
+		HTTPClient:            srv.Client(),
+		PortProber:            testPortProber(),
+		DoctorInsideContainer: &insideContainer,
+		Token:                 "bad-token",
+	})
+	if err != nil {
+		t.Fatalf("expected nil fatal error with FAIL checklist, got: %v", err)
+	}
+	if report.OK {
+		t.Fatalf("expected report.OK=false on GetRepo 401")
+	}
+	if chk, ok := findCheck(report, "repo_detection"); !ok || chk.Status != StatusFail {
+		t.Fatalf("expected repo_detection FAIL, got %+v", chk)
+	}
+	if _, statErr := os.Stat(filepath.Join(outDir, "factory.yaml")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected factory.yaml NOT to be stamped when GetRepo fails")
+	}
+	if _, statErr := os.Stat(filepath.Join(outDir, ".env")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected .env NOT to be written when GetRepo fails")
+	}
+}
+
+func TestOnboardPromptNotBoundedByAPITimeout(t *testing.T) {
+	state := &mockGitHubState{
+		defaultBranch:   "main",
+		rootFiles:       []ContentEntry{{Name: "package.json", Type: "file"}},
+		permissions:     RepoPermissions{Pull: true, Push: true},
+		branchProtected: true,
+	}
+	srv := newMockGitHubServer(t, state)
+	defer srv.Close()
+
+	outDir := filepath.Join(t.TempDir(), "slowprompt")
+	insideContainer := false
+	report, err := Run(context.Background(), Options{
+		Repo:                  "acme/app",
+		Project:               "slowprompt",
+		OutDir:                outDir,
+		OAuthMount:            createLoginsDir(t, true, true, true),
+		GitHubAPIURL:          srv.URL,
+		HTTPClient:            srv.Client(),
+		PortProber:            testPortProber(),
+		DoctorInsideContainer: &insideContainer,
+		APITimeout:            100 * time.Millisecond,
+		LookupEnv:             func(string) (string, bool) { return "", false },
+		PromptToken: func(io.Writer, string) (string, error) {
+			// Exceeds APITimeout — must NOT cause context deadline exceeded for API calls.
+			time.Sleep(150 * time.Millisecond)
+			return "tok-after-slow-prompt", nil
+		},
+	})
+	if err != nil || !report.OK {
+		t.Fatalf("expected success after slow prompt, got err=%v ok=%v checks=%+v", err, report.OK, report.Checks)
+	}
+}
+
+func TestOnboardDotEnvAtomicExplicitBindHostAndQuoting(t *testing.T) {
+	state := &mockGitHubState{
+		defaultBranch:   "main",
+		rootFiles:       []ContentEntry{{Name: "package.json", Type: "file"}},
+		permissions:     RepoPermissions{Pull: true, Push: true},
+		branchProtected: true,
+	}
+	srv := newMockGitHubServer(t, state)
+	defer srv.Close()
+
+	outDir := filepath.Join(t.TempDir(), "bindhost")
+	loginsDir := createLoginsDir(t, true, true, true)
+	insideContainer := false
+
+	// Operators JSON containing both double quotes and a single quote to verify round-trip without double-escaping.
+	opsJSON := `{"tok1":{"actor_id":"o'brien","role":"operator"}}`
+
+	rep1, err := Run(context.Background(), Options{
+		Repo:                  "acme/app",
+		Project:               "bindhost",
+		OutDir:                outDir,
+		OAuthMount:            loginsDir,
+		OperatorsJSON:         opsJSON,
+		GitHubAPIURL:          srv.URL,
+		HTTPClient:            srv.Client(),
+		PortProber:            testPortProber(),
+		DoctorInsideContainer: &insideContainer,
+		Token:                 "tok-bind",
+	})
+	if err != nil || !rep1.OK {
+		t.Fatalf("first Run failed: err=%v ok=%v", err, rep1.OK)
+	}
+
+	envPath := filepath.Join(outDir, ".env")
+	// Loosen permissions to verify atomic update restores 0600.
+	if err := os.Chmod(envPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-run with explicit --bind-host 10.10.0.5: must override existing FACTORY_VPN_BIND_ADDR.
+	rep2, err := Run(context.Background(), Options{
+		Repo:                  "acme/app",
+		Project:               "bindhost",
+		OutDir:                outDir,
+		OAuthMount:            loginsDir,
+		BindHost:              "10.10.0.5",
+		GitHubAPIURL:          srv.URL,
+		HTTPClient:            srv.Client(),
+		PortProber:            testPortProber(),
+		DoctorInsideContainer: &insideContainer,
+		Token:                 "tok-bind",
+	})
+	if err != nil || !rep2.OK {
+		t.Fatalf("second Run with explicit --bind-host failed: err=%v ok=%v", err, rep2.OK)
+	}
+
+	info, err := os.Stat(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf(".env mode = %04o, want 0600", info.Mode().Perm())
+	}
+
+	// Ensure no leftover .env.tmp.* files exist.
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".env.tmp.") {
+			t.Fatalf("leftover temp file found: %s", e.Name())
+		}
+	}
+
+	vals, err := ports.ParseDotEnv(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vals["FACTORY_VPN_BIND_ADDR"] != "10.10.0.5" {
+		t.Fatalf("FACTORY_VPN_BIND_ADDR = %q, want 10.10.0.5", vals["FACTORY_VPN_BIND_ADDR"])
+	}
+	if vals["FACTORY_BIND_ADDR"] != "10.10.0.5:8080" {
+		t.Fatalf("FACTORY_BIND_ADDR = %q, want 10.10.0.5:8080", vals["FACTORY_BIND_ADDR"])
+	}
+	if vals["FACTORY_OPERATORS_JSON"] != opsJSON {
+		t.Fatalf("FACTORY_OPERATORS_JSON round-trip = %q, want %q", vals["FACTORY_OPERATORS_JSON"], opsJSON)
+	}
+}
+
+func TestOnboardStampFailureSkipsDotEnv(t *testing.T) {
+	state := &mockGitHubState{
+		defaultBranch:   "main",
+		rootFiles:       []ContentEntry{{Name: "package.json", Type: "file"}},
+		permissions:     RepoPermissions{Pull: true, Push: true},
+		branchProtected: true,
+	}
+	srv := newMockGitHubServer(t, state)
+	defer srv.Close()
+
+	// Pre-populate an invalid factory.yaml so StampProjectIdempotent fails validation.
+	outDir := filepath.Join(t.TempDir(), "broken")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "factory.yaml"), []byte(":::invalid-yaml"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	insideContainer := false
+	report, err := Run(context.Background(), Options{
+		Repo:                  "acme/app",
+		Project:               "broken",
+		OutDir:                outDir,
+		OAuthMount:            createLoginsDir(t, true, true, true),
+		GitHubAPIURL:          srv.URL,
+		HTTPClient:            srv.Client(),
+		PortProber:            testPortProber(),
+		DoctorInsideContainer: &insideContainer,
+		Token:                 "tok-broken",
+	})
+	if err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if report.OK {
+		t.Fatalf("expected report.OK=false when stamping fails")
+	}
+	if _, statErr := os.Stat(filepath.Join(outDir, ".env")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected .env NOT to be written when stamping fails")
+	}
+	if chk, ok := findCheck(report, "dotenv_file"); !ok || chk.Status != StatusFail || !strings.Contains(chk.Detail, "skipped") {
+		t.Fatalf("expected dotenv_file FAIL skipped, got %+v", chk)
 	}
 }

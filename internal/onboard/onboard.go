@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/Ali4mini/software-factory/deploy/stamps"
 	"github.com/Ali4mini/software-factory/internal/config"
@@ -64,6 +65,9 @@ type Options struct {
 	GitHubAPIURL  string
 	TokenEnv      string
 	Token         string
+	// APITimeout bounds network/API/doctor operations AFTER interactive token prompting completes.
+	// Defaults to 60s when zero and the caller context has no deadline.
+	APITimeout time.Duration
 
 	// Injectable dependencies for testing.
 	HTTPClient            *http.Client
@@ -122,10 +126,22 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 
 	existingEnv, _ := ports.ParseDotEnv(filepath.Join(report.OutDir, ".env"))
 
-	// Resolve GitHub token (explicit -> env -> existing .env -> hidden prompt).
+	// Resolve GitHub token BEFORE starting any API timeout so interactive PAT creation/pasting never expires.
 	token, tokenErr := resolveToken(opts, existingEnv, lookupEnv, report.Repo)
 	if tokenErr != nil {
 		return report, fmt.Errorf("resolve GitHub token: %w", tokenErr)
+	}
+
+	// Bound network/API and doctor calls after interactive token resolution.
+	apiCtx := ctx
+	var apiCancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		timeout := opts.APITimeout
+		if timeout <= 0 {
+			timeout = 60 * time.Second
+		}
+		apiCtx, apiCancel = context.WithTimeout(ctx, timeout)
+		defer apiCancel()
 	}
 
 	// Resolve shared logins mount path (explicit -> existing factory.yaml -> existing .env -> default).
@@ -135,55 +151,48 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	gh := NewGitHubClient(opts.GitHubAPIURL, token, opts.HTTPClient)
 
 	// Step 1: Detect default branch and stack template from GitHub API.
-	repoInfo, _, repoErr := gh.GetRepo(ctx, owner, repoName)
-	defaultBranch := "main"
+	// If GetRepo fails, abort before stamping guessed files or writing an unverified token into .env.
+	repoInfo, _, repoErr := gh.GetRepo(apiCtx, owner, repoName)
 	if repoErr != nil {
 		report.Checks = append(report.Checks, CheckItem{
 			Name:   "repo_detection",
 			Status: StatusFail,
-			Detail: fmt.Sprintf("failed to inspect %s: %v", report.Repo, repoErr),
+			Detail: fmt.Sprintf("failed to inspect %s: %v (aborted before stamping files or writing .env)", report.Repo, repoErr),
+		})
+		report.OK = false
+		return report, nil
+	}
+
+	defaultBranch := strings.TrimSpace(repoInfo.DefaultBranch)
+	if defaultBranch == "" {
+		defaultBranch = "main"
+	}
+	entries, _, contentsErr := gh.ListRootContents(apiCtx, owner, repoName, defaultBranch)
+	tmpl, detected, marker := DetectTemplate(entries, fallbackTmpl)
+	report.DefaultBranch = defaultBranch
+	report.Template = tmpl
+	if contentsErr != nil {
+		report.Checks = append(report.Checks, CheckItem{
+			Name:   "repo_detection",
+			Status: StatusWarn,
+			Detail: fmt.Sprintf("detected default_branch=%s; could not list root contents (%v), using template=%s", defaultBranch, contentsErr, tmpl),
+		})
+	} else if detected {
+		report.Checks = append(report.Checks, CheckItem{
+			Name:   "repo_detection",
+			Status: StatusPass,
+			Detail: fmt.Sprintf("detected default_branch=%s, template=%s (matched %s)", defaultBranch, tmpl, marker),
 		})
 	} else {
-		if strings.TrimSpace(repoInfo.DefaultBranch) != "" {
-			defaultBranch = strings.TrimSpace(repoInfo.DefaultBranch)
-		}
-		entries, _, contentsErr := gh.ListRootContents(ctx, owner, repoName, defaultBranch)
-		tmpl, detected, marker := DetectTemplate(entries, fallbackTmpl)
-		report.DefaultBranch = defaultBranch
-		report.Template = tmpl
-		if contentsErr != nil {
-			report.Checks = append(report.Checks, CheckItem{
-				Name:   "repo_detection",
-				Status: StatusWarn,
-				Detail: fmt.Sprintf("detected default_branch=%s; could not list root contents (%v), using template=%s", defaultBranch, contentsErr, tmpl),
-			})
-		} else if detected {
-			report.Checks = append(report.Checks, CheckItem{
-				Name:   "repo_detection",
-				Status: StatusPass,
-				Detail: fmt.Sprintf("detected default_branch=%s, template=%s (matched %s)", defaultBranch, tmpl, marker),
-			})
-		} else {
-			report.Checks = append(report.Checks, CheckItem{
-				Name:   "repo_detection",
-				Status: StatusPass,
-				Detail: fmt.Sprintf("detected default_branch=%s; no stack markers in root, using fallback template=%s", defaultBranch, tmpl),
-			})
-		}
-	}
-	if report.DefaultBranch == "" {
-		report.DefaultBranch = defaultBranch
-	}
-	if report.Template == "" {
-		if fallbackTmpl != "" {
-			report.Template = fallbackTmpl
-		} else {
-			report.Template = "web"
-		}
+		report.Checks = append(report.Checks, CheckItem{
+			Name:   "repo_detection",
+			Status: StatusPass,
+			Detail: fmt.Sprintf("detected default_branch=%s; no stack markers in root, using fallback template=%s", defaultBranch, tmpl),
+		})
 	}
 
 	// Step 2: Create the three required labels idempotently.
-	labelRes, labelErr := gh.EnsureLabels(ctx, owner, repoName)
+	labelRes, labelErr := gh.EnsureLabels(apiCtx, owner, repoName)
 	if labelErr != nil {
 		report.Checks = append(report.Checks, CheckItem{
 			Name:   "github_labels",
@@ -199,7 +208,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	}
 
 	// Step 3: Stamp project files into --out idempotently.
-	stampRes, stampErr := StampProjectIdempotent(ctx, StampConfig{
+	stampRes, stampErr := StampProjectIdempotent(apiCtx, StampConfig{
 		Template:      report.Template,
 		ProjectName:   report.Project,
 		Repo:          report.Repo,
@@ -218,6 +227,11 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 			Status: StatusFail,
 			Detail: fmt.Sprintf("failed to stamp project files into %s: %v", report.OutDir, stampErr),
 		})
+		report.Checks = append(report.Checks, CheckItem{
+			Name:   "dotenv_file",
+			Status: StatusFail,
+			Detail: "skipped writing .env because stamping failed",
+		})
 	} else {
 		report.CoreBindAddr = ports.FormatHostPort(stampRes.BindHost, stampRes.CorePort)
 		report.DashboardAddr = ports.FormatHostPort(stampRes.BindHost, stampRes.DashboardPort)
@@ -226,54 +240,54 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 			Status: StatusPass,
 			Detail: formatStampDetail(report.OutDir, stampRes),
 		})
-	}
 
-	// Step 4: Generate or idempotently update .env with mode 0600 (never echoing token).
-	botLogin := strings.TrimSpace(opts.BotLogin)
-	if botLogin == "" {
-		if v, ok := lookupEnv("FACTORY_GITHUB_BOT_LOGIN"); ok {
-			botLogin = strings.TrimSpace(v)
+		// Step 4: Generate or idempotently update .env with mode 0600 (never echoing token).
+		botLogin := strings.TrimSpace(opts.BotLogin)
+		if botLogin == "" {
+			if v, ok := lookupEnv("FACTORY_GITHUB_BOT_LOGIN"); ok {
+				botLogin = strings.TrimSpace(v)
+			}
 		}
-	}
-	operatorsJSON := strings.TrimSpace(opts.OperatorsJSON)
-	if operatorsJSON == "" {
-		if v, ok := lookupEnv("FACTORY_OPERATORS_JSON"); ok {
-			operatorsJSON = strings.TrimSpace(v)
+		operatorsJSON := strings.TrimSpace(opts.OperatorsJSON)
+		if operatorsJSON == "" {
+			if v, ok := lookupEnv("FACTORY_OPERATORS_JSON"); ok {
+				operatorsJSON = strings.TrimSpace(v)
+			}
 		}
-	}
 
-	envRes, envErr := WriteOrUpdateDotEnv(report.OutDir, DotEnvConfig{
-		ProjectName:   report.Project,
-		BindHost:      stampRes.BindHost,
-		CorePort:      stampRes.CorePort,
-		DashboardPort: stampRes.DashboardPort,
-		GitHubToken:   token,
-		BotLogin:      botLogin,
-		OperatorsJSON: operatorsJSON,
-		OAuthMount:    oauthMount,
-	})
-	if envErr != nil {
-		report.Checks = append(report.Checks, CheckItem{
-			Name:   "dotenv_file",
-			Status: StatusFail,
-			Detail: fmt.Sprintf("failed to write .env: %v", envErr),
+		envRes, envErr := WriteOrUpdateDotEnv(report.OutDir, DotEnvConfig{
+			ProjectName:   report.Project,
+			BindHost:      stampRes.BindHost,
+			CorePort:      stampRes.CorePort,
+			DashboardPort: stampRes.DashboardPort,
+			GitHubToken:   token,
+			BotLogin:      botLogin,
+			OperatorsJSON: operatorsJSON,
+			OAuthMount:    oauthMount,
 		})
-	} else {
-		action := "created"
-		if envRes.Preserved {
-			action = "preserved"
-		} else if envRes.Updated {
-			action = "updated"
+		if envErr != nil {
+			report.Checks = append(report.Checks, CheckItem{
+				Name:   "dotenv_file",
+				Status: StatusFail,
+				Detail: fmt.Sprintf("failed to write .env: %v", envErr),
+			})
+		} else {
+			action := "created"
+			if envRes.Preserved {
+				action = "preserved"
+			} else if envRes.Updated {
+				action = "updated"
+			}
+			report.Checks = append(report.Checks, CheckItem{
+				Name:   "dotenv_file",
+				Status: StatusPass,
+				Detail: fmt.Sprintf("%s %s (mode %04o)", action, envRes.Path, envRes.Mode.Perm()),
+			})
 		}
-		report.Checks = append(report.Checks, CheckItem{
-			Name:   "dotenv_file",
-			Status: StatusPass,
-			Detail: fmt.Sprintf("%s %s (mode %04o)", action, envRes.Path, envRes.Mode.Perm()),
-		})
 	}
 
 	// Step 5: Verify token permissions against the repo.
-	permRes := gh.VerifyTokenPermissions(ctx, owner, repoName, labelRes.IssuesWriteVerified)
+	permRes := gh.VerifyTokenPermissions(apiCtx, owner, repoName, labelRes.IssuesWriteVerified)
 	if permRes.OK {
 		report.Checks = append(report.Checks, CheckItem{
 			Name:   "token_permissions",
@@ -293,7 +307,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 
 	// Step 7: Optionally enable branch protection ONLY when --protect-branch is explicitly passed.
 	if opts.ProtectBranch {
-		bpRes, bpErr := gh.EnableBranchProtection(ctx, owner, repoName, report.DefaultBranch)
+		bpRes, bpErr := gh.EnableBranchProtection(apiCtx, owner, repoName, report.DefaultBranch)
 		if bpErr != nil {
 			report.Checks = append(report.Checks, CheckItem{
 				Name:   "branch_protection_setup",
@@ -310,7 +324,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	}
 
 	// Step 8: Run doctor checks automatically and append to the unified checklist.
-	doctorReport := hermes.RunDoctor(ctx, hermes.DoctorInput{
+	doctorReport := hermes.RunDoctor(apiCtx, hermes.DoctorInput{
 		Repo:            report.Repo,
 		DefaultBranch:   report.DefaultBranch,
 		BotToken:        token,

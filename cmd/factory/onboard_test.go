@@ -58,9 +58,17 @@ func TestCLIOnboardEndToEndAndJSON(t *testing.T) {
 				Name string `json:"name"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			if strings.TrimSpace(body.Name) == "" {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_ = json.NewEncoder(w).Encode(map[string]string{"message": "Validation Failed"})
+				return
+			}
 			labels[body.Name] = true
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]string{"name": body.Name})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/demo/git/blobs":
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_ = json.NewEncoder(w).Encode(map[string]string{"message": "Validation Failed"})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/demo/issues":
 			_ = json.NewEncoder(w).Encode([]any{})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/demo/pulls":

@@ -49,10 +49,9 @@ func runOnboard(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	report, err := onboard.Run(ctx, onboard.Options{
+	// Do not apply the 60s timeout before interactive token prompting;
+	// onboard.Run applies APITimeout after token resolution completes.
+	report, err := onboard.Run(context.Background(), onboard.Options{
 		Repo:          strings.TrimSpace(*repo),
 		Project:       strings.TrimSpace(*project),
 		OutDir:        strings.TrimSpace(*outDir),
@@ -67,6 +66,7 @@ func runOnboard(args []string, stdout, stderr io.Writer) error {
 		ProtectBranch: *protectBranch,
 		GitHubAPIURL:  strings.TrimSpace(*githubAPIURL),
 		TokenEnv:      strings.TrimSpace(*tokenEnv),
+		APITimeout:    60 * time.Second,
 		PortProber:    onboardPortProber(),
 		LookupEnv:     os.LookupEnv,
 		PromptToken:   onboardPromptToken,
