@@ -856,7 +856,7 @@ func resolveBenchHarnessArgs(cfg *config.Config, role, candidateHarness string) 
 	if !strings.EqualFold(roleHarness, strings.TrimSpace(candidateHarness)) {
 		return nil
 	}
-	return args
+	return harness.CompactArgs(args)
 }
 
 func newBenchRunID() string {

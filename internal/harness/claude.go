@@ -46,8 +46,8 @@ func (a *ClaudeCodeAdapter) BuildCommand(inv Invocation) ([]string, error) {
 	if inv.MaxTurns > 0 {
 		args = append(args, "--max-turns", strconv.Itoa(inv.MaxTurns))
 	}
-	if len(inv.HarnessArgs) > 0 {
-		args = append(args, inv.HarnessArgs...)
+	if extra := CompactArgs(inv.HarnessArgs); len(extra) > 0 {
+		args = append(args, extra...)
 	}
 
 	if promptFile := strings.TrimSpace(inv.PromptFile); promptFile != "" {

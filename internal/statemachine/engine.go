@@ -520,7 +520,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			Harness:      plannerHarness,
 			Model:        plannerModel,
 			Round:        1,
-		}, plannerEffort, e.cfg.Crew.Planner.HarnessArgs, agentRT)
+		}, plannerEffort, harnessArgsForSelection(e.cfg.Crew.Planner, plannerHarness), agentRT)
 		if err != nil {
 			if ctx.Err() != nil {
 				return e.handleInterrupted(ctx, run, activeStep, cleanup)
@@ -822,7 +822,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						Harness:      coderHarness,
 						Model:        coderModel,
 						Round:        round,
-					}, coderEffort, e.cfg.Crew.Coder.HarnessArgs, agentRT)
+					}, coderEffort, harnessArgsForSelection(e.cfg.Crew.Coder, coderHarness), agentRT)
 					if err != nil {
 						if ctx.Err() != nil {
 							return e.handleInterrupted(ctx, run, activeStep, cleanup)
@@ -1074,7 +1074,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 					Harness:       revHarness,
 					Model:         revModel,
 					Round:         round,
-				}, revEffort, e.cfg.Crew.Reviewer.HarnessArgs, agentRT)
+				}, revEffort, harnessArgsForSelection(e.cfg.Crew.Reviewer, revHarness), agentRT)
 				if err != nil {
 					if ctx.Err() != nil {
 						return e.handleInterrupted(ctx, run, activeStep, cleanup)
@@ -1908,6 +1908,20 @@ func resolveRoleTier(role config.RoleConfig, tierIndex int) (harnessName, model,
 		harnessName = "claude-code"
 	}
 	return harnessName, model, reasoningEffort
+}
+
+// harnessArgsForSelection returns the role's harness_args only when the tier
+// runs the role harness. A tier harness override must not inherit Codex flags
+// (or any other CLI's flags) that would be parsed as the prompt.
+func harnessArgsForSelection(role config.RoleConfig, selectedHarness string) []string {
+	roleHarness := strings.TrimSpace(role.Harness)
+	if roleHarness == "" {
+		roleHarness = "claude-code"
+	}
+	if !strings.EqualFold(roleHarness, strings.TrimSpace(selectedHarness)) {
+		return nil
+	}
+	return harness.CompactArgs(role.HarnessArgs)
 }
 
 func (e *Engine) persistRun(ctx context.Context, run *store.Run, activeStep *store.Step, cleanup func(preserveWorkspace bool), op string) error {

@@ -1,9 +1,7 @@
 package harness
 
 import (
-	"bytes"
 	"errors"
-	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -746,18 +744,19 @@ func TestAdapters_ReasoningEffortAndHarnessArgs(t *testing.T) {
 		assertSubsequence(t, highCmd, []string{"--model", "claude-sonnet-4-6", "--effort", "high", "--verbose"})
 	})
 
-	t.Run("opencode warns on reasoning_effort and inserts harness_args before separator", func(t *testing.T) {
-		var logBuf bytes.Buffer
-		prev := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
-		t.Cleanup(func() { slog.SetDefault(prev) })
-
+	t.Run("opencode refuses reasoning_effort and inserts harness_args before separator", func(t *testing.T) {
 		adapter := NewOpenCodeAdapter()
-		cmd, err := adapter.BuildCommand(Invocation{
+		if _, err := adapter.BuildCommand(Invocation{
 			Model:           "deepseek-reasoner",
 			Prompt:          "fix tests",
 			ReasoningEffort: "high",
-			HarnessArgs:     []string{"--no-daemon", "--timeout", "60"},
+		}); err == nil {
+			t.Fatal("expected opencode to reject reasoning_effort")
+		}
+		cmd, err := adapter.BuildCommand(Invocation{
+			Model:       "deepseek-reasoner",
+			Prompt:      "fix tests",
+			HarnessArgs: []string{"--no-daemon", "", "--timeout", "60"},
 		})
 		if err != nil {
 			t.Fatalf("BuildCommand() error = %v", err)
@@ -772,23 +771,21 @@ func TestAdapters_ReasoningEffortAndHarnessArgs(t *testing.T) {
 		if !slices.Equal(cmd, want) {
 			t.Fatalf("BuildCommand() = %v, want %v", cmd, want)
 		}
-		if !strings.Contains(logBuf.String(), "opencode adapter does not support reasoning_effort") {
-			t.Fatalf("expected warning log for unsupported reasoning_effort, got %q", logBuf.String())
-		}
 	})
 
-	t.Run("pi warns on reasoning_effort and inserts harness_args before separator", func(t *testing.T) {
-		var logBuf bytes.Buffer
-		prev := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
-		t.Cleanup(func() { slog.SetDefault(prev) })
-
+	t.Run("pi refuses reasoning_effort and inserts harness_args before separator", func(t *testing.T) {
 		adapter := NewPiAdapter()
-		cmd, err := adapter.BuildCommand(Invocation{
+		if _, err := adapter.BuildCommand(Invocation{
 			Model:           "deepseek-chat",
 			Prompt:          "fix tests",
 			ReasoningEffort: "medium",
-			HarnessArgs:     []string{"--no-daemon"},
+		}); err == nil {
+			t.Fatal("expected pi to reject reasoning_effort")
+		}
+		cmd, err := adapter.BuildCommand(Invocation{
+			Model:       "deepseek-chat",
+			Prompt:      "fix tests",
+			HarnessArgs: []string{"--no-daemon"},
 		})
 		if err != nil {
 			t.Fatalf("BuildCommand() error = %v", err)
@@ -802,9 +799,6 @@ func TestAdapters_ReasoningEffortAndHarnessArgs(t *testing.T) {
 		}
 		if !slices.Equal(cmd, want) {
 			t.Fatalf("BuildCommand() = %v, want %v", cmd, want)
-		}
-		if !strings.Contains(logBuf.String(), "pi adapter does not support reasoning_effort") {
-			t.Fatalf("expected warning log for unsupported reasoning_effort, got %q", logBuf.String())
 		}
 	})
 

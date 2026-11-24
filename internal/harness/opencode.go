@@ -3,7 +3,6 @@ package harness
 import (
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 )
 
@@ -47,7 +46,7 @@ func (a *OpenCodeAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) 
 		return CommandSpec{}, fmt.Errorf("opencode adapter: %w", err)
 	}
 	if effort != "" {
-		slog.Warn("opencode adapter does not support reasoning_effort; ignoring", "reasoning_effort", effort)
+		return CommandSpec{}, fmt.Errorf("opencode adapter: reasoning_effort %q is not supported", effort)
 	}
 	model := strings.TrimSpace(inv.Model)
 	if model == "" {
@@ -69,8 +68,8 @@ func (a *OpenCodeAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) 
 	env = withMCPConfigEnv(env, inv)
 
 	args := []string{"opencode", "run", "--model", model, "--format", "json"}
-	if len(inv.HarnessArgs) > 0 {
-		args = append(args, inv.HarnessArgs...)
+	if extra := CompactArgs(inv.HarnessArgs); len(extra) > 0 {
+		args = append(args, extra...)
 	}
 	args = append(args, "--")
 	var cmd []string

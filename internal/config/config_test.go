@@ -874,6 +874,48 @@ crew:
 `,
 		},
 		{
+			name: "opencode tier cannot set reasoning_effort",
+			yml: `
+api_version: v1
+project: { name: app, repo: owner/app }
+verify: { test: "go test ./...", lint: "golangci-lint run" }
+crew:
+  planner:
+    harness: codex
+    tiers:
+      - { model: sol-6.2, harness: opencode, reasoning_effort: high }
+  coder: { tiers: [{ model: sol-6.2 }] }
+  reviewer: { tiers: [{ model: sol-6.2 }] }
+`,
+		},
+		{
+			name: "pi role cannot set reasoning_effort",
+			yml: `
+api_version: v1
+project: { name: app, repo: owner/app }
+verify: { test: "go test ./...", lint: "golangci-lint run" }
+crew:
+  planner: { tiers: [{ model: sol-6.2 }] }
+  coder:
+    harness: pi
+    tiers:
+      - { model: deepseek-chat, reasoning_effort: low }
+  reviewer: { tiers: [{ model: sol-6.2 }] }
+`,
+		},
+		{
+			name: "reasoning_effort is case-sensitive",
+			yml: `
+api_version: v1
+project: { name: app, repo: owner/app }
+verify: { test: "go test ./...", lint: "golangci-lint run" }
+crew:
+  planner: { harness: codex, tiers: [{ model: sol-6.2, reasoning_effort: Low }] }
+  coder: { tiers: [{ model: sol-6.2 }] }
+  reviewer: { tiers: [{ model: sol-6.2 }] }
+`,
+		},
+		{
 			name: "invalid retro reasoning_effort",
 			yml: `
 api_version: v1

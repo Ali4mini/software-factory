@@ -66,8 +66,8 @@ func (a *CodexAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) {
 	if workDir := strings.TrimSpace(inv.WorkDir); workDir != "" {
 		args = append(args, "--cd", workDir)
 	}
-	if len(inv.HarnessArgs) > 0 {
-		args = append(args, inv.HarnessArgs...)
+	if extra := CompactArgs(inv.HarnessArgs); len(extra) > 0 {
+		args = append(args, extra...)
 	}
 
 	cmd := args

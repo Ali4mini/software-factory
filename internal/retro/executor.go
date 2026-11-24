@@ -1554,7 +1554,7 @@ func (c *pluginRetroClassifier) Classify(ctx context.Context, req ClassifyReques
 		PromptFile:      containerPromptPath,
 		Model:           model,
 		ReasoningEffort: strings.TrimSpace(c.cfg.Retro.ReasoningEffort),
-		HarnessArgs:     c.cfg.Retro.HarnessArgs,
+		HarnessArgs:     harness.CompactArgs(c.cfg.Retro.HarnessArgs),
 		WorkDir:         containerWorkDir,
 		Env:             harness.WithProcessCursorAPIKey(nil),
 	}

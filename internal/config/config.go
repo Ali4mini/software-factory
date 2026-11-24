@@ -66,6 +66,7 @@ type VerifyConfig struct {
 }
 
 // ModelTier defines a model tier, optional per-tier harness override, and optional reasoning effort.
+// reasoning_effort is lowercase low, medium, or high. Only codex and claude-code can express it.
 type ModelTier struct {
 	Model           string `yaml:"model" json:"model"`
 	Harness         string `yaml:"harness,omitempty" json:"harness,omitempty"`
@@ -73,6 +74,7 @@ type ModelTier struct {
 }
 
 // RoleConfig defines plugin, harness, model tiers, extra harness CLI args, and release options for a crew role.
+// HarnessArgs are flags for RoleConfig.Harness. A tier that overrides Harness does not receive them.
 type RoleConfig struct {
 	Plugin      string      `yaml:"plugin" json:"plugin"`
 	Harness     string      `yaml:"harness,omitempty" json:"harness,omitempty"`
@@ -316,8 +318,14 @@ func (c *Config) Validate() error {
 			if h := strings.TrimSpace(tier.Harness); h != "" && !isValidHarness(h) {
 				return fmt.Errorf("crew.%s.tiers[%d].harness must be one of claude-code|codex|opencode|pi|antigravity|cursor, got %q", role.name, i, tier.Harness)
 			}
-			if e := strings.TrimSpace(tier.ReasoningEffort); e != "" && !isValidReasoningEffort(e) {
-				return fmt.Errorf("crew.%s.tiers[%d].reasoning_effort must be one of low|medium|high, got %q", role.name, i, tier.ReasoningEffort)
+			if e := strings.TrimSpace(tier.ReasoningEffort); e != "" {
+				if !isValidReasoningEffort(e) {
+					return fmt.Errorf("crew.%s.tiers[%d].reasoning_effort must be lowercase low|medium|high, got %q", role.name, i, tier.ReasoningEffort)
+				}
+				selected := effectiveHarness(role.cfg.Harness, tier.Harness)
+				if !harnessSupportsReasoningEffort(selected) {
+					return fmt.Errorf("crew.%s.tiers[%d].reasoning_effort is not supported by harness %q (only codex and claude-code accept it)", role.name, i, selected)
+				}
 			}
 		}
 	}
@@ -345,8 +353,14 @@ func (c *Config) Validate() error {
 		if h := strings.TrimSpace(c.Retro.Harness); h != "" && !isValidHarness(h) {
 			return fmt.Errorf("retro.harness must be one of claude-code|codex|opencode|pi|antigravity|cursor, got %q", c.Retro.Harness)
 		}
-		if e := strings.TrimSpace(c.Retro.ReasoningEffort); e != "" && !isValidReasoningEffort(e) {
-			return fmt.Errorf("retro.reasoning_effort must be one of low|medium|high, got %q", c.Retro.ReasoningEffort)
+		if e := strings.TrimSpace(c.Retro.ReasoningEffort); e != "" {
+			if !isValidReasoningEffort(e) {
+				return fmt.Errorf("retro.reasoning_effort must be lowercase low|medium|high, got %q", c.Retro.ReasoningEffort)
+			}
+			selected := effectiveHarness(c.Retro.Harness, "")
+			if !harnessSupportsReasoningEffort(selected) {
+				return fmt.Errorf("retro.reasoning_effort is not supported by harness %q (only codex and claude-code accept it)", selected)
+			}
 		}
 		if c.Retro.MaxPRsPerWeek < 0 {
 			return fmt.Errorf("retro.max_prs_per_week must be >= 0, got %d", c.Retro.MaxPRsPerWeek)
@@ -553,6 +567,29 @@ func isAPIv1Compatible(api string) bool {
 func isValidHarness(h string) bool {
 	switch strings.TrimSpace(h) {
 	case "claude-code", "codex", "opencode", "pi", "antigravity", "cursor":
+		return true
+	default:
+		return false
+	}
+}
+
+func effectiveHarness(roleHarness, tierHarness string) string {
+	if h := strings.TrimSpace(tierHarness); h != "" {
+		return h
+	}
+	if h := strings.TrimSpace(roleHarness); h != "" {
+		return h
+	}
+	return "claude-code"
+}
+
+// harnessSupportsReasoningEffort is true only for CLIs that have an effort flag
+// in this tree: Codex (`-c model_reasoning_effort`) and Claude Code (`--effort`).
+// OpenCode and Pi do not. Cursor and Antigravity are added by other changes and
+// are not adapters here, so they are not accepted until those commands grow a flag.
+func harnessSupportsReasoningEffort(h string) bool {
+	switch strings.TrimSpace(h) {
+	case "codex", "claude-code":
 		return true
 	default:
 		return false

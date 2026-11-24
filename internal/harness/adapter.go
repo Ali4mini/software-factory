@@ -185,6 +185,25 @@ func wrapCommandWithPromptFileArg(promptFile string, cmd []string) []string {
 	return wrapped
 }
 
+// CompactArgs drops blank harness_args so an empty YAML entry is not forwarded
+// to the CLI as an empty argument.
+func CompactArgs(args []string) []string {
+	if len(args) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(args))
+	for _, arg := range args {
+		if strings.TrimSpace(arg) == "" {
+			continue
+		}
+		out = append(out, arg)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func validateReasoningEffort(effort string) (string, error) {
 	e := strings.TrimSpace(effort)
 	if e == "" {

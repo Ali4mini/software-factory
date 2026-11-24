@@ -719,3 +719,19 @@ func TestEngine_EscalatesSameModelByReasoningEffortAndPassesHarnessArgs(t *testi
 	}
 }
 
+func TestHarnessArgsForSelection_DropsArgsWhenTierHarnessDiffers(t *testing.T) {
+	role := config.RoleConfig{
+		Harness:     "codex",
+		HarnessArgs: []string{"--no-daemon", "", "  "},
+	}
+	got := harnessArgsForSelection(role, "codex")
+	if !slices.Equal(got, []string{"--no-daemon"}) {
+		t.Fatalf("same-harness args = %v, want [--no-daemon]", got)
+	}
+	if args := harnessArgsForSelection(role, "claude-code"); args != nil {
+		t.Fatalf("tier harness override should drop role harness_args, got %v", args)
+	}
+	if args := harnessArgsForSelection(role, "opencode"); args != nil {
+		t.Fatalf("opencode tier should drop codex harness_args, got %v", args)
+	}
+}
