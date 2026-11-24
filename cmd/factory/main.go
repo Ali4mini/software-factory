@@ -88,6 +88,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		err = runBench(args[1:], stdout, stderr)
 	case "stamp":
 		err = runStamp(args[1:], stdout, stderr)
+	case "onboard":
+		err = runOnboard(args[1:], stdout, stderr)
 	case "backup":
 		err = runBackup(args[1:], stdout, stderr)
 	case "restore":
@@ -124,6 +126,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  retro    Trigger or inspect scheduled retrospective analysis and PRs")
 	_, _ = fmt.Fprintln(w, "  bench    Replay historical runs offline to benchmark candidate models per role")
 	_, _ = fmt.Fprintln(w, "  stamp    Generate a per-project factory.yaml, docker-compose.yml, and README")
+	_, _ = fmt.Fprintln(w, "  onboard  Automate end-to-end project onboarding (detect repo, labels, stamp, .env, permissions, logins, doctor)")
 	_, _ = fmt.Fprintln(w, "  backup   Snapshot factory.yaml, compose, .devcontainer, state/factory.db, and state/artifacts (never .env or workspaces)")
 	_, _ = fmt.Fprintln(w, "  restore  Restore a factory snapshot into a clean directory")
 	_, _ = fmt.Fprintln(w, "  version  Print the factory binary version")
