@@ -267,6 +267,8 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 		if strings.TrimSpace(r.ContainerStateDir) != "" {
 			stageBase = filepath.Join(r.ContainerStateDir, "signing")
 		}
+		// SandboxMount keeps the host key 0600 in a 0700 directory owned by the
+		// sandbox uid. It is never staged world-readable.
 		signSess, err = gitsign.Prepare(r.gitSigning, gitsign.PrepareOptions{
 			LookupEnv:    r.lookupEnv,
 			TempDir:      stageBase,

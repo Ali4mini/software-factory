@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/Ali4mini/software-factory/internal/config"
@@ -395,6 +396,44 @@ Expire-Date: 0
 	runGit(sess.Env(), commitArgs...)
 	runGit(sess.Env(), "-C", repoDir, "verify-commit", "HEAD")
 
+	// Sandbox staging of the same key must stay owner-only on the host.
+	// Use a short directory: gpg-agent sockets cannot live under the long
+	// testing.T temp path.
+	stopGPGAgent(sess.GNUPGHome)
+	sandBase, err := os.MkdirTemp("", "sf-sign-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sandBase) })
+	sand, err := Prepare(config.GitSigningConfig{
+		Enabled: true,
+		Method:  "gpg",
+	}, PrepareOptions{
+		TempDir:      sandBase,
+		SandboxMount: true,
+		LookupEnv: func(k string) (string, bool) {
+			if k == config.DefaultGitSigningKeyEnv {
+				return string(armoredPriv), true
+			}
+			return "", false
+		},
+	})
+	if err != nil {
+		t.Fatalf("Prepare(gpg sandbox) error = %v", err)
+	}
+	if err := filepath.WalkDir(sandBase, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		assertPrivateOwner(t, p)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sand.Close(); err != nil {
+		t.Fatal(err)
+	}
+
 	// Close stops gpg-agent and cleans up ephemeral tempDir.
 	stagedGNUPG := sess.GNUPGHome
 	if err := sess.Close(); err != nil {
@@ -405,3 +444,168 @@ Expire-Date: 0
 	}
 }
 
+func TestPrepare_SandboxMountHostFilesArePrivate(t *testing.T) {
+	parent := t.TempDir()
+	stageBase := filepath.Join(parent, "signing")
+	keyBody := []byte("-----BEGIN OPENSSH PRIVATE KEY-----\nfake-sandbox-key\n-----END OPENSSH PRIVATE KEY-----\n")
+	sess, err := Prepare(config.GitSigningConfig{
+		Enabled: true,
+		Method:  "ssh",
+	}, PrepareOptions{
+		TempDir:      stageBase,
+		SandboxMount: true,
+		LookupEnv: func(k string) (string, bool) {
+			if k == config.DefaultGitSigningKeyEnv {
+				return string(keyBody), true
+			}
+			return "", false
+		},
+	})
+	if err != nil {
+		t.Fatalf("Prepare(sandbox) error = %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	assertPrivateOwner(t, stageBase)
+	assertPrivateOwner(t, filepath.Dir(sess.KeyFilePath))
+	assertPrivateOwner(t, sess.KeyFilePath)
+	if err := filepath.WalkDir(stageBase, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		assertPrivateOwner(t, p)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPrepare_SandboxMountDoesNotWidenPermsWhenChownFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can chown to any uid")
+	}
+	stageBase := filepath.Join(t.TempDir(), "signing")
+	_, err := Prepare(config.GitSigningConfig{
+		Enabled: true,
+		Method:  "ssh",
+	}, PrepareOptions{
+		TempDir:      stageBase,
+		SandboxMount: true,
+		SandboxUID:   1,
+		SandboxGID:   1,
+		LookupEnv: func(k string) (string, bool) {
+			if k == config.DefaultGitSigningKeyEnv {
+				return "-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n-----END OPENSSH PRIVATE KEY-----\n", true
+			}
+			return "", false
+		},
+	})
+	if err == nil {
+		t.Fatal("expected chown failure instead of a world-readable key")
+	}
+	info, statErr := os.Stat(stageBase)
+	if statErr != nil {
+		t.Fatal(statErr)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("staging dir mode %o is group or world accessible after chown failure", info.Mode().Perm())
+	}
+	entries, readErr := os.ReadDir(stageBase)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("chown failure left staged key material: %v", entries)
+	}
+}
+
+func TestResolveKeySource_BareIDIsNotALocalFile(t *testing.T) {
+	dir := t.TempDir()
+	const keyID = "ABCDEF1234567890"
+	if err := os.WriteFile(filepath.Join(dir, keyID), []byte("local-file-not-a-key-id\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+
+	src, err := resolveKeySource(config.GitSigningConfig{Method: "gpg"}, "gpg", func(k string) (string, bool) {
+		if k == config.DefaultGitSigningKeyEnv {
+			return keyID, true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.fromFile || src.keyID != keyID || len(src.data) != 0 {
+		t.Fatalf("bare key id was read as a file: %+v", src)
+	}
+
+	keyPath := filepath.Join(dir, "id_ed25519")
+	body := []byte("-----BEGIN OPENSSH PRIVATE KEY-----\nfrom-path\n-----END OPENSSH PRIVATE KEY-----\n")
+	if err := os.WriteFile(keyPath, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = resolveKeySource(config.GitSigningConfig{Method: "ssh"}, "ssh", func(k string) (string, bool) {
+		if k == config.DefaultGitSigningKeyEnv {
+			return "id_ed25519", true
+		}
+		return "", false
+	})
+	if err == nil {
+		t.Fatal("bare ssh name must not be read as a key file even when that file exists")
+	}
+	src, err = resolveKeySource(config.GitSigningConfig{Method: "ssh"}, "ssh", func(k string) (string, bool) {
+		if k == config.DefaultGitSigningKeyEnv {
+			return keyPath, true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !src.fromFile || string(src.data) != string(body) {
+		t.Fatalf("explicit path was not read: fromFile=%v data=%q", src.fromFile, src.data)
+	}
+}
+
+func TestImportGPGPrivateKey_ErrorOmitsKeyMaterial(t *testing.T) {
+	secret := "UNIQUE-GPG-SECRET-MATERIAL-991122"
+	_, err := importGPGPrivateKey(t.TempDir(), []byte(secret+"\n"))
+	if err == nil {
+		t.Fatal("expected gpg import to fail")
+	}
+	if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "UNIQUE-GPG") {
+		t.Fatalf("import error leaked key material: %v", err)
+	}
+	if _, lookErr := exec.LookPath("gpg"); lookErr == nil && !strings.Contains(err.Error(), "exited") {
+		t.Fatalf("expected a fixed sentence with the exit status, got %v", err)
+	}
+}
+
+func TestRedactKeyMaterial_StripsSecrets(t *testing.T) {
+	in := []byte("-----BEGIN PGP PRIVATE KEY BLOCK-----\nSECRETLINE\n-----END PGP PRIVATE KEY BLOCK-----\nfp ABCDEF1234567890ABCD note")
+	got := redactKeyMaterial(in)
+	for _, leak := range []string{"BEGIN", "SECRETLINE", "ABCDEF1234567890ABCD"} {
+		if strings.Contains(got, leak) {
+			t.Fatalf("redacted log still contains %q: %q", leak, got)
+		}
+	}
+}
+
+func assertPrivateOwner(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("%s mode %o is group or world accessible", path, info.Mode().Perm())
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("%s has no unix stat", path)
+	}
+	if int(st.Uid) != defaultSandboxUID || int(st.Gid) != defaultSandboxUID {
+		t.Fatalf("%s owner %d:%d, want sandbox uid %d", path, st.Uid, st.Gid, defaultSandboxUID)
+	}
+}
