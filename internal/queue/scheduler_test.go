@@ -428,3 +428,71 @@ func TestScheduler_GracefulShutdownPreemptsInFlightRuns(t *testing.T) {
 		t.Fatal("preempted run must have nil FinishedAt so it resumes on restart")
 	}
 }
+
+func TestScheduler_ResumesWaitingQuotaRunsAfterRetryDelay(t *testing.T) {
+	st := openQueueTestStore(t)
+	ctx := context.Background()
+
+	run := store.Run{
+		ID:          "run-quota-wait-1",
+		IssueNumber: 91,
+		IssueTitle:  "Quota waiting run",
+		IssueURL:    "https://example.com/91",
+		Branch:      "factory/91",
+		Status:      "waiting_quota",
+		CurrentStep: "build",
+		CreatedAt:   time.Now().UTC(),
+		UpdatedAt:   time.Now().UTC(),
+	}
+	if err := st.CreateRun(ctx, run); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+
+	executed := make(chan string, 1)
+	exec := &fakeExecutor{
+		fn: func(rctx context.Context, runID string) error {
+			r, err := st.GetRun(rctx, runID)
+			if err == nil {
+				now := time.Now().UTC()
+				r.Status = "merged"
+				r.FinishedAt = &now
+				_ = st.UpdateRun(rctx, *r)
+			}
+			executed <- runID
+			return nil
+		},
+	}
+
+	sched := NewScheduler(st, exec, Config{
+		Concurrency:     1,
+		PollInterval:    15 * time.Millisecond,
+		QuotaRetryDelay: 60 * time.Millisecond,
+	})
+
+	schedCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		done <- sched.Start(schedCtx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	// Should NOT be admitted immediately while inside QuotaRetryDelay.
+	select {
+	case id := <-executed:
+		t.Fatalf("run %s admitted too early before QuotaRetryDelay elapsed", id)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Should be admitted once QuotaRetryDelay elapses.
+	select {
+	case id := <-executed:
+		if id != "run-quota-wait-1" {
+			t.Fatalf("admitted run = %q, want run-quota-wait-1", id)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for waiting_quota run to resume after QuotaRetryDelay")
+	}
+}

@@ -523,19 +523,37 @@ func (r *Runner) SweepOrphans(ctx context.Context, project string) ([]string, er
 
 func wrapCommandWithOAuthCopy(command []string) []string {
 	// Copy only lightweight regular auth/config files (skipping bulky session/log/sqlite/history
-	// files and subdirs that can be hundreds of MB in ~/.codex or ~/.claude) into the ephemeral
-	// tmpfs HOME (.codex and .claude) and OAuthWritableDir.
+	// files) into the ephemeral tmpfs HOME. Each tree lands only in the CLI home that reads it:
+	// .codex, .claude, .cursor, and .gemini/antigravity-cli (including a sibling antigravity-cli/
+	// directory). Loose files at the mount root are routed by filename to that same home.
+	// A bare auth.json is the one name both Codex and Cursor read, so it is copied to both
+	// of those homes and not to Claude or Antigravity. Nothing is fanned out into every CLI
+	// home. A copy of each kept root file also goes to OAuthWritableDir, which is not a CLI home.
 	script := fmt.Sprintf(
-		`set -e; mkdir -p %[1]s %[1]s/.codex %[1]s/.claude %[2]s; `+
-			`for f in %[3]s/* %[3]s/.[!.]*; do `+
-			`if [ -f "$f" ]; then case "${f##*/}" in *.sqlite|*.sqlite-*|*.db|*.db-*|*.jsonl|*.log|*.lock|*.bak*) ;; *) cp "$f" %[2]s/; cp "$f" %[1]s/.codex/; cp "$f" %[1]s/.claude/ ;; esac; fi; `+
-			`done; `+
-			`for d in .codex .claude; do `+
-			`if [ -d "%[3]s/$d" ]; then for f in "%[3]s/$d"/* "%[3]s/$d"/.[!.]*; do `+
-			`if [ -f "$f" ]; then case "${f##*/}" in *.sqlite|*.sqlite-*|*.db|*.db-*|*.jsonl|*.log|*.lock|*.bak*) ;; *) cp "$f" "%[1]s/$d/" ;; esac; fi; `+
-			`done; fi; `+
-			`done; `+
-			`export HOME=%[1]s CODEX_HOME=%[1]s/.codex CLAUDE_CONFIG_DIR=%[1]s/.claude; exec "$@"`,
+		`set -e; HOME_DIR=%[1]s; WR=%[2]s; RO=%[3]s; `+
+			`mkdir -p "$HOME_DIR" "$HOME_DIR/.codex" "$HOME_DIR/.claude" "$HOME_DIR/.cursor" "$HOME_DIR/.gemini/antigravity-cli" "$WR"; `+
+			`copy_kept() { f="$1"; dest="$2"; [ -f "$f" ] || return 0; case "${f##*/}" in *.sqlite|*.sqlite-*|*.db|*.db-*|*.jsonl|*.log|*.lock|*.bak*|*.pb) return 0 ;; esac; cp "$f" "$dest/"; }; `+
+			`copy_tree() { src="$1"; dest="$2"; [ -d "$src" ] || return 0; mkdir -p "$dest"; for f in "$src"/* "$src"/.[!.]*; do copy_kept "$f" "$dest"; done; }; `+
+			`copy_tree "$RO/.codex" "$HOME_DIR/.codex"; `+
+			`copy_tree "$RO/.claude" "$HOME_DIR/.claude"; `+
+			`copy_tree "$RO/.cursor" "$HOME_DIR/.cursor"; `+
+			`copy_tree "$RO/.gemini/antigravity-cli" "$HOME_DIR/.gemini/antigravity-cli"; `+
+			`copy_tree "$RO/antigravity-cli" "$HOME_DIR/.gemini/antigravity-cli"; `+
+			`copy_tree "$RO/.config/cursor" "$HOME_DIR/.cursor"; `+
+			`for f in "$RO"/* "$RO"/.[!.]*; do [ -f "$f" ] || continue; base="${f##*/}"; `+
+			`case "$base" in *.sqlite|*.sqlite-*|*.db|*.db-*|*.jsonl|*.log|*.lock|*.bak*|*.pb) continue ;; esac; `+
+			`copy_kept "$f" "$WR"; `+
+			`case "$base" in `+
+			`antigravity-oauth-token|jetski_state.pbtxt) copy_kept "$f" "$HOME_DIR/.gemini/antigravity-cli" ;; `+
+			`.credentials.json|.claude.json|settings.json) copy_kept "$f" "$HOME_DIR/.claude" ;; `+
+			`config.toml) copy_kept "$f" "$HOME_DIR/.codex" ;; `+
+			`cli-config.json|argv.json|ide_state.json) copy_kept "$f" "$HOME_DIR/.cursor" ;; `+
+			`auth.json) `+
+			`if [ -f "$RO/config.toml" ]; then copy_kept "$f" "$HOME_DIR/.codex"; `+
+			`elif [ -f "$RO/cli-config.json" ] || [ -f "$RO/argv.json" ] || [ -d "$RO/.config/cursor" ]; then copy_kept "$f" "$HOME_DIR/.cursor"; `+
+			`else copy_kept "$f" "$HOME_DIR/.codex"; copy_kept "$f" "$HOME_DIR/.cursor"; fi ;; `+
+			`esac; done; `+
+			`export HOME="$HOME_DIR" CODEX_HOME="$HOME_DIR/.codex" CLAUDE_CONFIG_DIR="$HOME_DIR/.claude"; exec "$@"`,
 		OAuthHomeDir,
 		OAuthWritableDir,
 		OAuthReadOnlyMount,

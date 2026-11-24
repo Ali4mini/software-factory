@@ -38,4 +38,7 @@ RUN groupadd --gid 1000 dev \
   && chown -R dev:dev /workspace /cache/gradle "${ANDROID_HOME}"
 
 USER dev
+# Optional: install the official Antigravity CLI (`agy`) when using `harness: antigravity`:
+# RUN curl -fsSL https://antigravity.google/cli/install.sh | bash
+# ENV PATH="/home/dev/.local/bin:${PATH}"
 WORKDIR /workspace

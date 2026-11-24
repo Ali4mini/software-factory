@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -21,15 +22,19 @@ const (
 	maxAPIErrorBytes    = 64 * 1024
 )
 
-// DoctorInput configures the mechanical Hermes / GitHub / checkout safety checks.
+// DoctorInput configures the mechanical Hermes / GitHub / checkout / harness safety checks.
 type DoctorInput struct {
-	Repo              string
-	DefaultBranch     string
-	BotToken          string
-	HermesToken       string
-	LocalCheckoutPath string
-	GitHubAPIURL      string
-	HTTPClient        *http.Client
+	Repo                    string
+	DefaultBranch           string
+	BotToken                string
+	HermesToken             string
+	LocalCheckoutPath       string
+	GitHubAPIURL            string
+	HTTPClient              *http.Client
+	AntigravityRequired     bool
+	OAuthMountPath          string
+	SandboxImage            string
+	AntigravitySandboxProbe func(ctx context.Context, image string) (exitCode int, stdout, stderr string, err error)
 }
 
 // DoctorCheck records the outcome of a single mechanical verification check.
@@ -88,6 +93,13 @@ func RunDoctor(ctx context.Context, in DoctorInput) DoctorReport {
 
 	if checkoutPath := strings.TrimSpace(in.LocalCheckoutPath); checkoutPath != "" {
 		checks = append(checks, checkLocalCheckoutReadOnly(checkoutPath))
+	}
+
+	if in.AntigravityRequired {
+		checks = append(checks, CheckAntigravityAuth(in.OAuthMountPath))
+		if img := strings.TrimSpace(in.SandboxImage); img != "" || in.AntigravitySandboxProbe != nil {
+			checks = append(checks, CheckAntigravitySandboxCLI(ctx, img, in.AntigravitySandboxProbe))
+		}
 	}
 
 	return finalizeReport(checks)
@@ -308,6 +320,112 @@ func checkLocalCheckoutReadOnly(checkoutPath string) DoctorCheck {
 		Name:   checkName,
 		Passed: false,
 		Detail: fmt.Sprintf("local checkout write probe on %q failed unexpectedly: %v", checkoutPath, err),
+	}
+}
+
+// CheckAntigravityAuth verifies that sandbox.oauth_mount_path is configured and
+// contains a non-empty `antigravity-oauth-token` credential file in one of the
+// supported layouts (root, .gemini/antigravity-cli/, or antigravity-cli/).
+func CheckAntigravityAuth(oauthMountPath string) DoctorCheck {
+	const checkName = "antigravity_auth"
+	mountPath := strings.TrimSpace(oauthMountPath)
+	if mountPath == "" {
+		return DoctorCheck{
+			Name:   checkName,
+			Passed: false,
+			Detail: "sandbox.oauth_mount_path is not set; sign in with `agy` on the host and mount ~/.gemini/antigravity-cli read-only",
+		}
+	}
+	info, err := os.Stat(mountPath)
+	if err != nil {
+		return DoctorCheck{
+			Name:   checkName,
+			Passed: false,
+			Detail: fmt.Sprintf("antigravity oauth_mount_path %q is not accessible: %v", mountPath, err),
+		}
+	}
+	if !info.IsDir() {
+		return DoctorCheck{
+			Name:   checkName,
+			Passed: false,
+			Detail: fmt.Sprintf("antigravity oauth_mount_path %q is not a directory", mountPath),
+		}
+	}
+
+	candidates := []string{
+		filepath.Join(mountPath, "antigravity-oauth-token"),
+		filepath.Join(mountPath, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+		filepath.Join(mountPath, "antigravity-cli", "antigravity-oauth-token"),
+	}
+	for _, path := range candidates {
+		st, statErr := os.Stat(path)
+		if statErr == nil && !st.IsDir() && st.Size() > 0 {
+			return DoctorCheck{
+				Name:   checkName,
+				Passed: true,
+				Detail: fmt.Sprintf("antigravity OAuth token found at %s", path),
+			}
+		}
+	}
+
+	return DoctorCheck{
+		Name:   checkName,
+		Passed: false,
+		Detail: fmt.Sprintf("antigravity OAuth token (antigravity-oauth-token) not found in %q: run `agy` interactively on the host to sign in, then copy ~/.gemini/antigravity-cli/ into %s", mountPath, mountPath),
+	}
+}
+
+// CheckAntigravitySandboxCLI verifies that the official `agy` binary is installed
+// and executable inside the configured sandbox image.
+func CheckAntigravitySandboxCLI(ctx context.Context, image string, probe func(ctx context.Context, image string) (int, string, string, error)) DoctorCheck {
+	const checkName = "antigravity_sandbox_cli"
+	img := strings.TrimSpace(image)
+	if img == "" {
+		return DoctorCheck{
+			Name:   checkName,
+			Passed: false,
+			Detail: "sandbox.image is empty; cannot verify `agy` CLI installation inside sandbox image",
+		}
+	}
+	if probe == nil {
+		return DoctorCheck{
+			Name:   checkName,
+			Passed: false,
+			Detail: fmt.Sprintf("Docker sandbox probe unavailable to verify `agy` in image %q", img),
+		}
+	}
+
+	exitCode, stdout, stderr, err := probe(ctx, img)
+	if err != nil {
+		return DoctorCheck{
+			Name:   checkName,
+			Passed: false,
+			Detail: fmt.Sprintf("failed to probe `agy` in sandbox image %q: %v", img, err),
+		}
+	}
+	if exitCode != 0 {
+		msg := strings.TrimSpace(stderr)
+		if msg == "" {
+			msg = strings.TrimSpace(stdout)
+		}
+		if msg != "" {
+			msg = " (" + msg + ")"
+		}
+		return DoctorCheck{
+			Name:   checkName,
+			Passed: false,
+			Detail: fmt.Sprintf("`agy` CLI not found in sandbox image %q%s: install it with `curl -fsSL https://antigravity.google/cli/install.sh | bash`", img, msg),
+		}
+	}
+
+	binPath := strings.TrimSpace(stdout)
+	if binPath == "" {
+		binPath = "agy"
+	}
+	return DoctorCheck{
+		Name:   checkName,
+		Passed: true,
+		Detail: fmt.Sprintf("`agy` CLI found in sandbox image %q at %s", img, binPath),
 	}
 }
 

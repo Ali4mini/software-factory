@@ -31,6 +31,7 @@ import {
 import { useEventStream } from "../hooks/useEventStream";
 import {
   autoMergeStatus,
+  extractStepSummary,
   formatCostUSD,
   formatDuration,
   formatTimestamp,
@@ -616,7 +617,9 @@ export function RunDetailPage({
                       <span
                         className={`inline-flex rounded-full border px-2 py-0.5 font-mono text-[11px] ${runStatusBadgeClasses(step.status)}`}
                       >
-                        {step.status}
+                        {step.status === "waiting_quota"
+                          ? extractStepSummary(step.summary_json) || step.status
+                          : step.status}
                       </span>
                     </td>
                     <td className="px-3 py-2.5 font-mono">

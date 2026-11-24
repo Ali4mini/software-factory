@@ -16,7 +16,7 @@ This guide covers:
 - **Directory layout** (recommended):
   ```text
   /srv/factory-src/          # git clone of Ali4mini/software-factory
-  /srv/factory-auth/         # read-only OAuth credentials (codex / claude)
+  /srv/factory-auth/         # read-only OAuth credentials (codex / claude / antigravity)
   /srv/factory-overview/     # optional agency-wide read-only overview
   /srv/factories/
     ├── project-a/           # per-project Compose stack + factory.yaml + state/
@@ -42,10 +42,13 @@ docker build -t software-factory-dashboard:latest -f web/Dockerfile web
 ### 1.3 Shared Agent Auth (Subscription OAuth or API Keys)
 You have two options (both can coexist):
 
-- **Option A — Subscription OAuth (Codex / Claude Code):**
-  Sign in once on the dev server (or copy your authenticated `~/.codex` / `~/.claude` directory into `/srv/factory-auth/codex` or `/srv/factory-auth/claude`).
-  - Every project factory mounts this directory **read-only** (`:ro`).
-  - Sandbox containers never get write access to the host auth directory; `factory` automatically copies only lightweight auth/config files (skipping bulky SQLite/log files) into an ephemeral per-step tmpfs.
+- **Option A — Subscription OAuth (Codex / Claude Code / Antigravity):**
+  Sign in once on the dev server (over SSH, `agy` prints an auth URL + code flow) or copy your authenticated credentials directory into `/srv/factory-auth/`:
+  - Codex: `~/.codex` → `/srv/factory-auth/codex` (or `/srv/factory-auth/.codex`)
+  - Claude Code: `~/.claude` → `/srv/factory-auth/claude` (or `/srv/factory-auth/.claude`)
+  - Antigravity (`agy`): `~/.gemini/antigravity-cli` (specifically `antigravity-oauth-token`, `settings.json`, `installation_id`) → `/srv/factory-auth/antigravity` (or `/srv/factory-auth/.gemini/antigravity-cli`). File-based auth works directly inside headless sandbox containers without an OS keyring or D-Bus daemon.
+  - Every project factory mounts this directory **read-only** (`:ro`) via `sandbox.oauth_mount_path`.
+  - Sandbox containers never get write access to the host auth directory; `factory` automatically copies only lightweight auth/config files (skipping bulky SQLite/log/protobuf files and history subdirectories) into an ephemeral per-step tmpfs.
   - Refresh the login on the host whenever your subscription token expires.
 
 - **Option B — API Keys via Built-in LLM Proxy:**
@@ -123,13 +126,15 @@ This generates:
 - `${DIR}/README.md`
 
 ### Step 2 — Prepare the Project's Devcontainer Sandbox Image
-The sandbox image must contain your project's build/test toolchain **plus** the agent CLI (`codex` or `claude`) and `bash`, `git`, `ca-certificates`.
+The sandbox image must contain your project's build/test toolchain **plus** the agent CLI (`codex`, `claude`, or `agy`) and `bash`, `git`, `ca-certificates`.
 
 1. Edit `${DIR}/.devcontainer/Dockerfile` (or commit `.devcontainer/Dockerfile` into your project repo) to match your project's exact runtime versions and install the CLI you use:
    ```dockerfile
    # Example addition inside .devcontainer/Dockerfile:
    RUN npm install -g @openai/codex
    # (or for Claude Code: RUN npm install -g @anthropic-ai/claude-code)
+   # (or for Antigravity, as user dev: RUN curl -fsSL https://antigravity.google/cli/install.sh | bash)
+   #   and ensure ENV PATH="/home/dev/.local/bin:${PATH}"
    ```
    > **Codex note:** Installing `@openai/codex` via npm installs `codex`, `codex-code-mode-host`, and `codex-exec-server` together in the same `bin/` directory, which `codex-cli` requires to execute workspace commands.
 2. Build the sandbox image on the dev server:

@@ -281,6 +281,84 @@ func TestCLI_DoctorExitsNonZeroOnFailedCheck(t *testing.T) {
 	}
 }
 
+func TestCLI_DoctorChecksAntigravityAuthFromConfig(t *testing.T) {
+	ghMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/acme/agy":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"full_name":   "acme/agy",
+				"permissions": map[string]bool{"pull": true, "push": true},
+			})
+		case "/repos/acme/agy/branches/main/protection":
+			_ = json.NewEncoder(w).Encode(map[string]any{"enforce_admins": map[string]any{"enabled": true}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ghMock.Close()
+
+	authDir := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "factory.yaml")
+	cfgYAML := fmt.Sprintf(`api_version: v1
+project:
+  name: agy-proj
+  repo: acme/agy
+sandbox:
+  oauth_mount_path: %s
+verify:
+  test: "go test ./..."
+  lint: "golangci-lint run"
+crew:
+  planner:
+    harness: antigravity
+    tiers: [{ model: gemini-3.8-flash }]
+  coder:
+    harness: antigravity
+    tiers: [{ model: gemini-4-neon }]
+  reviewer:
+    harness: antigravity
+    tiers: [{ model: gemini-4-neon }]
+`, authDir)
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatalf("write factory.yaml: %v", err)
+	}
+
+	// Missing antigravity-oauth-token must fail doctor with clear antigravity_auth failure.
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{
+		"doctor",
+		"--config", cfgPath,
+		"--bot-token", "bot-good",
+		"--github-api-url", ghMock.URL,
+	}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected exit code 1 when antigravity auth is missing, got %d; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "[FAIL] antigravity_auth:") {
+		t.Fatalf("expected [FAIL] antigravity_auth in output, got:\n%s", stdout.String())
+	}
+
+	// Adding antigravity-oauth-token makes doctor pass.
+	if err := os.WriteFile(filepath.Join(authDir, "antigravity-oauth-token"), []byte("token-bytes"), 0o600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	passCode := runCLI([]string{
+		"doctor",
+		"--config", cfgPath,
+		"--bot-token", "bot-good",
+		"--github-api-url", ghMock.URL,
+	}, &stdout, &stderr)
+	if passCode != 0 {
+		t.Fatalf("expected exit code 0 once antigravity token exists, got %d; stdout=%s stderr=%s", passCode, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "[PASS] antigravity_auth:") {
+		t.Fatalf("expected [PASS] antigravity_auth in output, got:\n%s", stdout.String())
+	}
+}
+
 func TestCLI_WatchPositionalFirstAndDeduplicatesReplayedIDs(t *testing.T) {
 	ev1, _ := json.Marshal(store.Event{
 		ID:        10,

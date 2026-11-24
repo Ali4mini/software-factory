@@ -2,6 +2,8 @@
 
 Stamped project factory for **{{.Repo}}** (default branch: `{{if .DefaultBranch}}{{.DefaultBranch}}{{else}}main{{end}}`).
 
+> **Agent CLI note:** Install your chosen harness CLI inside `.devcontainer/Dockerfile` before building the sandbox image (e.g. `npm install -g @openai/codex`, `npm install -g @anthropic-ai/claude-code`, or for `harness: antigravity`: `curl -fsSL https://antigravity.google/cli/install.sh | bash` and add `/home/dev/.local/bin` to `PATH`).
+
 ## 1. Configure Secrets & Environment
 
 Create a `.env` file alongside `docker-compose.yml` (never commit secrets):

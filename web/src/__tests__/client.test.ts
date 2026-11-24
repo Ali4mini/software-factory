@@ -2,6 +2,7 @@ import { createElement } from "react";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { act, render, renderHook, screen } from "@testing-library/react";
 import App from "../App";
+import { extractStepSummary, runStatusBadgeClasses } from "../utils/format";
 import {
   APIError,
   FactoryAPIClient,
@@ -600,5 +601,23 @@ describe("API Client & SSE Hook", () => {
     expect(hdrs["Authorization"]).toBeUndefined();
     expect(hdrs["content-type"]).toBe("application/custom+json");
     expect(hdrs["Content-Type"]).toBeUndefined();
+  });
+
+  it("renders waiting_quota with amber badge styling and extracts Antigravity quota summary", () => {
+    const classes = runStatusBadgeClasses("waiting_quota");
+    expect(classes).toContain("amber");
+    expect(classes).not.toContain("rose");
+
+    expect(
+      extractStepSummary(
+        JSON.stringify({
+          summary: "waiting: Antigravity quota",
+          quota_waiting: true,
+          quota_harness: "antigravity",
+        })
+      )
+    ).toBe("waiting: Antigravity quota");
+    expect(extractStepSummary("{}")).toBeNull();
+    expect(extractStepSummary("not-json")).toBeNull();
   });
 });

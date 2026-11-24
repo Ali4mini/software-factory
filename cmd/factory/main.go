@@ -27,6 +27,7 @@ import (
 	"github.com/Ali4mini/software-factory/internal/api"
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/harness"
+	"github.com/Ali4mini/software-factory/internal/hermes"
 	"github.com/Ali4mini/software-factory/internal/llmproxy"
 	"github.com/Ali4mini/software-factory/internal/mcpbridge"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
@@ -145,6 +146,12 @@ func runServe(args []string, stderr io.Writer) error {
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
+	}
+
+	if configUsesHarness(cfg, "antigravity") {
+		if chk := hermes.CheckAntigravityAuth(cfg.Sandbox.OAuthMountPath); !chk.Passed {
+			logger.Warn("antigravity preflight check failed", "check", chk.Name, "detail", chk.Detail)
+		}
 	}
 
 	lockPath := filepath.Join(filepath.Dir(*configPath), "factory.lock")

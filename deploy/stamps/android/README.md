@@ -10,7 +10,7 @@ Build the sandbox image locally on the factory host (zero secrets are baked into
 docker build -t factory-{{.ProjectName}}-android-sandbox:latest -f .devcontainer/Dockerfile .
 ```
 
-The image bundles OpenJDK 17, Android SDK `cmdline-tools`, `platform-tools`, `platforms;android-34`, and `build-tools;34.0.0`, with `GRADLE_USER_HOME=/cache/gradle` running as non-root user `dev`.
+The image bundles OpenJDK 17, Android SDK `cmdline-tools`, `platform-tools`, `platforms;android-34`, and `build-tools;34.0.0`, with `GRADLE_USER_HOME=/cache/gradle` running as non-root user `dev`. If using `harness: antigravity`, uncomment the `agy` install step (`curl -fsSL https://antigravity.google/cli/install.sh | bash`) in `.devcontainer/Dockerfile` before building.
 
 ## 2. Configure Secrets & Environment
 

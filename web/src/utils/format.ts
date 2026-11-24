@@ -81,6 +81,7 @@ export function runStatusBadgeClasses(status: string): string {
     case "running":
       return "border-cyan-500/40 bg-cyan-500/10 text-cyan-300";
     case "waiting_human":
+    case "waiting_quota":
       return "border-amber-500/40 bg-amber-500/10 text-amber-300";
     case "merged":
     case "done":
@@ -119,6 +120,22 @@ export function autoMergeStatus(run: Run): {
     label: "Auto-merge eligible",
     classes: "border-cyan-500/30 bg-cyan-500/10 text-cyan-300",
   };
+}
+
+export function extractStepSummary(summaryJson?: string | null): string | null {
+  if (!summaryJson) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(summaryJson);
+    if (parsed && typeof parsed === "object" && typeof parsed.summary === "string") {
+      const trimmed = parsed.summary.trim();
+      return trimmed.length > 0 ? trimmed : null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 export function isTerminalRunStatus(status: string): boolean {

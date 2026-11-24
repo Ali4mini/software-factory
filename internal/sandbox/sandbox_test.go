@@ -430,7 +430,7 @@ func TestDocker_RunInSandbox_EnforcesCapsNoSecretsAndOAuthTmpfsCopy(t *testing.T
 		t.Fatalf("expected sh -c wrapper for OAuth copy, got %v", cmdSlice)
 	}
 	wrapper := cmdSlice[2]
-	if !strings.Contains(wrapper, OAuthReadOnlyMount) || !strings.Contains(wrapper, OAuthWritableDir) || !strings.Contains(wrapper, "HOME="+OAuthHomeDir) {
+	if !strings.Contains(wrapper, OAuthReadOnlyMount) || !strings.Contains(wrapper, OAuthWritableDir) || !strings.Contains(wrapper, "HOME_DIR="+OAuthHomeDir) || !strings.Contains(wrapper, `export HOME="$HOME_DIR"`) {
 		t.Fatalf("OAuth wrapper missing expected copy/HOME setup: %q", wrapper)
 	}
 	if cmdSlice[len(cmdSlice)-3] != "claude" || cmdSlice[len(cmdSlice)-2] != "--print" || cmdSlice[len(cmdSlice)-1] != "hello" {
@@ -1017,4 +1017,3 @@ func TestGit_PrepareWorkspaceReuseAndResetWorkingTree(t *testing.T) {
 		t.Fatalf("branch = %q, want factory/issue-202", branch)
 	}
 }
-
