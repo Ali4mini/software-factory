@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -146,8 +147,12 @@ func TestStampWizard_AvailabilityDetectionAndWarnings(t *testing.T) {
 		homeDir := t.TempDir()
 		oauthDir := t.TempDir()
 
-		// codex: binary + oauth mount auth.json -> available
-		if err := os.WriteFile(filepath.Join(oauthDir, "auth.json"), []byte(`{"token":"x"}`), 0o600); err != nil {
+		// codex: binary + oauth mount .codex/auth.json -> available
+		codexOAuthDir := filepath.Join(oauthDir, ".codex")
+		if err := os.MkdirAll(codexOAuthDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(codexOAuthDir, "auth.json"), []byte(`{"token":"x"}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		// claude-code: binary present, NO login -> unavailable
@@ -450,4 +455,158 @@ func TestStamp_NonInteractiveBackwardsCompatibleAndConflictingFlags(t *testing.T
 	if err == nil || !strings.Contains(err.Error(), "cannot specify both") {
 		t.Fatalf("expected error for conflicting flags, got: %v", err)
 	}
+}
+
+func TestStampWizard_CodexOAuthMountBasenameGating(t *testing.T) {
+	noBin := func(string) (string, error) { return "", errors.New("not found") }
+	noEnv := func(string) string { return "" }
+
+	byName := func(results []HarnessAvailability) map[string]HarnessAvailability {
+		m := make(map[string]HarnessAvailability, len(results))
+		for _, r := range results {
+			m[r.Name] = r
+		}
+		return m
+	}
+
+	t.Run("opencode and pi oauth mounts with auth.json do not mark codex logged in", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			relDir      string
+			wantHarness string
+		}{
+			{name: "opencode config dir", relDir: filepath.Join(".config", "opencode"), wantHarness: "opencode"},
+			{name: "pi agent dir", relDir: filepath.Join(".pi", "agent"), wantHarness: "pi"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				homeDir := t.TempDir()
+				oauthDir := filepath.Join(t.TempDir(), tc.relDir)
+				if err := os.MkdirAll(oauthDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(oauthDir, "auth.json"), []byte(`{"token":"x"}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				got := byName(probeHarnesses(oauthDir, homeDir, noBin, noEnv))
+				if got["codex"].LoginFound {
+					t.Fatalf("expected codex LoginFound=false for oauthDir %s, got true (source=%q)", oauthDir, got["codex"].LoginSource)
+				}
+				if tc.wantHarness == "opencode" && !got["opencode"].LoginFound {
+					t.Fatalf("expected opencode LoginFound=true for oauthDir %s", oauthDir)
+				}
+			})
+		}
+	})
+
+	t.Run("codex oauth mounts with .codex or codex basename mark codex logged in", func(t *testing.T) {
+		for _, base := range []string{".codex", "codex"} {
+			t.Run(base, func(t *testing.T) {
+				homeDir := t.TempDir()
+				oauthDir := filepath.Join(t.TempDir(), base)
+				if err := os.MkdirAll(oauthDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(oauthDir, "auth.json"), []byte(`{"token":"x"}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				got := byName(probeHarnesses(oauthDir, homeDir, noBin, noEnv))
+				if !got["codex"].LoginFound {
+					t.Fatalf("expected codex LoginFound=true for oauthDir %s", oauthDir)
+				}
+			})
+		}
+	})
+}
+
+func TestStampWizard_EOFMidWizardAbortsCleanly(t *testing.T) {
+	prober := func(string) []HarnessAvailability {
+		return []HarnessAvailability{
+			{Name: "claude-code", Binary: "claude", BinaryFound: true, BinaryPath: "/usr/bin/claude", LoginFound: true, LoginSource: "env:ANTHROPIC_API_KEY"},
+			{Name: "codex", Binary: "codex", BinaryFound: false, LoginFound: false},
+			{Name: "opencode", Binary: "opencode", BinaryFound: false, LoginFound: false},
+			{Name: "pi", Binary: "pi", BinaryFound: false, LoginFound: false},
+		}
+	}
+
+	t.Run("EOF mid-wizard after partial answers aborts without creating files", func(t *testing.T) {
+		outDir := filepath.Join(t.TempDir(), "eof-partial")
+		// Provide planner harness and tier1 only, then EOF on tier2.
+		stdin := strings.NewReader("claude-code\nclaude-sonnet-4-6\n")
+		var stdout, stderr bytes.Buffer
+
+		err := runStampWithIO([]string{
+			"--template", "web",
+			"--project", "eof-proj",
+			"--repo", "acme/eof-proj",
+			"--out", outDir,
+			"--interactive",
+		}, stdin, &stdout, &stderr, prober)
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("expected error wrapping io.EOF, got: %v", err)
+		}
+		if _, statErr := os.Stat(outDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected output dir %s not to be created on EOF abort, stat err=%v", outDir, statErr)
+		}
+	})
+
+	t.Run("EOF after invalid harness breaks reprompt loop without writing files", func(t *testing.T) {
+		outDir := filepath.Join(t.TempDir(), "eof-invalid")
+		stdin := strings.NewReader("not-a-harness\n")
+		var stdout, stderr bytes.Buffer
+
+		err := runStampWithIO([]string{
+			"--template", "web",
+			"--project", "eof-proj",
+			"--repo", "acme/eof-proj",
+			"--out", outDir,
+			"--interactive",
+		}, stdin, &stdout, &stderr, prober)
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("expected error wrapping io.EOF, got: %v", err)
+		}
+		if _, statErr := os.Stat(outDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected output dir %s not to be created on EOF abort, stat err=%v", outDir, statErr)
+		}
+	})
+
+	t.Run("EOF on overwrite confirmation preserves existing files", func(t *testing.T) {
+		outDir := t.TempDir()
+		var initOut, initErr bytes.Buffer
+		if err := runStamp([]string{
+			"--template", "web",
+			"--project", "existing-eof",
+			"--repo", "acme/existing-eof",
+			"--out", outDir,
+		}, &initOut, &initErr); err != nil {
+			t.Fatalf("initial stamp failed: %v", err)
+		}
+
+		factoryYAMLPath := filepath.Join(outDir, "factory.yaml")
+		originalBytes, err := os.ReadFile(factoryYAMLPath)
+		if err != nil {
+			t.Fatalf("read initial factory.yaml: %v", err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		err = runStampWithIO([]string{
+			"--template", "web",
+			"--project", "existing-eof",
+			"--repo", "acme/existing-eof",
+			"--out", outDir,
+			"--interactive",
+		}, strings.NewReader(""), &stdout, &stderr, prober)
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("expected error wrapping io.EOF, got: %v", err)
+		}
+
+		afterBytes, err := os.ReadFile(factoryYAMLPath)
+		if err != nil {
+			t.Fatalf("read factory.yaml after EOF: %v", err)
+		}
+		if !bytes.Equal(originalBytes, afterBytes) {
+			t.Fatalf("existing factory.yaml was modified after EOF at overwrite confirmation")
+		}
+	})
 }

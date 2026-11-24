@@ -169,8 +169,11 @@ func detectHarnessLogin(harnessName, oauthDir, homeDir string, getenv func(strin
 		if oauthDir != "" {
 			fileCandidates = append(fileCandidates,
 				filepath.Join(oauthDir, ".codex", "auth.json"),
-				filepath.Join(oauthDir, "auth.json"),
 			)
+			base := filepath.Base(filepath.Clean(oauthDir))
+			if base == ".codex" || base == "codex" {
+				fileCandidates = append(fileCandidates, filepath.Join(oauthDir, "auth.json"))
+			}
 		}
 		if codexHome := strings.TrimSpace(getenv("CODEX_HOME")); codexHome != "" {
 			fileCandidates = append(fileCandidates, filepath.Join(codexHome, "auth.json"))
@@ -445,11 +448,10 @@ func promptLine(reader *bufio.Reader, stdout io.Writer, prompt string) (string, 
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
-	trimmed := strings.TrimSpace(line)
-	if errors.Is(err, io.EOF) && trimmed == "" {
-		return "", nil
+	if errors.Is(err, io.EOF) && line == "" {
+		return "", io.EOF
 	}
-	return trimmed, nil
+	return strings.TrimSpace(line), nil
 }
 
 func applyCrewSelectionsToYAML(rawYAML []byte, sel crewWizardSelections) ([]byte, error) {
