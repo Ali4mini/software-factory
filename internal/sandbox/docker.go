@@ -473,6 +473,14 @@ func (r *Runner) CleanupRun(ctx context.Context, runID string) error {
 // factory's own core, dashboard, and any other infrastructure or sidecar
 // services from the stamped Compose stack — are left untouched regardless of
 // role.
+//
+// RunInSandbox always sets factory.run, so a current sandbox is always
+// eligible for this sweep. A sandbox created by an older build that never
+// received factory.run is also left behind. That is intentional: guessing
+// from a missing role label is what used to delete core and dashboard.
+// Remove those pre-change containers once by hand, for example
+// `docker ps -a --filter label=factory.project=<project>` and delete the
+// stopped ones that are not part of the Compose stack.
 func (r *Runner) SweepOrphans(ctx context.Context, project string) ([]string, error) {
 	if r.docker == nil {
 		return nil, errors.New("docker client is nil")
