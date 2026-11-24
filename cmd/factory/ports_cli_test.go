@@ -172,6 +172,37 @@ func TestStamp_ExplicitPortOverridesAndValidation(t *testing.T) {
 		t.Fatalf("unexpected custom .env values: %+v", envVals)
 	}
 
+	parent := t.TempDir()
+	first := filepath.Join(parent, "one")
+	second := filepath.Join(parent, "two")
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{
+		"stamp", "--template", "web", "--project", "one", "--repo", "acme/one", "--out", first,
+		"--api-port", "18080", "--dashboard-port", "18081",
+	}, &stdout, &stderr); code != 0 {
+		t.Fatalf("first explicit stamp failed (%d): %s", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{
+		"stamp", "--template", "web", "--project", "two", "--repo", "acme/two", "--out", second,
+		"--api-port", "18080", "--dashboard-port", "18081",
+	}, &stdout, &stderr); code == 0 {
+		t.Fatal("expected a second stamp with the same explicit ports to fail")
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{
+		"stamp", "--template", "web", "--project", "two", "--repo", "acme/two", "--out", second,
+		"--api-port", "18080", "--dashboard-port", "18081", "--allow-port-conflict",
+	}, &stdout, &stderr); code != 0 {
+		t.Fatalf("expected --allow-port-conflict to permit the collision (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "sibling .env scan only sees directories next to") {
+		t.Fatalf("stamp output should describe the sibling .env limit, got %s", stdout.String())
+	}
+
 	// Reject colliding explicit ports.
 	stdout.Reset()
 	stderr.Reset()
@@ -341,9 +372,11 @@ func TestPreflightServePort(t *testing.T) {
 		}
 	})
 
-	t.Run("inside_container_vpn_ip_does_not_crash_when_docker_inspection_fails", func(t *testing.T) {
+	t.Run("inside_container_fails_closed_when_docker_inspection_fails", func(t *testing.T) {
+		listenCalled := false
 		prober := &ports.Prober{
 			ListenCheck: func(host string, _ int) error {
+				listenCalled = true
 				if host == "10.10.0.5" {
 					return errors.New("bind: cannot assign requested address")
 				}
@@ -351,8 +384,15 @@ func TestPreflightServePort(t *testing.T) {
 			},
 			Docker: &stubDockerLister{err: errors.New("docker daemon unavailable")},
 		}
-		if err := preflightServePort(context.Background(), prober, ":8080", "10.10.0.5:8082", "alpha"); err != nil {
-			t.Fatalf("expected container mode to skip host VPN IP listen probe when Docker fails, got: %v", err)
+		err := preflightServePort(context.Background(), prober, ":8080", "10.10.0.5:8082", "alpha")
+		if err == nil || !errors.Is(err, ports.ErrPortConflict) {
+			t.Fatalf("expected fail-closed port conflict when Docker cannot be listed, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "docker daemon unavailable") {
+			t.Fatalf("expected docker inspection failure, got %v", err)
+		}
+		if listenCalled {
+			t.Fatalf("docker failure must not fall back to a listen probe")
 		}
 	})
 }

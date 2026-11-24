@@ -136,6 +136,25 @@ func TestDoctor_HostPortChecks(t *testing.T) {
 		}
 	})
 
+	t.Run("inside_container_uses_docker_only_check", func(t *testing.T) {
+		inside := true
+		prober := &ports.Prober{
+			ListenCheck: func(_ string, _ int) error { return errors.New("cannot assign requested address") },
+			Docker:      &stubPortDocker{},
+		}
+		report := RunDoctor(context.Background(), DoctorInput{
+			PortsOnly:       true,
+			InsideContainer: &inside,
+			ProjectName:     "alpha",
+			CoreBindAddr:    "10.8.0.1:8080",
+			DashboardAddr:   "10.8.0.1:8081",
+			PortProber:      prober,
+		})
+		if !report.OK {
+			t.Fatalf("inside a container, a listen failure must not fail doctor when Docker shows the port free: %+v", report)
+		}
+	})
+
 	t.Run("identical_core_and_dashboard_ports_fail", func(t *testing.T) {
 		prober := &ports.Prober{
 			ListenCheck: func(_ string, _ int) error { return nil },

@@ -22,12 +22,12 @@ import (
 )
 
 type fakeControlPlaneScheduler struct {
-	mu          sync.Mutex
-	enqueued    []string
-	paused      bool
-	cancelled   []struct{ runID, actorID string }
-	enqueueErr  error
-	cancelErr   error
+	mu         sync.Mutex
+	enqueued   []string
+	paused     bool
+	cancelled  []struct{ runID, actorID string }
+	enqueueErr error
+	cancelErr  error
 }
 
 func (f *fakeControlPlaneScheduler) Enqueue(_ context.Context, runID string) error {
@@ -1021,19 +1021,29 @@ func TestControlPlane_ConfigExposesRuntimePorts(t *testing.T) {
 		t.Fatalf("unexpected ResolveRuntimePorts output: %+v", resolved)
 	}
 
-	// Customizing only FACTORY_HOST_BIND_ADDR must take precedence over a stale FACTORY_CORE_PORT.
-	hostBindWins := ResolveRuntimePorts(func(key string) string {
+	// FACTORY_CORE_PORT is the published host port. The host IP still comes from
+	// FACTORY_HOST_BIND_ADDR, but a later edit of FACTORY_CORE_PORT moves the port.
+	corePortWins := ResolveRuntimePorts(func(key string) string {
 		switch key {
 		case "FACTORY_HOST_BIND_ADDR":
 			return "127.0.0.1:8084"
 		case "FACTORY_CORE_PORT":
-			return "8080"
+			return "9090"
 		default:
 			return ""
 		}
 	}, ":8080")
-	if hostBindWins.BindAddr != "127.0.0.1:8084" || hostBindWins.CorePort != 8084 {
-		t.Fatalf("expected FACTORY_HOST_BIND_ADDR port 8084 to take precedence over FACTORY_CORE_PORT, got %+v", hostBindWins)
+	if corePortWins.BindAddr != "127.0.0.1:9090" || corePortWins.CorePort != 9090 {
+		t.Fatalf("expected FACTORY_CORE_PORT 9090 on the HOST_BIND host, got %+v", corePortWins)
+	}
+	hostBindOnly := ResolveRuntimePorts(func(key string) string {
+		if key == "FACTORY_HOST_BIND_ADDR" {
+			return "127.0.0.1:8084"
+		}
+		return ""
+	}, ":8080")
+	if hostBindOnly.BindAddr != "127.0.0.1:8084" || hostBindOnly.CorePort != 8084 {
+		t.Fatalf("expected FACTORY_HOST_BIND_ADDR alone to supply 8084, got %+v", hostBindOnly)
 	}
 
 	// When no bind address is provided, FACTORY_CORE_PORT acts as fallback.

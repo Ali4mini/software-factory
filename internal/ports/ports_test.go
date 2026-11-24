@@ -37,6 +37,35 @@ func TestAllocatePair_DefaultsWhenFree(t *testing.T) {
 	}
 }
 
+func TestAllocatePair_KeepsPortsOwnedBySameProject(t *testing.T) {
+	p := &Prober{
+		ListenCheck: func(_ string, _ int) error { return errors.New("address already in use") },
+		Docker: &fakeContainerLister{
+			containers: []container.Summary{
+				{
+					ID:     "core",
+					Names:  []string{"/factory-alpha-core"},
+					Labels: map[string]string{"factory.project": "alpha", "factory.role": "core"},
+					Ports:  []container.Port{{IP: "127.0.0.1", PublicPort: 8080, PrivatePort: 8080, Type: "tcp"}},
+				},
+				{
+					ID:     "dash",
+					Names:  []string{"/factory-alpha-dashboard"},
+					Labels: map[string]string{"factory.project": "alpha", "factory.role": "dashboard"},
+					Ports:  []container.Port{{IP: "127.0.0.1", PublicPort: 8081, PrivatePort: 80, Type: "tcp"}},
+				},
+			},
+		},
+	}
+	core, dash, err := p.AllocatePairExcluding(context.Background(), DefaultHost, DefaultCorePort, DefaultDashboardPort, nil, "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if core != 8080 || dash != 8081 {
+		t.Fatalf("re-stamp moved off the project's own ports: %d/%d", core, dash)
+	}
+}
+
 func TestAllocatePair_SkipsBusyPortsAndStaysDistinct(t *testing.T) {
 	t.Run("both_defaults_busy_picks_8082_8083", func(t *testing.T) {
 		busy := map[int]bool{8080: true, 8081: true}
@@ -216,7 +245,7 @@ func TestCheckPortAvailable(t *testing.T) {
 		}
 	})
 
-	t.Run("docker_only_check_skips_listen_on_docker_error", func(t *testing.T) {
+	t.Run("docker_only_check_fails_closed_on_docker_error", func(t *testing.T) {
 		listenCalled := false
 		p := &Prober{
 			ListenCheck: func(_ string, _ int) error {
@@ -226,8 +255,8 @@ func TestCheckPortAvailable(t *testing.T) {
 			Docker: &fakeContainerLister{err: errors.New("docker socket unreachable")},
 		}
 		res := p.CheckDockerPortAvailable(context.Background(), "10.99.0.1", 8080, "alpha")
-		if !res.Available {
-			t.Fatalf("expected CheckDockerPortAvailable to pass when Docker is unreachable, got %+v", res)
+		if res.Available {
+			t.Fatalf("expected CheckDockerPortAvailable to fail closed when Docker is unreachable, got %+v", res)
 		}
 		if listenCalled {
 			t.Fatalf("CheckDockerPortAvailable must not fall back to container-namespace net.Listen")

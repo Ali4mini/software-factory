@@ -46,6 +46,9 @@ type DoctorInput struct {
 	CoreBindAddr  string
 	DashboardAddr string
 	PortProber    *ports.Prober
+	// InsideContainer forces the Docker-only port check used when doctor runs
+	// in the core container. Nil detects /.dockerenv or FACTORY_HOST_BIND_ADDR.
+	InsideContainer *bool
 }
 
 // DoctorCheck records the outcome of a single mechanical verification check.
@@ -141,7 +144,7 @@ func checkHostPorts(ctx context.Context, in DoctorInput) []DoctorCheck {
 			Detail: fmt.Sprintf("invalid core bind address %q: %v", in.CoreBindAddr, coreErr),
 		})
 	} else {
-		res := prober.CheckPortAvailable(ctx, coreHost, corePort, in.ProjectName)
+		res := doctorPortCheck(ctx, prober, in, coreHost, corePort)
 		checks = append(checks, DoctorCheck{
 			Name:   "host_port_core",
 			Passed: res.Available,
@@ -163,7 +166,7 @@ func checkHostPorts(ctx context.Context, in DoctorInput) []DoctorCheck {
 			Detail: fmt.Sprintf("dashboard port %d conflicts with core API port %d", dashPort, corePort),
 		})
 	} else {
-		res := prober.CheckPortAvailable(ctx, dashHost, dashPort, in.ProjectName)
+		res := doctorPortCheck(ctx, prober, in, dashHost, dashPort)
 		checks = append(checks, DoctorCheck{
 			Name:   "host_port_dashboard",
 			Passed: res.Available,
@@ -172,6 +175,23 @@ func checkHostPorts(ctx context.Context, in DoctorInput) []DoctorCheck {
 	}
 
 	return checks
+}
+
+func doctorPortCheck(ctx context.Context, prober *ports.Prober, in DoctorInput, host string, port int) ports.PortCheckResult {
+	if doctorInsideContainer(in) {
+		return prober.CheckDockerPortAvailable(ctx, host, port, in.ProjectName)
+	}
+	return prober.CheckPortAvailable(ctx, host, port, in.ProjectName)
+}
+
+func doctorInsideContainer(in DoctorInput) bool {
+	if in.InsideContainer != nil {
+		return *in.InsideContainer
+	}
+	if _, err := os.Stat("/.dockerenv"); err == nil {
+		return true
+	}
+	return strings.TrimSpace(os.Getenv("FACTORY_HOST_BIND_ADDR")) != ""
 }
 
 func finalizeReport(checks []DoctorCheck) DoctorReport {

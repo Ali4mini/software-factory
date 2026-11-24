@@ -152,21 +152,26 @@ func (p *Prober) FindDockerOwners(ctx context.Context) (map[int][]PortOwner, err
 
 // FindFreePort scans upward from startPort on host and returns the first free TCP port
 // not present in exclude and not published by a running Docker container.
-func (p *Prober) FindFreePort(ctx context.Context, host string, startPort int, exclude map[int]bool) (int, error) {
+func (p *Prober) FindFreePort(ctx context.Context, host string, startPort int, exclude map[int]bool, ownProject string) (int, error) {
 	host = normalizeHost(host)
 	if startPort < 1 || startPort > MaxPort {
 		return 0, fmt.Errorf("invalid starting port %d (must be 1..%d)", startPort, MaxPort)
 	}
 	dockerOwners, _ := p.FindDockerOwners(ctx)
-	return p.findFreePortWithOwners(host, startPort, exclude, dockerOwners)
+	return p.findFreePortWithOwners(host, startPort, exclude, dockerOwners, ownProject)
 }
 
-func (p *Prober) findFreePortWithOwners(host string, startPort int, exclude map[int]bool, dockerOwners map[int][]PortOwner) (int, error) {
+func (p *Prober) findFreePortWithOwners(host string, startPort int, exclude map[int]bool, dockerOwners map[int][]PortOwner, ownProject string) (int, error) {
 	for port := startPort; port <= MaxPort; port++ {
 		if exclude[port] {
 			continue
 		}
-		if len(matchingOwners(dockerOwners[port], host)) > 0 {
+		// A port published by this project's own containers is still ours.
+		// Re-stamp must keep it instead of treating the running stack as a stranger.
+		if res, decided := p.evaluateDockerOwners(host, port, ownProject, dockerOwners); decided {
+			if res.OwnedBySelf {
+				return port, nil
+			}
 			continue
 		}
 		if err := p.listenCheck(host, port); err == nil {
@@ -179,12 +184,13 @@ func (p *Prober) findFreePortWithOwners(host string, startPort int, exclude map[
 // AllocatePair scans upward from startCore and startDashboard to pick two distinct free
 // host TCP ports on host. Defaults are 8080 and 8081 when start ports are <= 0.
 func (p *Prober) AllocatePair(ctx context.Context, host string, startCore, startDashboard int) (int, int, error) {
-	return p.AllocatePairExcluding(ctx, host, startCore, startDashboard, nil)
+	return p.AllocatePairExcluding(ctx, host, startCore, startDashboard, nil, "")
 }
 
 // AllocatePairExcluding behaves like AllocatePair while also treating ports in reserved
 // (for example, ports already written to sibling stamped .env files) as unavailable.
-func (p *Prober) AllocatePairExcluding(ctx context.Context, host string, startCore, startDashboard int, reserved map[int]bool) (int, int, error) {
+// Ports already published by ownProject's containers are kept, matching evaluateDockerOwners.
+func (p *Prober) AllocatePairExcluding(ctx context.Context, host string, startCore, startDashboard int, reserved map[int]bool, ownProject string) (int, int, error) {
 	host = normalizeHost(host)
 	if startCore <= 0 {
 		startCore = DefaultCorePort
@@ -201,7 +207,7 @@ func (p *Prober) AllocatePairExcluding(ctx context.Context, host string, startCo
 
 	dockerOwners, _ := p.FindDockerOwners(ctx)
 
-	corePort, err := p.findFreePortWithOwners(host, startCore, reserved, dockerOwners)
+	corePort, err := p.findFreePortWithOwners(host, startCore, reserved, dockerOwners, ownProject)
 	if err != nil {
 		return 0, 0, fmt.Errorf("allocate core API port: %w", err)
 	}
@@ -214,7 +220,7 @@ func (p *Prober) AllocatePairExcluding(ctx context.Context, host string, startCo
 	}
 	dashExclude[corePort] = true
 
-	dashPort, err := p.findFreePortWithOwners(host, startDashboard, dashExclude, dockerOwners)
+	dashPort, err := p.findFreePortWithOwners(host, startDashboard, dashExclude, dockerOwners, ownProject)
 	if err != nil {
 		return 0, 0, fmt.Errorf("allocate dashboard port: %w", err)
 	}
@@ -281,8 +287,8 @@ func (p *Prober) CheckDockerPortAvailable(ctx context.Context, host string, port
 		return PortCheckResult{
 			Host:      host,
 			Port:      port,
-			Available: true,
-			Detail:    fmt.Sprintf("docker port inspection unavailable; skipping host port check for %s", addr),
+			Available: false,
+			Detail:    fmt.Sprintf("docker port inspection unavailable; refusing to skip the host port check for %s", addr),
 		}
 	}
 
@@ -291,8 +297,8 @@ func (p *Prober) CheckDockerPortAvailable(ctx context.Context, host string, port
 		return PortCheckResult{
 			Host:      host,
 			Port:      port,
-			Available: true,
-			Detail:    fmt.Sprintf("docker port inspection unavailable (%v); skipping host port check for %s", err, addr),
+			Available: false,
+			Detail:    fmt.Sprintf("docker port inspection failed (%v); refusing to skip the host port check for %s", err, addr),
 		}
 	}
 
