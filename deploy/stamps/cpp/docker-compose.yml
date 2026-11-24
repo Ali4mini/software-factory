@@ -1,3 +1,5 @@
+{{- $corePort := 8080 }}
+{{- if .CorePort }}{{- $corePort = .CorePort }}{{- end }}
 name: factory-{{.ProjectName}}
 
 services:
@@ -13,8 +15,10 @@ services:
       - /data
       - --plugins-dir
       - /usr/local/bin
+    # Host port moves (FACTORY_BIND_ADDR, or FACTORY_CORE_PORT when that is unset).
+    # The process inside the container always listens on 8080.
     ports:
-      - "${FACTORY_BIND_ADDR:-127.0.0.1:8080}:8080"
+      - "${FACTORY_BIND_ADDR:-127.0.0.1:${FACTORY_CORE_PORT:-{{$corePort}}}}:8080"
     volumes:
       - ./factory.yaml:/etc/factory/factory.yaml:ro
       - ./state:/data
