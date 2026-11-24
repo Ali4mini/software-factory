@@ -1604,12 +1604,17 @@ func (e *Engine) runAgentStep(
 	}
 
 	cfg := e.currentConfig()
-	containerWorkDir := strings.TrimSpace(cfg.Sandbox.WorkDir)
-	if containerWorkDir == "" {
-		containerWorkDir = "/workspace"
+	isHostBackend := strings.EqualFold(strings.TrimSpace(cfg.Sandbox.Backend), "host")
+	execWorkDir := strings.TrimSpace(cfg.Sandbox.WorkDir)
+	if execWorkDir == "" {
+		execWorkDir = "/workspace"
 	}
 	promptName := fmt.Sprintf(".factory-prompt-%s.txt", step.ID)
-	containerPromptPath := path.Join(containerWorkDir, promptName)
+	execPromptPath := path.Join(execWorkDir, promptName)
+	if isHostBackend {
+		execWorkDir = workspaceDir
+		execPromptPath = filepath.Join(workspaceDir, promptName)
+	}
 
 	// Write prompt file into workspace if workspaceDir exists on host, and clean it up
 	// immediately after sandbox execution so it never pollutes git diff.
@@ -1620,18 +1625,22 @@ func (e *Engine) runAgentStep(
 		}
 	}
 
-	containerMCPConfigPath := ""
+	execMCPConfigPath := ""
 	if strings.TrimSpace(rt.mcpConfigPath) != "" {
-		containerMCPConfigPath = sandbox.ContainerMCPConfigPath
+		if isHostBackend {
+			execMCPConfigPath = rt.mcpConfigPath
+		} else {
+			execMCPConfigPath = sandbox.ContainerMCPConfigPath
+		}
 	}
 
 	inv := harness.Invocation{
-		PromptFile:      containerPromptPath,
+		PromptFile:      execPromptPath,
 		Model:           params.Model,
 		ReasoningEffort: reasoningEffort,
 		HarnessArgs:     harnessArgs,
-		WorkDir:         containerWorkDir,
-		MCPConfigPath:   containerMCPConfigPath,
+		WorkDir:         execWorkDir,
+		MCPConfigPath:   execMCPConfigPath,
 		ProxyBaseURL:    rt.llmProxyURL,
 		Env:             harness.WithProcessCursorAPIKey(nil),
 	}
@@ -1659,7 +1668,7 @@ func (e *Engine) runAgentStep(
 		Project:          cfg.Project.Name,
 		WorkspaceDir:     workspaceDir,
 		Command:          cmd,
-		WorkDir:          containerWorkDir,
+		WorkDir:          execWorkDir,
 		ExtraEnv:         extraEnv,
 		DisableSigning:   params.Step != "build",
 		ToolBridgeSocket: rt.toolBridgeSocket,

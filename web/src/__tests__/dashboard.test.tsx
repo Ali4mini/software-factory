@@ -1192,7 +1192,7 @@ describe("Phase 4 Control-Plane Dashboard Pages", () => {
   });
 
   it("CapacityPage displays two-tier concurrency, verify queue, and waiting-on-model vs waiting-for-slot", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
       const url = typeof input === "string" ? input : input.toString();
       if (url === "/api/v1/capacity") {
         return Promise.resolve(
@@ -1266,7 +1266,9 @@ describe("Phase 4 Control-Plane Dashboard Pages", () => {
       return Promise.resolve(new Response("{}", { status: 404 }));
     });
 
-    render(<CapacityPage principal={OPERATOR_PRINCIPAL} />);
+    const { rerender } = render(
+      <CapacityPage principal={OPERATOR_PRINCIPAL} refreshTrigger={0} pollIntervalMs={0} />
+    );
 
     const lightCard = await screen.findByTestId("light-tier-card");
     expect(within(lightCard).getByText("10 / 12")).toBeInTheDocument();
@@ -1275,6 +1277,9 @@ describe("Phase 4 Control-Plane Dashboard Pages", () => {
     expect(within(heavyCard).getByText("2 / 2")).toBeInTheDocument();
     expect(within(heavyCard).getByText(/3 queued/i)).toBeInTheDocument();
     expect(within(heavyCard).getByText(/run-1, run-2/)).toBeInTheDocument();
+    expect(screen.getByTestId("verify-queued-run-ids")).toHaveTextContent(
+      "queued: run-3, run-4, run-5"
+    );
 
     expect(screen.getByTestId("waiting-slot-count")).toHaveTextContent("4");
     expect(screen.getByTestId("waiting-model-count")).toHaveTextContent("2");
@@ -1283,5 +1288,12 @@ describe("Phase 4 Control-Plane Dashboard Pages", () => {
 
     expect(screen.getByTestId("knob-card-concurrency")).toBeInTheDocument();
     expect(screen.getByTestId("knob-card-verify_concurrency")).toBeInTheDocument();
+
+    const capacityCallsBefore = fetchSpy.mock.calls.filter(([u]) => u === "/api/v1/capacity").length;
+    rerender(<CapacityPage principal={OPERATOR_PRINCIPAL} refreshTrigger={1} pollIntervalMs={0} />);
+    await waitFor(() => {
+      const capacityCallsAfter = fetchSpy.mock.calls.filter(([u]) => u === "/api/v1/capacity").length;
+      expect(capacityCallsAfter).toBeGreaterThan(capacityCallsBefore);
+    });
   });
 });

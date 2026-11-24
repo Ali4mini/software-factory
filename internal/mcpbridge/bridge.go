@@ -90,6 +90,7 @@ type Bridge struct {
 	baseDir                 string
 	containerSocketPath     string
 	containerToolBinaryPath string
+	hostMode                bool
 }
 
 // NewBridge creates a Bridge backed by host.
@@ -125,6 +126,18 @@ func (b *Bridge) WithContainerSocketPath(path string) *Bridge {
 // WithContainerToolBinaryPath overrides the container-side factory-tool path written into generated MCP configs.
 func (b *Bridge) WithContainerToolBinaryPath(path string) *Bridge {
 	if trimmed := strings.TrimSpace(path); trimmed != "" {
+		b.containerToolBinaryPath = trimmed
+	}
+	return b
+}
+
+// WithHostMode configures the bridge for sandbox.backend="host": generated MCP
+// configs reference the actual host toolBinaryPath and the actual per-run Unix
+// socket path rather than container mount paths (/usr/local/bin/factory-tool,
+// /run/factory/tool.sock).
+func (b *Bridge) WithHostMode(toolBinaryPath string) *Bridge {
+	b.hostMode = true
+	if trimmed := strings.TrimSpace(toolBinaryPath); trimmed != "" {
 		b.containerToolBinaryPath = trimmed
 	}
 	return b
@@ -215,12 +228,17 @@ func (b *Bridge) StartForRun(ctx context.Context, runID string, toolPlugins []st
 		return RunBridgeHandle{}, fmt.Errorf("mcpbridge: chmod run dir: %w", err)
 	}
 
+	socketPath := filepath.Join(runDir, "tool.sock")
+	mcpSocketPath := b.containerSocketPath
+	if b.hostMode {
+		mcpSocketPath = socketPath
+	}
+
 	mcpConfigPath := filepath.Join(runDir, "mcp.json")
-	if err := writeMCPConfig(mcpConfigPath, b.containerToolBinaryPath, b.containerSocketPath, normalizedPlugins); err != nil {
+	if err := writeMCPConfig(mcpConfigPath, b.containerToolBinaryPath, mcpSocketPath, normalizedPlugins); err != nil {
 		return RunBridgeHandle{}, err
 	}
 
-	socketPath := filepath.Join(runDir, "tool.sock")
 	listener, err := net.Listen("unix", socketPath)
 	if err != nil {
 		return RunBridgeHandle{}, fmt.Errorf("mcpbridge: listen unix %s: %w", socketPath, err)

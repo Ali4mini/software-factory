@@ -1667,24 +1667,29 @@ func (c *pluginRetroClassifier) Classify(ctx context.Context, req ClassifyReques
 		return nil, fmt.Errorf("resolve retro harness %q: %w", harnessName, err)
 	}
 
-	containerWorkDir := strings.TrimSpace(cfg.Sandbox.WorkDir)
-	if containerWorkDir == "" {
-		containerWorkDir = "/workspace"
+	isHostBackend := strings.EqualFold(strings.TrimSpace(cfg.Sandbox.Backend), "host")
+	execWorkDir := strings.TrimSpace(cfg.Sandbox.WorkDir)
+	if execWorkDir == "" {
+		execWorkDir = "/workspace"
 	}
 	promptName := fmt.Sprintf(".factory-retro-prompt-%s.txt", req.RunID)
-	containerPromptPath := path.Join(containerWorkDir, promptName)
+	execPromptPath := path.Join(execWorkDir, promptName)
 	hostPromptPath := filepath.Join(wsDir, promptName)
+	if isHostBackend {
+		execWorkDir = wsDir
+		execPromptPath = hostPromptPath
+	}
 	if err := os.WriteFile(hostPromptPath, []byte(prepRes.Prompt), 0o600); err != nil {
 		return nil, fmt.Errorf("write retro prompt file: %w", err)
 	}
 	defer func() { _ = os.Remove(hostPromptPath) }()
 
 	inv := harness.Invocation{
-		PromptFile:      containerPromptPath,
+		PromptFile:      execPromptPath,
 		Model:           model,
 		ReasoningEffort: strings.TrimSpace(cfg.Retro.ReasoningEffort),
 		HarnessArgs:     harness.CompactArgs(cfg.Retro.HarnessArgs),
-		WorkDir:         containerWorkDir,
+		WorkDir:         execWorkDir,
 		Env:             harness.WithProcessCursorAPIKey(nil),
 	}
 	var (
@@ -1711,7 +1716,7 @@ func (c *pluginRetroClassifier) Classify(ctx context.Context, req ClassifyReques
 		Project:        cfg.Project.Name,
 		WorkspaceDir:   wsDir,
 		Command:        cmd,
-		WorkDir:        containerWorkDir,
+		WorkDir:        execWorkDir,
 		ExtraEnv:       extraEnv,
 		DisableSigning: true,
 	})

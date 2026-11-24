@@ -314,17 +314,17 @@ func runServe(args []string, stderr io.Writer) error {
 			WithGitSigning(cfg.Git.Signing)
 	}
 
-	initialConcurrency := cfg.Concurrency.AgentSlots
-	if initialConcurrency < 1 {
-		initialConcurrency = 1
-	}
-	if concurrencyExplicit {
-		initialConcurrency = *concurrency
+	initialConcurrency, err := resolveInitialConcurrency(cfg, *concurrency, concurrencyExplicit)
+	if err != nil {
+		return err
 	}
 	verifyGate := statemachine.NewVerifyGate(cfg.Concurrency.VerifySlots)
 
 	bridge := mcpbridge.NewBridge(host).WithBaseDir(bridgesDir)
 	toolBinaryPath := resolveToolBinaryPath(*pluginsDir, os.Getenv("FACTORY_TOOL_BINARY"))
+	if sandboxBackend == "host" {
+		bridge.WithHostMode(toolBinaryPath)
+	}
 
 	llmProxy, llmProxyURL, llmProxyLoop, err := setupLLMProxy(os.Getenv, logger)
 	if err != nil {
@@ -378,9 +378,11 @@ func runServe(args []string, stderr io.Writer) error {
 	if err := scheduler.RecoverOnStartup(recoverCtx); err != nil {
 		logger.Warn("startup recovery encountered errors", "error", err)
 	}
-	if knob, kErr := st.GetKnob(recoverCtx, api.KnobConcurrency); kErr == nil {
-		if n, vErr := knobReg.ValidateKnob(api.KnobConcurrency, json.Number(strings.TrimSpace(knob.Value))); vErr == nil {
-			scheduler.SetConcurrency(n)
+	if !concurrencyExplicit {
+		if knob, kErr := st.GetKnob(recoverCtx, api.KnobConcurrency); kErr == nil {
+			if n, vErr := knobReg.ValidateKnob(api.KnobConcurrency, json.Number(strings.TrimSpace(knob.Value))); vErr == nil {
+				scheduler.SetConcurrency(n)
+			}
 		}
 	}
 	if knob, kErr := st.GetKnob(recoverCtx, api.KnobVerifyConcurrency); kErr == nil {
@@ -543,6 +545,32 @@ func isEphemeralBindAddr(raw string) bool {
 		return strings.TrimSpace(portStr) == "0"
 	}
 	return trimmed == "0"
+}
+
+func resolveInitialConcurrency(cfg *config.Config, cliConcurrency int, cliExplicit bool) (int, error) {
+	maxSlots := 32
+	agentDefault := 1
+	if cfg != nil {
+		if cfg.Concurrency.MaxSlots > 0 {
+			maxSlots = cfg.Concurrency.MaxSlots
+		}
+		if cfg.Concurrency.AgentSlots > 0 {
+			agentDefault = cfg.Concurrency.AgentSlots
+		}
+	}
+	if cliExplicit {
+		if cliConcurrency < 1 || cliConcurrency > maxSlots {
+			return 0, fmt.Errorf("--concurrency must be between 1 and %d, got %d", maxSlots, cliConcurrency)
+		}
+		return cliConcurrency, nil
+	}
+	if agentDefault < 1 {
+		agentDefault = 1
+	}
+	if agentDefault > maxSlots {
+		agentDefault = maxSlots
+	}
+	return agentDefault, nil
 }
 
 func registerLockedPlugins(

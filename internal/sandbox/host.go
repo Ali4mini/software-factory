@@ -28,15 +28,12 @@ var safeHostEnvAllowlist = []string{
 	"TERM",
 	"TMPDIR",
 	"USER",
-	"HOME",
 	"GOPATH",
 	"GOMODCACHE",
 	"GOCACHE",
 	"CARGO_HOME",
 	"RUSTUP_HOME",
 	"NPM_CONFIG_CACHE",
-	"XDG_CACHE_HOME",
-	"XDG_CONFIG_HOME",
 }
 
 // HostRunner executes agent and verify commands directly on the host inside each
@@ -147,13 +144,29 @@ func (h *HostRunner) RunInSandbox(ctx context.Context, req ExecRequest) (res Exe
 
 	env := sanitizeEnv(combinedReqEnv, req.ExtraEnv, false, proxyEnabled)
 
-	if oauthEnabled {
-		tmpHome, tmpErr := prepareEphemeralHostOAuthHome(oauthPath)
-		if tmpErr != nil {
-			return res, fmt.Errorf("prepare ephemeral host oauth home: %w", tmpErr)
+	// Always isolate HOME and XDG_* into a fresh per-step ephemeral directory so
+	// host credentials/configs are never read or mutated by verify or agent steps.
+	tmpHome, tmpErr := os.MkdirTemp("", "factory-host-home-*")
+	if tmpErr != nil {
+		return res, fmt.Errorf("create ephemeral host home: %w", tmpErr)
+	}
+	defer func() { _ = os.RemoveAll(tmpHome) }()
+
+	xdgConfig := filepath.Join(tmpHome, ".config")
+	xdgCache := filepath.Join(tmpHome, ".cache")
+	for _, dir := range []string{xdgConfig, xdgCache} {
+		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+			return res, fmt.Errorf("create ephemeral xdg dir %s: %w", dir, mkErr)
 		}
-		defer func() { _ = os.RemoveAll(tmpHome) }()
-		env = setOrReplaceEnv(env, "HOME", tmpHome)
+	}
+	env = setOrReplaceEnv(env, "HOME", tmpHome)
+	env = setOrReplaceEnv(env, "XDG_CONFIG_HOME", xdgConfig)
+	env = setOrReplaceEnv(env, "XDG_CACHE_HOME", xdgCache)
+
+	if oauthEnabled {
+		if popErr := populateEphemeralHostOAuthHome(tmpHome, oauthPath); popErr != nil {
+			return res, fmt.Errorf("prepare ephemeral host oauth home: %w", popErr)
+		}
 		env = setOrReplaceEnv(env, "CODEX_HOME", filepath.Join(tmpHome, ".codex"))
 		env = setOrReplaceEnv(env, "CLAUDE_CONFIG_DIR", filepath.Join(tmpHome, ".claude"))
 	}
@@ -312,15 +325,10 @@ func setOrReplaceEnv(env []string, key, value string) []string {
 	return append(env, prefix+value)
 }
 
-func prepareEphemeralHostOAuthHome(oauthPath string) (string, error) {
-	tmpHome, err := os.MkdirTemp("", "factory-host-home-*")
-	if err != nil {
-		return "", err
-	}
+func populateEphemeralHostOAuthHome(tmpHome, oauthPath string) error {
 	for _, sub := range []string{".codex", ".claude", ".cursor", filepath.Join(".gemini", "antigravity-cli")} {
 		if err := os.MkdirAll(filepath.Join(tmpHome, sub), 0o700); err != nil {
-			_ = os.RemoveAll(tmpHome)
-			return "", err
+			return err
 		}
 	}
 
@@ -346,7 +354,54 @@ func prepareEphemeralHostOAuthHome(oauthPath string) (string, error) {
 	copyIfDir("antigravity-cli", filepath.Join(".gemini", "antigravity-cli"))
 	copyIfDir(filepath.Join(".config", "cursor"), ".cursor")
 
-	return tmpHome, nil
+	// Also route known root-level credential files matching Docker's wrapCommandWithOAuthCopy.
+	rootEntries, err := os.ReadDir(oauthPath)
+	if err == nil {
+		hasCodexConfig := fileExists(filepath.Join(oauthPath, "config.toml"))
+		hasCursorMarker := fileExists(filepath.Join(oauthPath, "cli-config.json")) ||
+			fileExists(filepath.Join(oauthPath, "argv.json")) ||
+			dirExists(filepath.Join(oauthPath, ".config", "cursor"))
+
+		for _, entry := range rootEntries {
+			if entry.IsDir() || shouldSkipOAuthFile(entry.Name()) {
+				continue
+			}
+			name := entry.Name()
+			src := filepath.Join(oauthPath, name)
+			switch name {
+			case "antigravity-oauth-token", "jetski_state.pbtxt":
+				_ = copySmallFile(src, filepath.Join(tmpHome, ".gemini", "antigravity-cli", name))
+			case ".credentials.json", ".claude.json", "settings.json":
+				_ = copySmallFile(src, filepath.Join(tmpHome, ".claude", name))
+			case "config.toml":
+				_ = copySmallFile(src, filepath.Join(tmpHome, ".codex", name))
+			case "cli-config.json", "argv.json", "ide_state.json":
+				_ = copySmallFile(src, filepath.Join(tmpHome, ".cursor", name))
+			case "auth.json":
+				switch {
+				case hasCodexConfig:
+					_ = copySmallFile(src, filepath.Join(tmpHome, ".codex", name))
+				case hasCursorMarker:
+					_ = copySmallFile(src, filepath.Join(tmpHome, ".cursor", name))
+				default:
+					_ = copySmallFile(src, filepath.Join(tmpHome, ".codex", name))
+					_ = copySmallFile(src, filepath.Join(tmpHome, ".cursor", name))
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+func fileExists(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir()
+}
+
+func dirExists(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && info.IsDir()
 }
 
 func shouldSkipOAuthFile(name string) bool {

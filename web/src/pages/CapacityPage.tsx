@@ -26,11 +26,17 @@ import { formatTimestamp } from "../utils/format";
 
 export interface CapacityPageProps {
   principal?: Principal | null;
+  refreshTrigger?: number;
+  pollIntervalMs?: number;
   onCapacityChanged?: () => void;
 }
 
+const DEFAULT_CAPACITY_POLL_MS = 3000;
+
 export function CapacityPage({
   principal: propPrincipal,
+  refreshTrigger = 0,
+  pollIntervalMs = DEFAULT_CAPACITY_POLL_MS,
   onCapacityChanged,
 }: CapacityPageProps) {
   const [resolvedPrincipal, setResolvedPrincipal] = useState<Principal | null>(
@@ -96,6 +102,24 @@ export function CapacityPage({
     setLoading(true);
     void loadState();
   }, [loadState]);
+
+  useEffect(() => {
+    if (refreshTrigger > 0) {
+      void loadState();
+    }
+  }, [refreshTrigger, loadState]);
+
+  useEffect(() => {
+    if (pollIntervalMs <= 0) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void loadState();
+    }, pollIntervalMs);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [pollIntervalMs, loadState]);
 
   const isOperator = resolvedPrincipal?.role === "operator";
 
@@ -338,16 +362,23 @@ export function CapacityPage({
               style={{ width: `${verifyPct}%` }}
             />
           </div>
-          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-400">
-            <span>
-              verify queue:{" "}
-              <strong className={verifyQueued > 0 ? "text-amber-300" : "text-slate-300"}>
-                {verifyQueued} queued
-              </strong>
-            </span>
-            {(capacity.verify_active_run_ids ?? []).length > 0 && (
-              <span className="truncate text-slate-300">
-                active: {capacity.verify_active_run_ids!.join(", ")}
+          <div className="mt-2.5 flex flex-col gap-1 font-mono text-[11px] text-slate-400">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span>
+                verify queue:{" "}
+                <strong className={verifyQueued > 0 ? "text-amber-300" : "text-slate-300"}>
+                  {verifyQueued} queued
+                </strong>
+              </span>
+              {(capacity.verify_active_run_ids ?? []).length > 0 && (
+                <span className="truncate text-slate-300">
+                  active: {capacity.verify_active_run_ids!.join(", ")}
+                </span>
+              )}
+            </div>
+            {(capacity.verify_queued_run_ids ?? []).length > 0 && (
+              <span className="truncate text-amber-200" data-testid="verify-queued-run-ids">
+                queued: {capacity.verify_queued_run_ids!.join(", ")}
               </span>
             )}
           </div>
