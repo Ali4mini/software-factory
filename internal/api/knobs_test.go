@@ -9,7 +9,9 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/retro"
+	"github.com/Ali4mini/software-factory/internal/statemachine"
 	"github.com/Ali4mini/software-factory/internal/store"
 )
 
@@ -48,10 +50,13 @@ func TestKnobs_EnforcesAllowlistBoundsAndLogsActorEvent(t *testing.T) {
 		}
 	)
 
+	verifyGate := statemachine.NewVerifyGate(2)
+
 	srv := NewServer(ServerDeps{
 		Config:             cfg,
 		Store:              st,
 		Scheduler:          sched,
+		VerifyGate:         verifyGate,
 		DefaultConcurrency: 2,
 		OperatorsJSON: `{
 			"tok-alireza": {"actor_id": "alireza", "role": "operator"},
@@ -80,16 +85,20 @@ func TestKnobs_EnforcesAllowlistBoundsAndLogsActorEvent(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
 			t.Fatalf("decode knobs list: %v", err)
 		}
-		if len(list.Knobs) != 2 {
-			t.Fatalf("expected 2 allowlisted knobs, got %d: %+v", len(list.Knobs), list.Knobs)
+		if len(list.Knobs) != 3 {
+			t.Fatalf("expected 3 allowlisted knobs, got %d: %+v", len(list.Knobs), list.Knobs)
 		}
 		byKey := map[string]KnobState{}
 		for _, k := range list.Knobs {
 			byKey[k.Key] = k
 		}
 		conc, ok := byKey[KnobConcurrency]
-		if !ok || conc.Value != 2 || conc.Default != 2 || conc.Min != 1 || conc.Max != 4 {
+		if !ok || conc.Value != 2 || conc.Default != 2 || conc.Min != 1 || conc.Max != 32 {
 			t.Fatalf("unexpected concurrency knob state: %+v", conc)
+		}
+		verifyConc, ok := byKey[KnobVerifyConcurrency]
+		if !ok || verifyConc.Value != 2 || verifyConc.Default != 2 || verifyConc.Min != 1 || verifyConc.Max != 32 {
+			t.Fatalf("unexpected verify_concurrency knob state: %+v", verifyConc)
 		}
 		retroCap, ok := byKey[KnobRetroMaxPRsPerWeek]
 		if !ok || retroCap.Value != 3 || retroCap.Default != 3 || retroCap.Min != 0 || retroCap.Max != retro.MaxKnobWeeklyPRCap {
@@ -104,8 +113,11 @@ func TestKnobs_EnforcesAllowlistBoundsAndLogsActorEvent(t *testing.T) {
 		body string
 	}{
 		{"concurrency too high", "concurrency", `{"value":999}`},
+		{"concurrency above ceiling", "concurrency", `{"value":33}`},
 		{"concurrency too low", "concurrency", `{"value":0}`},
 		{"concurrency negative", "concurrency", `{"value":-1}`},
+		{"verify_concurrency too high", "verify_concurrency", `{"value":33}`},
+		{"verify_concurrency too low", "verify_concurrency", `{"value":0}`},
 		{"retro cap just above max", "retro_max_prs_per_week", `{"value":21}`},
 		{"retro cap too high", "retro_max_prs_per_week", `{"value":100}`},
 		{"retro cap negative", "retro_max_prs_per_week", `{"value":-1}`},
@@ -288,4 +300,182 @@ func TestKnobs_EnforcesAllowlistBoundsAndLogsActorEvent(t *testing.T) {
 			}
 		}
 	}
+
+	// 6. Raised ceiling: concurrency=12 and verify_concurrency=4 succeed and update VerifyGate live.
+	{
+		req := httptest.NewRequest(http.MethodPatch, "/api/v1/knobs/concurrency", bytes.NewBufferString(`{"value":12}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer tok-alireza")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PATCH concurrency=12: expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+	{
+		req := httptest.NewRequest(http.MethodPatch, "/api/v1/knobs/verify_concurrency", bytes.NewBufferString(`{"value":4}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer tok-alireza")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PATCH verify_concurrency=4: expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if got := verifyGate.Limit(); got != 4 {
+			t.Fatalf("expected verifyGate.Limit() == 4 after knob update, got %d", got)
+		}
+	}
 }
+
+func TestCapacityAndHealth_ExposeTwoTierAndWaitingBreakdown(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	// Seed runs in different waiting states to verify waiting_slot vs waiting_model.
+	seedRun := func(id string, issue int, status string) {
+		t.Helper()
+		if err := st.CreateRun(ctx, store.Run{
+			ID:          id,
+			IssueNumber: issue,
+			IssueTitle:  "Issue " + id,
+			Status:      status,
+			CurrentStep: "spec",
+			RiskLevel:   "low",
+		}); err != nil {
+			t.Fatalf("CreateRun(%s): %v", id, err)
+		}
+	}
+	seedRun("run-queued-1", 101, "queued")
+	seedRun("run-queued-2", 102, "queued")
+	seedRun("run-preempted-1", 103, "preempted")
+	seedRun("run-quota-1", 104, "waiting_quota")
+	seedRun("run-quota-2", 105, "waiting_quota")
+	seedRun("run-human-1", 106, "waiting_human")
+
+	gate := statemachine.NewVerifyGate(2)
+	rel1, err := gate.Acquire(ctx, "run-active-1")
+	if err != nil {
+		t.Fatalf("Acquire 1: %v", err)
+	}
+	defer rel1()
+	rel2, err := gate.Acquire(ctx, "run-active-2")
+	if err != nil {
+		t.Fatalf("Acquire 2: %v", err)
+	}
+	defer rel2()
+
+	// Queue a third run on the heavy verify tier.
+	queuedCtx, cancelQueued := context.WithCancel(ctx)
+	defer cancelQueued()
+	queuedDone := make(chan struct{})
+	go func() {
+		defer close(queuedDone)
+		rel, acqErr := gate.Acquire(queuedCtx, "run-active-3")
+		if acqErr == nil && rel != nil {
+			rel()
+		}
+	}()
+	// Wait until gate reflects 1 queued waiter.
+	for gate.Status().Queued != 1 {
+		// spin briefly
+	}
+
+	cfg := &config.Config{
+		Project: config.ProjectConfig{Name: "small-vps"},
+		Concurrency: config.ConcurrencyConfig{
+			AgentSlots:  10,
+			VerifySlots: 2,
+			MaxSlots:    32,
+		},
+		Sandbox: config.SandboxConfig{
+			Backend:     "host",
+			CPULimit:    "1.0",
+			MemoryLimit: "2g",
+			IOWeight:    100,
+		},
+	}
+
+	sched := &fakeTwoTierScheduler{
+		activeIDs: []string{"run-active-1", "run-active-2", "run-active-3"},
+		limit:     10,
+	}
+
+	srv := NewServer(ServerDeps{
+		Config:     cfg,
+		Store:      st,
+		Scheduler:  sched,
+		VerifyGate: gate,
+		OperatorsJSON: `{
+			"tok-op": {"actor_id": "alireza", "role": "operator"}
+		}`,
+	})
+
+	// 1. Check GET /api/v1/capacity
+	{
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/capacity", nil)
+		req.Header.Set("Authorization", "Bearer tok-op")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/capacity: expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var capResp CapacityResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &capResp); err != nil {
+			t.Fatalf("decode capacity: %v", err)
+		}
+		if capResp.TenantCaps.Backend != "host" {
+			t.Fatalf("TenantCaps.Backend = %q, want host", capResp.TenantCaps.Backend)
+		}
+		if capResp.AgentActive != 3 || capResp.AgentLimit != 10 {
+			t.Fatalf("agent tier = %d/%d, want 3/10", capResp.AgentActive, capResp.AgentLimit)
+		}
+		if capResp.VerifyActive != 2 || capResp.VerifyLimit != 2 || capResp.VerifyQueued != 1 {
+			t.Fatalf("verify tier = active:%d limit:%d queued:%d, want 2/2 queued=1", capResp.VerifyActive, capResp.VerifyLimit, capResp.VerifyQueued)
+		}
+		if capResp.WaitingSlot != 3 {
+			t.Fatalf("WaitingSlot = %d, want 3 (2 queued + 1 preempted)", capResp.WaitingSlot)
+		}
+		if capResp.WaitingModel != 2 {
+			t.Fatalf("WaitingModel = %d, want 2", capResp.WaitingModel)
+		}
+		if capResp.WaitingHuman != 1 {
+			t.Fatalf("WaitingHuman = %d, want 1", capResp.WaitingHuman)
+		}
+	}
+
+	// 2. Check GET /api/v1/health includes compact capacity summary
+	{
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/health: expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var health HealthResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &health); err != nil {
+			t.Fatalf("decode health: %v", err)
+		}
+		if health.Capacity == nil {
+			t.Fatalf("expected non-nil health.Capacity")
+		}
+		if health.Capacity.AgentActive != 3 || health.Capacity.AgentLimit != 10 ||
+			health.Capacity.VerifyActive != 2 || health.Capacity.VerifyLimit != 2 ||
+			health.Capacity.VerifyQueued != 1 || health.Capacity.WaitingSlot != 3 ||
+			health.Capacity.WaitingModel != 2 {
+			t.Fatalf("unexpected health.Capacity: %+v", health.Capacity)
+		}
+	}
+
+	cancelQueued()
+	<-queuedDone
+}
+
+type fakeTwoTierScheduler struct {
+	fakeScheduler
+	activeIDs []string
+	limit     int
+}
+
+func (f *fakeTwoTierScheduler) ActiveRunIDs() []string { return f.activeIDs }
+func (f *fakeTwoTierScheduler) IsPaused() bool         { return false }
+func (f *fakeTwoTierScheduler) Concurrency() int       { return f.limit }

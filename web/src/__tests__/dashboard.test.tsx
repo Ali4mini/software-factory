@@ -1190,4 +1190,98 @@ describe("Phase 4 Control-Plane Dashboard Pages", () => {
     ).toBeInTheDocument();
     expect(retroCalls).toBeGreaterThanOrEqual(2);
   });
+
+  it("CapacityPage displays two-tier concurrency, verify queue, and waiting-on-model vs waiting-for-slot", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/capacity") {
+        return Promise.resolve(
+          okJSON({
+            project: "small-vps-app",
+            tenant_caps: {
+              backend: "host",
+              cpu_limit: "1.0",
+              memory_limit: "2g",
+              io_weight: 100,
+            },
+            active_runs: 10,
+            active_run_ids: [
+              "run-1",
+              "run-2",
+              "run-3",
+              "run-4",
+              "run-5",
+              "run-6",
+              "run-7",
+              "run-8",
+              "run-9",
+              "run-10",
+            ],
+            agent_active: 10,
+            agent_limit: 12,
+            verify_active: 2,
+            verify_limit: 2,
+            verify_queued: 3,
+            verify_active_run_ids: ["run-1", "run-2"],
+            verify_queued_run_ids: ["run-3", "run-4", "run-5"],
+            waiting_slot: 4,
+            waiting_model: 2,
+            waiting_human: 1,
+            queue_paused: false,
+            preemption: {
+              admitting: true,
+              preempted: false,
+              load_avg_ratio: 0.48,
+              free_mem_mb: 3200,
+              healthy_streak: 5,
+              checked_at: "2026-11-24T12:00:00Z",
+            },
+          })
+        );
+      }
+      if (url === "/api/v1/knobs") {
+        return Promise.resolve(
+          okJSON({
+            knobs: [
+              {
+                key: "concurrency",
+                value: 12,
+                default: 10,
+                min: 1,
+                max: 32,
+                description: "Maximum concurrent runs admitted on light agent slots",
+              },
+              {
+                key: "verify_concurrency",
+                value: 2,
+                default: 2,
+                min: 1,
+                max: 32,
+                description: "Maximum concurrent heavy verify (build/test/lint) executions",
+              },
+            ],
+          })
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(<CapacityPage principal={OPERATOR_PRINCIPAL} />);
+
+    const lightCard = await screen.findByTestId("light-tier-card");
+    expect(within(lightCard).getByText("10 / 12")).toBeInTheDocument();
+
+    const heavyCard = screen.getByTestId("heavy-tier-card");
+    expect(within(heavyCard).getByText("2 / 2")).toBeInTheDocument();
+    expect(within(heavyCard).getByText(/3 queued/i)).toBeInTheDocument();
+    expect(within(heavyCard).getByText(/run-1, run-2/)).toBeInTheDocument();
+
+    expect(screen.getByTestId("waiting-slot-count")).toHaveTextContent("4");
+    expect(screen.getByTestId("waiting-model-count")).toHaveTextContent("2");
+    expect(screen.getByTestId("verify-queued-count")).toHaveTextContent("3");
+    expect(screen.getByText(/backend: host/i)).toBeInTheDocument();
+
+    expect(screen.getByTestId("knob-card-concurrency")).toBeInTheDocument();
+    expect(screen.getByTestId("knob-card-verify_concurrency")).toBeInTheDocument();
+  });
 });

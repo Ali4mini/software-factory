@@ -99,6 +99,9 @@ var (
 	_ containerCleaner     = (*sandbox.Runner)(nil)
 	_ workingTreeResetter  = (*sandbox.Runner)(nil)
 	_ workspaceCommitter   = (*sandbox.Runner)(nil)
+	_ SandboxRunner        = (*sandbox.HostRunner)(nil)
+	_ containerCleaner     = (*sandbox.HostRunner)(nil)
+	_ workingTreeResetter  = (*sandbox.HostRunner)(nil)
 	_ PluginCaller         = (*pluginhost.Host)(nil)
 	_ toolCapabilityLister = (*pluginhost.Host)(nil)
 )
@@ -188,6 +191,7 @@ type EngineDeps struct {
 	LLMProxy       *llmproxy.Proxy
 	LLMProxyURL    string
 	LLMProxyBudget llmproxy.Budget
+	VerifyGate     *VerifyGate
 	Logger         *slog.Logger
 }
 
@@ -208,6 +212,7 @@ type Engine struct {
 	llmProxy       *llmproxy.Proxy
 	llmProxyURL    string
 	llmProxyBudget llmproxy.Budget
+	verifyGate     *VerifyGate
 	logger         *slog.Logger
 }
 
@@ -230,6 +235,14 @@ func NewEngine(deps EngineDeps) *Engine {
 	if repoHTTPS == "" && deps.Config != nil && strings.TrimSpace(deps.Config.Project.Repo) != "" {
 		repoHTTPS = "https://github.com/" + strings.TrimSpace(deps.Config.Project.Repo) + ".git"
 	}
+	verifyGate := deps.VerifyGate
+	if verifyGate == nil {
+		limit := DefaultVerifyConcurrency
+		if deps.Config != nil && deps.Config.Concurrency.VerifySlots > 0 {
+			limit = deps.Config.Concurrency.VerifySlots
+		}
+		verifyGate = NewVerifyGate(limit)
+	}
 
 	eng := &Engine{
 		store:          deps.Store,
@@ -245,6 +258,7 @@ func NewEngine(deps EngineDeps) *Engine {
 		llmProxy:       deps.LLMProxy,
 		llmProxyURL:    strings.TrimRight(strings.TrimSpace(deps.LLMProxyURL), "/"),
 		llmProxyBudget: deps.LLMProxyBudget,
+		verifyGate:     verifyGate,
 		logger:         logger,
 	}
 	if deps.Config != nil {
@@ -266,6 +280,11 @@ func (e *Engine) currentConfig() *config.Config {
 		return nil
 	}
 	return e.cfgPtr.Load()
+}
+
+// VerifyGate returns the heavy-tier verify concurrency gate used by the engine.
+func (e *Engine) VerifyGate() *VerifyGate {
+	return e.verifyGate
 }
 
 type agentRuntimeOptions struct {
@@ -1009,7 +1028,21 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						return err
 					}
 
+					var releaseVerify func()
+					if e.verifyGate != nil {
+						var acqErr error
+						releaseVerify, acqErr = e.verifyGate.Acquire(ctx, run.ID)
+						if acqErr != nil {
+							if ctx.Err() != nil {
+								return e.handleInterrupted(ctx, run, activeStep, cleanup)
+							}
+							return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("acquire verify slot failed: %v", acqErr), "")
+						}
+					}
 					verifyReport, verifyErr := e.sandbox.RunVerify(ctx, run.ID, workspaceDir, cfg.Verify)
+					if releaseVerify != nil {
+						releaseVerify()
+					}
 					if ctx.Err() != nil {
 						return e.handleInterrupted(ctx, run, activeStep, cleanup)
 					}

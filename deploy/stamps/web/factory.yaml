@@ -9,7 +9,17 @@ project:
   waiting_label: "factory:waiting-human"
   risky_label: "factory:needs-human"
 
+concurrency:
+  # Two-tier concurrency: light agent slots (LLM-bound) vs heavy verify slots (CPU/RAM-bound).
+  # Size host resources per concurrent verify_slots, not per total agent_slots.
+  agent_slots: 10
+  verify_slots: 2
+  max_slots: 32
+
 sandbox:
+  # backend: "docker" (default, isolated sibling devcontainers) or "host" (runs directly in
+  # the isolated git worktree on the host — lower overhead for trusted repos, no container isolation).
+  backend: "docker"
   devcontainer_dir: ".devcontainer"
   image: "{{.SandboxImage}}"
 {{- if .Toolchains }}

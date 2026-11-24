@@ -27,6 +27,16 @@ export interface SandboxImageStatus {
   last_build_error?: string;
 }
 
+export interface HealthCapacitySummary {
+  agent_active: number;
+  agent_limit: number;
+  verify_active: number;
+  verify_limit: number;
+  verify_queued: number;
+  waiting_slot: number;
+  waiting_model: number;
+}
+
 export interface HealthResponse {
   ok: boolean;
   status: string;
@@ -34,6 +44,7 @@ export interface HealthResponse {
   sqlite: SQLiteHealth;
   plugins: Record<string, PluginHealthStatus>;
   sandbox_image?: SandboxImageStatus;
+  capacity?: HealthCapacitySummary;
 }
 
 export interface Run {
@@ -149,6 +160,7 @@ export interface QueuePauseResponse {
 }
 
 export interface TenantCaps {
+  backend?: string;
   cpu_limit: string;
   memory_limit: string;
   io_weight: number;
@@ -172,6 +184,16 @@ export interface CapacityResponse {
   tenant_caps: TenantCaps;
   active_runs: number;
   active_run_ids: string[];
+  agent_active?: number;
+  agent_limit?: number;
+  verify_active?: number;
+  verify_limit?: number;
+  verify_queued?: number;
+  verify_active_run_ids?: string[];
+  verify_queued_run_ids?: string[];
+  waiting_slot?: number;
+  waiting_model?: number;
+  waiting_human?: number;
   queue_paused: boolean;
   preemption: PreemptionStatus;
 }
@@ -201,7 +223,14 @@ export interface ProjectConfig {
   risky_label: string;
 }
 
+export interface ConcurrencyConfig {
+  agent_slots?: number;
+  verify_slots?: number;
+  max_slots?: number;
+}
+
 export interface SandboxConfig {
+  backend?: string;
   devcontainer_dir: string;
   image?: string;
   toolchains?: string[];
@@ -305,6 +334,7 @@ export interface FactoryConfig {
   api_version: string;
   project: ProjectConfig;
   git?: GitConfig;
+  concurrency?: ConcurrencyConfig;
   sandbox: SandboxConfig;
   verify: VerifyConfig;
   crew: CrewConfig;

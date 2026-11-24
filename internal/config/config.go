@@ -23,16 +23,26 @@ const DefaultGitSigningKeyEnv = "FACTORY_GIT_SIGNING_KEY"
 
 // Config represents the v1 factory.yaml project configuration.
 type Config struct {
-	APIVersion string           `yaml:"api_version" json:"api_version"`
-	Project    ProjectConfig    `yaml:"project" json:"project"`
-	Git        GitConfig        `yaml:"git,omitempty" json:"git,omitempty"`
-	Sandbox    SandboxConfig    `yaml:"sandbox" json:"sandbox"`
-	Verify     VerifyConfig     `yaml:"verify" json:"verify"`
-	Crew       CrewConfig       `yaml:"crew" json:"crew"`
-	RiskPolicy RiskPolicy       `yaml:"risk_policy" json:"risk_policy"`
-	Retro      RetroConfig      `yaml:"retro" json:"retro"`
-	Preemption PreemptionConfig `yaml:"preemption" json:"preemption"`
-	Plugins    []PluginDecl     `yaml:"plugins" json:"plugins"`
+	APIVersion  string            `yaml:"api_version" json:"api_version"`
+	Project     ProjectConfig     `yaml:"project" json:"project"`
+	Git         GitConfig         `yaml:"git,omitempty" json:"git,omitempty"`
+	Concurrency ConcurrencyConfig `yaml:"concurrency,omitempty" json:"concurrency,omitempty"`
+	Sandbox     SandboxConfig     `yaml:"sandbox" json:"sandbox"`
+	Verify      VerifyConfig      `yaml:"verify" json:"verify"`
+	Crew        CrewConfig        `yaml:"crew" json:"crew"`
+	RiskPolicy  RiskPolicy        `yaml:"risk_policy" json:"risk_policy"`
+	Retro       RetroConfig       `yaml:"retro" json:"retro"`
+	Preemption  PreemptionConfig  `yaml:"preemption" json:"preemption"`
+	Plugins     []PluginDecl      `yaml:"plugins" json:"plugins"`
+}
+
+// ConcurrencyConfig defines two-tier concurrency defaults and bounds:
+// light agent slots (planning, coding, reviewing — LLM-bound) and heavy verify
+// slots (build, test, lint — CPU/RAM-bound).
+type ConcurrencyConfig struct {
+	AgentSlots  int `yaml:"agent_slots,omitempty" json:"agent_slots,omitempty"`
+	VerifySlots int `yaml:"verify_slots,omitempty" json:"verify_slots,omitempty"`
+	MaxSlots    int `yaml:"max_slots,omitempty" json:"max_slots,omitempty"`
 }
 
 // GitConfig defines repository git behavior such as commit and tag signing.
@@ -71,8 +81,12 @@ type ProjectConfig struct {
 	RiskyLabel    string `yaml:"risky_label" json:"risky_label"`
 }
 
-// SandboxConfig defines resource caps and container settings for devcontainer steps.
+// SandboxConfig defines resource caps and execution backend settings for run steps.
+// Backend defaults to "docker" (isolated sibling devcontainers). Setting backend: "host"
+// executes commands directly on the host inside the run's isolated git worktree, which
+// trades container filesystem/process/cgroup isolation for lower overhead on trusted repos.
 type SandboxConfig struct {
+	Backend         string        `yaml:"backend,omitempty" json:"backend,omitempty"`
 	DevcontainerDir string        `yaml:"devcontainer_dir" json:"devcontainer_dir"`
 	Image           string        `yaml:"image,omitempty" json:"image,omitempty"`
 	Toolchains      []string      `yaml:"toolchains,omitempty" json:"toolchains,omitempty"`
@@ -209,10 +223,16 @@ func defaultConfig() Config {
 				SignTags: true,
 			},
 		},
+		Concurrency: ConcurrencyConfig{
+			AgentSlots:  1,
+			VerifySlots: 2,
+			MaxSlots:    32,
+		},
 		Sandbox: SandboxConfig{
+			Backend:         "docker",
 			DevcontainerDir: ".devcontainer",
-			CPULimit:        "2.0",
-			MemoryLimit:     "4g",
+			CPULimit:        "1.0",
+			MemoryLimit:     "2g",
 			IOWeight:        100,
 			WorkDir:         "/workspace",
 			StepTimeout:     30 * time.Minute,
@@ -429,6 +449,11 @@ func (c *Config) Validate() error {
 		return err
 	}
 
+	switch strings.ToLower(strings.TrimSpace(c.Sandbox.Backend)) {
+	case "", "docker", "host":
+	default:
+		return fmt.Errorf("sandbox.backend must be one of docker|host, got %q", c.Sandbox.Backend)
+	}
 	if strings.TrimSpace(c.Sandbox.DevcontainerDir) == "" {
 		return errors.New("sandbox.devcontainer_dir is required")
 	}
@@ -451,6 +476,16 @@ func (c *Config) Validate() error {
 		if !isValidToolchainSpec(tc) {
 			return fmt.Errorf("sandbox.toolchains[%d] unsupported toolchain %q (supported: go, node, python, ruby, rust)", i, tc)
 		}
+	}
+
+	if c.Concurrency.MaxSlots < 1 {
+		return fmt.Errorf("concurrency.max_slots must be >= 1, got %d", c.Concurrency.MaxSlots)
+	}
+	if c.Concurrency.AgentSlots < 1 || c.Concurrency.AgentSlots > c.Concurrency.MaxSlots {
+		return fmt.Errorf("concurrency.agent_slots must be between 1 and %d, got %d", c.Concurrency.MaxSlots, c.Concurrency.AgentSlots)
+	}
+	if c.Concurrency.VerifySlots < 1 || c.Concurrency.VerifySlots > c.Concurrency.MaxSlots {
+		return fmt.Errorf("concurrency.verify_slots must be between 1 and %d, got %d", c.Concurrency.MaxSlots, c.Concurrency.VerifySlots)
 	}
 
 	if strings.TrimSpace(c.Verify.Test) == "" {

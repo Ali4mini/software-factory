@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,11 +10,13 @@ import (
 	"time"
 
 	"github.com/Ali4mini/software-factory/internal/preemption"
+	"github.com/Ali4mini/software-factory/internal/statemachine"
 	"github.com/Ali4mini/software-factory/internal/store"
 )
 
-// TenantCaps summarizes sandbox resource caps enforced on spawned devcontainers.
+// TenantCaps summarizes sandbox resource caps and backend enforced on run steps.
 type TenantCaps struct {
+	Backend     string `json:"backend,omitempty"`
 	CPULimit    string `json:"cpu_limit"`
 	MemoryLimit string `json:"memory_limit"`
 	IOWeight    int    `json:"io_weight"`
@@ -22,20 +25,35 @@ type TenantCaps struct {
 
 // CapacityResponse is returned by GET /api/v1/capacity.
 type CapacityResponse struct {
-	Project      string                    `json:"project,omitempty"`
-	TenantCaps   TenantCaps                `json:"tenant_caps"`
-	ActiveRuns   int                       `json:"active_runs"`
-	ActiveRunIDs []string                  `json:"active_run_ids"`
-	QueuePaused  bool                      `json:"queue_paused"`
-	Preemption   preemption.CapacityStatus `json:"preemption"`
+	Project            string                    `json:"project,omitempty"`
+	TenantCaps         TenantCaps                `json:"tenant_caps"`
+	ActiveRuns         int                       `json:"active_runs"`
+	ActiveRunIDs       []string                  `json:"active_run_ids"`
+	AgentActive        int                       `json:"agent_active"`
+	AgentLimit         int                       `json:"agent_limit"`
+	VerifyActive       int                       `json:"verify_active"`
+	VerifyLimit        int                       `json:"verify_limit"`
+	VerifyQueued       int                       `json:"verify_queued"`
+	VerifyActiveRunIDs []string                  `json:"verify_active_run_ids,omitempty"`
+	VerifyQueuedRunIDs []string                  `json:"verify_queued_run_ids,omitempty"`
+	WaitingSlot        int                       `json:"waiting_slot"`
+	WaitingModel       int                       `json:"waiting_model"`
+	WaitingHuman       int                       `json:"waiting_human"`
+	QueuePaused        bool                      `json:"queue_paused"`
+	Preemption         preemption.CapacityStatus `json:"preemption"`
 }
 
-func (s *Server) handleCapacity(w http.ResponseWriter, r *http.Request) {
+func (s *Server) collectCapacitySnapshot(ctx context.Context) CapacityResponse {
 	var caps TenantCaps
 	project := ""
 	if cfg := s.currentConfig(); cfg != nil {
 		project = cfg.Project.Name
+		backend := strings.TrimSpace(cfg.Sandbox.Backend)
+		if backend == "" {
+			backend = "docker"
+		}
 		caps = TenantCaps{
+			Backend:     backend,
 			CPULimit:    cfg.Sandbox.CPULimit,
 			MemoryLimit: cfg.Sandbox.MemoryLimit,
 			IOWeight:    cfg.Sandbox.IOWeight,
@@ -53,10 +71,46 @@ func (s *Server) handleCapacity(w http.ResponseWriter, r *http.Request) {
 		}
 		queuePaused = qi.IsPaused()
 	} else if s.store != nil {
-		if runs, err := s.store.ListRuns(r.Context(), store.RunFilter{Status: "running"}); err == nil {
+		if runs, err := s.store.ListRuns(ctx, store.RunFilter{Status: "running"}); err == nil {
 			for _, run := range runs {
 				activeIDs = append(activeIDs, run.ID)
 			}
+		}
+	}
+
+	agentLimit := defaultConcurrencyValue
+	if cp, ok := s.scheduler.(interface{ Concurrency() int }); ok && cp != nil {
+		if n := cp.Concurrency(); n > 0 {
+			agentLimit = n
+		}
+	} else if spec, ok := s.knobs.Spec(KnobConcurrency); ok {
+		agentLimit = spec.Default
+	}
+
+	var verifyStatus statemachine.VerifyGateStatus
+	if s.verifyGate != nil {
+		verifyStatus = s.verifyGate.Status()
+	} else if spec, ok := s.knobs.Spec(KnobVerifyConcurrency); ok {
+		verifyStatus.Limit = spec.Default
+	} else {
+		verifyStatus.Limit = defaultVerifyConcurrencyValue
+	}
+
+	waitingSlot := 0
+	waitingModel := 0
+	waitingHuman := 0
+	if s.store != nil {
+		if queued, err := s.store.ListRuns(ctx, store.RunFilter{Status: "queued"}); err == nil {
+			waitingSlot += len(queued)
+		}
+		if preempted, err := s.store.ListRuns(ctx, store.RunFilter{Status: "preempted"}); err == nil {
+			waitingSlot += len(preempted)
+		}
+		if quotaRuns, err := s.store.ListRuns(ctx, store.RunFilter{Status: "waiting_quota"}); err == nil {
+			waitingModel = len(quotaRuns)
+		}
+		if humanRuns, err := s.store.ListRuns(ctx, store.RunFilter{Status: "waiting_human"}); err == nil {
+			waitingHuman = len(humanRuns)
 		}
 	}
 
@@ -65,14 +119,28 @@ func (s *Server) handleCapacity(w http.ResponseWriter, r *http.Request) {
 		preemptStatus = s.preemption.Status()
 	}
 
-	writeJSON(w, http.StatusOK, CapacityResponse{
-		Project:      project,
-		TenantCaps:   caps,
-		ActiveRuns:   len(activeIDs),
-		ActiveRunIDs: activeIDs,
-		QueuePaused:  queuePaused,
-		Preemption:   preemptStatus,
-	})
+	return CapacityResponse{
+		Project:            project,
+		TenantCaps:         caps,
+		ActiveRuns:         len(activeIDs),
+		ActiveRunIDs:       activeIDs,
+		AgentActive:        len(activeIDs),
+		AgentLimit:         agentLimit,
+		VerifyActive:       verifyStatus.Active,
+		VerifyLimit:        verifyStatus.Limit,
+		VerifyQueued:       verifyStatus.Queued,
+		VerifyActiveRunIDs: verifyStatus.ActiveRunIDs,
+		VerifyQueuedRunIDs: verifyStatus.QueuedRunIDs,
+		WaitingSlot:        waitingSlot,
+		WaitingModel:       waitingModel,
+		WaitingHuman:       waitingHuman,
+		QueuePaused:        queuePaused,
+		Preemption:         preemptStatus,
+	}
+}
+
+func (s *Server) handleCapacity(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.collectCapacitySnapshot(r.Context()))
 }
 
 func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {

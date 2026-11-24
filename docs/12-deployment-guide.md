@@ -278,3 +278,39 @@ cd /srv/factories/komak && docker compose up -d
 ```
 
 The restored `state/factory.db` is the live database: run history, queue, and audit log are intact when the stack boots. Confirm with `docker compose exec core factory status`.
+
+---
+
+## Part 4: Scaling to 10+ Concurrent Runs on a Small Host
+
+### Sizing Rule: Budget per Concurrent Verify, Not per Total Run
+Agent phases (`spec`, `build`, `review`, `release`) spend almost all wall-clock time waiting on LLM APIs with near-zero local CPU/RAM usage. The heavy local phase is **`verify`** (build / test / lint).
+
+Because the factory splits concurrency into two tiers, size host CPU and RAM against **`concurrency.verify_slots`**, not `concurrency.agent_slots`:
+
+- **Light tier (`concurrency.agent_slots`, runtime knob `concurrency`, ceiling `concurrency.max_slots` default `32`):** total active runs admitted concurrently. Each run holds one light slot for its full active lifecycle.
+- **Heavy tier (`concurrency.verify_slots`, runtime knob `verify_concurrency`, default `2`):** maximum concurrent `verify` executions. Runs queue independently on the verify gate while other runs continue planning, coding, and reviewing around them.
+- **Preemption safety net (`preemption.max_load_avg_ratio: 0.85`, `preemption.min_free_mem_mb: 1024`):** remains active as the load-shedding mechanism so bursts checkpoint and yield instead of causing OOM or host thrash.
+
+Recommended baseline for a **4 CPU / 8 GB RAM** host:
+
+```yaml
+concurrency:
+  agent_slots: 10
+  verify_slots: 2
+  max_slots: 32
+
+sandbox:
+  backend: docker   # default; see trade-off below
+  cpu_limit: "1.0"
+  memory_limit: "2g"
+  io_weight: 100
+```
+
+At `verify_slots: 2` × (`1.0` CPU / `2g` RAM), peak verify demand is bounded at ~2 CPU / ~4 GB RAM, leaving ~2 CPU / ~4 GB headroom for the OS, core daemon, light agent processes, and host services.
+
+### Sandbox Backend: `docker` vs `host`
+`sandbox.backend` selects how run commands execute:
+
+- **`docker` (default):** runs each step inside an ephemeral sibling devcontainer with cgroup ceilings (`NanoCPUs`, `Memory`, `BlkioWeight`), disposable container filesystem, and isolated process/network namespaces. Recommended for all deployments — Docker cgroup limits are ceilings (not reservations), so 10+ light runs do not reserve 10× memory.
+- **`host` (opt-in for trusted repos on small hosts):** runs commands directly on the host inside each run's isolated git worktree directory. Environment hygiene (stripping `FACTORY_*`, `GITHUB_*`, `GH_TOKEN`), workspace path containment, process-group timeout teardown, and host preemption remain enforced, **but there is no container filesystem, process, network, or cgroup CPU/RAM isolation**. Use `backend: host` only for trusted repositories where Docker image management is undesired.
