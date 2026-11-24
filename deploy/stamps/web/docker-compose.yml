@@ -15,8 +15,10 @@ services:
       - /data
       - --plugins-dir
       - /usr/local/bin
+    # Host port moves (FACTORY_BIND_ADDR, or FACTORY_CORE_PORT when that is unset).
+    # The process inside the container always listens on 8080.
     ports:
-      - "${FACTORY_BIND_ADDR:-127.0.0.1:${FACTORY_CORE_PORT:-{{$corePort}}}}:${FACTORY_CORE_PORT:-{{$corePort}}}"
+      - "${FACTORY_BIND_ADDR:-127.0.0.1:${FACTORY_CORE_PORT:-{{$corePort}}}}:8080"
     volumes:
       - ./factory.yaml:/etc/factory/factory.yaml:ro
       - ./state:/data
@@ -28,7 +30,7 @@ services:
     environment:
       FACTORY_GITHUB_TOKEN: "${FACTORY_GITHUB_TOKEN:?FACTORY_GITHUB_TOKEN is required}"
       FACTORY_OPERATORS_JSON: "${FACTORY_OPERATORS_JSON:-{}}"
-      FACTORY_BIND_ADDR: ":${FACTORY_CORE_PORT:-{{$corePort}}}"
+      FACTORY_BIND_ADDR: ":8080"
       FACTORY_GITHUB_BOT_LOGIN: "${FACTORY_GITHUB_BOT_LOGIN:-}"
       FACTORY_HOST_STATE_DIR: "${FACTORY_HOST_STATE_DIR:-}"
     deploy:
@@ -40,7 +42,7 @@ services:
       factory.project: "{{.ProjectName}}"
       factory.role: "core"
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:${FACTORY_CORE_PORT:-{{$corePort}}}/api/v1/health || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/api/v1/health || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -54,8 +56,6 @@ services:
       - core
     ports:
       - "${FACTORY_VPN_BIND_ADDR:-127.0.0.1}:${FACTORY_DASHBOARD_PORT:-8081}:80"
-    environment:
-      FACTORY_CORE_PORT: "${FACTORY_CORE_PORT:-{{$corePort}}}"
     labels:
       factory.project: "{{.ProjectName}}"
       factory.role: "dashboard"

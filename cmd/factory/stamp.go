@@ -41,7 +41,7 @@ func runStamp(args []string, stdout, stderr io.Writer) error {
 	defaultBranch := fsFlags.String("default-branch", "main", "repository default branch")
 	image := fsFlags.String("image", "software-factory:latest", "factory core container image")
 	oauthMount := fsFlags.String("oauth-mount", "", "optional host path for read-only OAuth credentials")
-	corePort := fsFlags.Int("core-port", 8080, "core API listen port (shared by core and dashboard upstream)")
+	corePort := fsFlags.Int("core-port", 8080, "host port published to the core container (the process and nginx stay on 8080)")
 	force := fsFlags.Bool("force", false, "overwrite existing files in --out")
 
 	if err := fsFlags.Parse(args); err != nil {

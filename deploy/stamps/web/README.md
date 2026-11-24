@@ -13,9 +13,12 @@ Create a `.env` file alongside `docker-compose.yml` (never commit secrets):
 FACTORY_GITHUB_TOKEN=github_pat_...
 FACTORY_GITHUB_BOT_LOGIN=factory-bot-{{.ProjectName}}
 
-# VPN bind address (bind to your private WireGuard/Tailscale IP, never 0.0.0.0)
+# Host address published for the core API. The process inside the container
+# always listens on 8080, and the dashboard nginx upstream stays core:8080.
+# FACTORY_CORE_PORT is that host port when FACTORY_BIND_ADDR is unset.
+# A second factory on this machine must use a different host port. 8080/8081
+# are only the defaults for a single stack.
 FACTORY_BIND_ADDR=10.x.x.x:{{if .CorePort}}{{.CorePort}}{{else}}8080{{end}}
-# Core listen port (shared by core and dashboard nginx upstream)
 FACTORY_CORE_PORT={{if .CorePort}}{{.CorePort}}{{else}}8080{{end}}
 
 # Operator & remote Hermes Bearer tokens mapped to audit actor IDs
