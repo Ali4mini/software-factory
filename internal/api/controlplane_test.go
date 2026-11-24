@@ -1110,7 +1110,6 @@ func TestControlPlane_ConfigExposesGitSigningStatusWithoutLeakingSecrets(t *test
 			}
 			return "", false
 		},
->>>>>>> d0900d8 (feat(git): add opt-in commit and tag signing for factory commits)
 	})
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/config", nil)
