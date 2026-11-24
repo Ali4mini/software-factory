@@ -173,6 +173,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 		// Host-worktree backend does not run Docker devcontainers; skip Docker-daemon probes.
 		effectiveSandboxImage = ""
 		checkSandbox = false
+		verifyBinaries = nil
 	} else if antigravityRequired && effectiveSandboxImage != "" {
 		sandboxProbe = probeAntigravityInSandbox
 	}

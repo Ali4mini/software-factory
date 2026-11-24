@@ -157,6 +157,11 @@ func (t *fakePluginTransport) recordedMethods() []string {
 
 func testControlPlaneConfig() *config.Config {
 	cfg := testRetroConfig()
+	cfg.Concurrency = config.ConcurrencyConfig{
+		AgentSlots:  1,
+		VerifySlots: 2,
+		MaxSlots:    32,
+	}
 	cfg.Crew.Coder = config.RoleConfig{
 		Plugin:  "builtin/coder",
 		Harness: "claude-code",

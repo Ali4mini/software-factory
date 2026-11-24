@@ -1036,7 +1036,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 							if ctx.Err() != nil {
 								return e.handleInterrupted(ctx, run, activeStep, cleanup)
 							}
-							return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("acquire verify slot failed: %v", acqErr), "")
+							return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("acquire verify slot failed: %v", acqErr), rawOutputRef{})
 						}
 					}
 					verifyReport, verifyErr := e.sandbox.RunVerify(ctx, run.ID, workspaceDir, cfg.Verify)
@@ -2042,6 +2042,10 @@ func (e *Engine) saveRawAgentOutput(ctx context.Context, runID string, step *sto
 	}
 	if payload.Error != "" {
 		meta["error"] = payload.Error
+	}
+
+	if e.store == nil {
+		return ref
 	}
 
 	art, err := e.saveArtifact(saveCtx, runID, ref.StepID, store.ArtifactKindRawOutput, "json", rawJSON, meta)

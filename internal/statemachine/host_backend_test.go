@@ -95,13 +95,13 @@ func TestEngine_RunAgentStep_HostBackendUsesRealHostPaths(t *testing.T) {
 	run := &store.Run{ID: "run-host-e2e", IssueNumber: 42, IssueTitle: "Host path check"}
 	step := &store.Step{ID: "step-host-1", RunID: run.ID, StepName: "spec", Harness: "claude-code", Model: "m1"}
 
-	res, err := eng.runAgentStep(context.Background(), run, step, wsDir, "planner", pluginhost.AgentRunParams{
+	res, _, err := eng.runAgentStep(context.Background(), run, step, wsDir, "planner", pluginhost.AgentRunParams{
 		RunID:        run.ID,
 		Step:         "spec",
 		WorkspaceDir: wsDir,
 		Harness:      "claude-code",
 		Model:        "m1",
-	}, agentRuntimeOptions{
+	}, "", nil, agentRuntimeOptions{
 		mcpConfigPath: mcpFile,
 	})
 	if err != nil {

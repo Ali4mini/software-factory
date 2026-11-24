@@ -68,6 +68,12 @@ func (h *HostRunner) WithProject(projectName string) *HostRunner {
 	return h
 }
 
+// SetConfig updates the sandbox configuration used by subsequent host executions.
+func (h *HostRunner) SetConfig(cfg config.SandboxConfig) {
+	h.cfg = cfg
+	h.git.SetConfig(cfg)
+}
+
 // PrepareWorkspace clones repoHTTPS on baseBranch into an isolated run directory
 // under baseWorkDir and checks out branch.
 func (h *HostRunner) PrepareWorkspace(ctx context.Context, runID, repoHTTPS, baseBranch, branch, token string) (string, error) {
