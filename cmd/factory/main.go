@@ -363,6 +363,11 @@ func runServe(args []string, stderr io.Writer) error {
 		return fmt.Errorf("initialize retro scheduler: %w", err)
 	}
 
+	sandboxMgr := &api.DefaultSandboxManager{
+		Config:          cfg,
+		DevcontainerDir: filepath.Join(filepath.Dir(*configPath), cfg.Sandbox.DevcontainerDir),
+	}
+
 	poller := &githubPoller{
 		cfg:          cfg,
 		store:        st,
@@ -385,6 +390,8 @@ func runServe(args []string, stderr io.Writer) error {
 		Preemption:         preemptMonitor,
 		Plugins:            host,
 		RetroRunner:        retroExec,
+		SandboxChecker:     sandboxMgr,
+		SandboxBuilder:     sandboxMgr,
 		GitHubPlugin:       "github",
 		OperatorsJSON:      rawOperatorsJSON,
 		DefaultConcurrency: *concurrency,

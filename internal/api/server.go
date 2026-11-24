@@ -99,6 +99,8 @@ type ServerDeps struct {
 	Plugins              PluginClient
 	RetroRunner          RetroRunner
 	RetroConfig          *config.RetroConfig
+	SandboxChecker       SandboxStatusChecker
+	SandboxBuilder       SandboxImageBuilder
 	GitHubPlugin         string
 	Auth                 *AuthConfig
 	Operators            map[string]Operator
@@ -131,6 +133,11 @@ type Server struct {
 	retroRunner          RetroRunner
 	retroConfig          *config.RetroConfig
 	retroRunning         atomic.Bool
+	sandboxChecker       SandboxStatusChecker
+	sandboxBuilder       SandboxImageBuilder
+	sandboxBuilding      atomic.Bool
+	sandboxBuildMu       sync.Mutex
+	sandboxBuildErr      string
 	githubPlugin         string
 	ports                *RuntimePorts
 	version              string
@@ -153,11 +160,12 @@ type SQLiteHealth struct {
 
 // HealthResponse is returned by GET /api/v1/health.
 type HealthResponse struct {
-	OK      bool                               `json:"ok"`
-	Status  string                             `json:"status"`
-	Version string                             `json:"version,omitempty"`
-	SQLite  SQLiteHealth                       `json:"sqlite"`
-	Plugins map[string]pluginhost.HealthStatus `json:"plugins"`
+	OK           bool                               `json:"ok"`
+	Status       string                             `json:"status"`
+	Version      string                             `json:"version,omitempty"`
+	SQLite       SQLiteHealth                       `json:"sqlite"`
+	Plugins      map[string]pluginhost.HealthStatus `json:"plugins"`
+	SandboxImage *SandboxImageStatus                `json:"sandbox_image,omitempty"`
 }
 
 // SubmitRequest is the JSON request payload for POST /api/v1/submit.
@@ -336,6 +344,8 @@ func NewServer(deps ServerDeps) *Server {
 		plugins:              deps.Plugins,
 		retroRunner:          deps.RetroRunner,
 		retroConfig:          deps.RetroConfig,
+		sandboxChecker:       deps.SandboxChecker,
+		sandboxBuilder:       deps.SandboxBuilder,
 		githubPlugin:         ghPlugin,
 		ports:                runtimePorts,
 		version:              strings.TrimSpace(deps.Version),
@@ -463,11 +473,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, httpCode, HealthResponse{
-		OK:      overallOK,
-		Status:  statusText,
-		Version: s.version,
-		SQLite:  sqlHealth,
-		Plugins: pluginHealth,
+		OK:           overallOK,
+		Status:       statusText,
+		Version:      s.version,
+		SQLite:       sqlHealth,
+		Plugins:      pluginHealth,
+		SandboxImage: s.currentSandboxImageStatus(ctx),
 	})
 }
 
@@ -480,6 +491,22 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil || s.plugins == nil {
 		writeError(w, http.StatusServiceUnavailable, "server dependencies not initialized")
 		return
+	}
+	if s.sandboxChecker != nil {
+		sbCtx, sbCancel := context.WithTimeout(r.Context(), healthCheckTimeout)
+		sbStatus := s.currentSandboxImageStatus(sbCtx)
+		sbCancel()
+		if sbStatus != nil && !sbStatus.Ready {
+			msg := "sandbox image not built"
+			if !sbStatus.Configured {
+				msg = "sandbox image not configured"
+			}
+			if sbStatus.Reason != "" {
+				msg = fmt.Sprintf("%s: %s", msg, sbStatus.Reason)
+			}
+			writeError(w, http.StatusConflict, msg)
+			return
+		}
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxSubmitBodyBytes)

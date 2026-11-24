@@ -21,6 +21,7 @@ services:
       - "${FACTORY_VPN_BIND_ADDR:-127.0.0.1}:${FACTORY_CORE_PORT:-{{$corePort}}}:8080"
     volumes:
       - ./factory.yaml:/etc/factory/factory.yaml:ro
+      - ./.devcontainer:/etc/factory/.devcontainer:ro
       - ./state:/data
       - /var/run/docker.sock:/var/run/docker.sock
 {{- if .OAuthMountPath }}

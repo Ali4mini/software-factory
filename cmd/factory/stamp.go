@@ -20,6 +20,7 @@ import (
 	"github.com/Ali4mini/software-factory/deploy/stamps"
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/ports"
+	"github.com/Ali4mini/software-factory/internal/toolchain"
 )
 
 // stampPortProber creates the port prober used by `factory stamp`. Overridable in tests.
@@ -32,6 +33,12 @@ type stampTemplateData struct {
 	Repo            string
 	DefaultBranch   string
 	Image           string
+	SandboxImage    string
+	Toolchains      []string
+	ExtraPackages   []string
+	VerifyBuild     string
+	VerifyTest      string
+	VerifyLint      string
 	OAuthMountPath  string
 	CorePort        int
 	CoreCPULimit    string
@@ -43,6 +50,9 @@ type renderedStampFile struct {
 	destPath string
 	content  []byte
 }
+
+// stampImageBuilder is injectable for unit tests.
+var stampImageBuilder = toolchain.BuildSandboxImage
 
 func runStamp(args []string, stdout, stderr io.Writer) error {
 	return runStampWithIO(args, os.Stdin, stdout, stderr, nil)
@@ -59,6 +69,12 @@ func runStampWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, pr
 	outDir := fsFlags.String("out", "", "output directory for stamped files (required)")
 	defaultBranch := fsFlags.String("default-branch", "main", "repository default branch")
 	image := fsFlags.String("image", "software-factory:latest", "factory core container image")
+	sandboxImage := fsFlags.String("sandbox-image", "", "sandbox devcontainer image tag (defaults to factory-<project>-sandbox:latest)")
+	repoDir := fsFlags.String("repo-dir", "", "optional local repository path to auto-detect toolchains and generate .devcontainer/Dockerfile")
+	toolchainsCSV := fsFlags.String("toolchains", "", "optional comma-separated toolchain pins/overrides (e.g. node@20,python@3.12)")
+	extraPkgsCSV := fsFlags.String("extra-packages", "", "optional comma-separated extra apt packages for the sandbox image")
+	buildSandbox := fsFlags.Bool("build-sandbox", false, "build the sandbox Docker image after stamping (enabled automatically when --repo-dir is set unless --skip-sandbox-build is passed)")
+	skipSandboxBuild := fsFlags.Bool("skip-sandbox-build", false, "skip building the sandbox Docker image even when --repo-dir is provided")
 	oauthMount := fsFlags.String("oauth-mount", "", "optional host path for read-only OAuth credentials")
 	corePortFlag := fsFlags.Int("core-port", 0, "alias for --api-port (host port published to the core container; container and nginx stay on 8080)")
 	bindHost := fsFlags.String("bind-host", ports.DefaultHost, "host IP to bind core API and dashboard ports")
@@ -129,17 +145,47 @@ func runStampWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, pr
 		host = ports.DefaultHost
 	}
 
+	cleanProject := strings.TrimSpace(*projectName)
+	sbImage := strings.TrimSpace(*sandboxImage)
+	if sbImage == "" {
+		sbImage = toolchain.DefaultSandboxImage(cleanProject)
+	}
+
+	toolOverrides := splitCSV(*toolchainsCSV)
+	extraPkgOverrides := splitCSV(*extraPkgsCSV)
+	scanRepoDir := strings.TrimSpace(*repoDir)
+
+	var detected *toolchain.DetectedToolchain
+	if scanRepoDir != "" || len(toolOverrides) > 0 || len(extraPkgOverrides) > 0 {
+		var err error
+		detected, err = toolchain.DetectRepo(scanRepoDir, toolchain.Overrides{
+			Tools:         toolOverrides,
+			ExtraPackages: extraPkgOverrides,
+		})
+		if err != nil {
+			return fmt.Errorf("detect repo toolchain: %w", err)
+		}
+	}
+
 	targetDir := strings.TrimSpace(*outDir)
 	corePort, dashPort, err := resolveStampPorts(targetDir, host, strings.TrimSpace(*projectName), *apiPortFlag, *dashboardPortFlag, *allowPortConflict)
 	if err != nil {
 		return err
 	}
 
+	verifyBuild, verifyTest, verifyLint := defaultVerifyForToolchain(detected)
+
 	data := stampTemplateData{
-		ProjectName:    strings.TrimSpace(*projectName),
+		ProjectName:    cleanProject,
 		Repo:           strings.TrimSpace(*repo),
 		DefaultBranch:  strings.TrimSpace(*defaultBranch),
 		Image:          strings.TrimSpace(*image),
+		SandboxImage:   sbImage,
+		Toolchains:     toolOverrides,
+		ExtraPackages:  extraPkgOverrides,
+		VerifyBuild:    verifyBuild,
+		VerifyTest:     verifyTest,
+		VerifyLint:     verifyLint,
 		OAuthMountPath: strings.TrimSpace(*oauthMount),
 		CorePort:       corePort,
 	}
@@ -261,8 +307,48 @@ func runStampWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, pr
 	written = append(written, envPath)
 
 	factoryYAMLPath := filepath.Join(targetDir, "factory.yaml")
-	if _, err := config.Load(factoryYAMLPath); err != nil {
+	cfg, err := config.Load(factoryYAMLPath)
+	if err != nil {
 		return fmt.Errorf("validate generated factory.yaml: %w", err)
+	}
+	effectiveImage := strings.TrimSpace(cfg.Sandbox.Image)
+	if effectiveImage == "" {
+		effectiveImage = sbImage
+	}
+
+	devcontainerDir := filepath.Join(targetDir, cfg.Sandbox.DevcontainerDir)
+	if err := os.MkdirAll(devcontainerDir, 0o755); err != nil {
+		return fmt.Errorf("create devcontainer directory %s: %w", devcontainerDir, err)
+	}
+
+	// If toolchain detection or overrides were requested, generate a tailored Dockerfile.
+	if detected != nil {
+		toolchain.MergeVerifyTools(detected, cfg.Verify)
+		if len(detected.Tools) > 0 || len(detected.ExtraPackages) > 0 {
+			dfPath := filepath.Join(devcontainerDir, "Dockerfile")
+			dfContent := toolchain.GenerateDockerfile(cleanProject, detected)
+			if err := os.WriteFile(dfPath, []byte(dfContent), 0o644); err != nil {
+				return fmt.Errorf("write auto-detected %s: %w", dfPath, err)
+			}
+			if !slices.Contains(written, dfPath) {
+				written = append(written, dfPath)
+			}
+		}
+	}
+
+	// Always write .devcontainer/devcontainer.json referencing the sandbox image and Dockerfile.
+	dcJSONPath := filepath.Join(devcontainerDir, "devcontainer.json")
+	if !*force && !interactive && !slices.Contains(written, dcJSONPath) {
+		if _, statErr := os.Stat(dcJSONPath); statErr == nil {
+			return fmt.Errorf("refusing to overwrite existing %s (pass --force to overwrite)", dcJSONPath)
+		}
+	}
+	dcJSONContent := toolchain.GenerateDevcontainerJSON(cleanProject, effectiveImage)
+	if err := os.WriteFile(dcJSONPath, []byte(dcJSONContent), 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", dcJSONPath, err)
+	}
+	if !slices.Contains(written, dcJSONPath) {
+		written = append(written, dcJSONPath)
 	}
 
 	for _, p := range written {
@@ -274,6 +360,18 @@ func runStampWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, pr
 	_, _ = fmt.Fprintf(stdout, "assigned ports: core API %s (FACTORY_BIND_ADDR=%s), dashboard %s (FACTORY_DASHBOARD_PORT=%d)\n",
 		coreAddr, coreAddr, dashAddr, dashPort)
 	_, _ = fmt.Fprintf(stdout, "sibling .env scan only sees directories next to %s; factories stamped elsewhere are noticed once they are running\n", filepath.Dir(targetDir))
+
+	shouldBuild := *buildSandbox || (scanRepoDir != "" && !*skipSandboxBuild)
+	if shouldBuild && stampImageBuilder != nil {
+		_, _ = fmt.Fprintf(stdout, "building sandbox image %s from %s...\n", effectiveImage, devcontainerDir)
+		buildCtx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+		if err := stampImageBuilder(buildCtx, devcontainerDir, effectiveImage, stdout, stderr); err != nil {
+			return fmt.Errorf("build sandbox image %s: %w", effectiveImage, err)
+		}
+		_, _ = fmt.Fprintf(stdout, "built sandbox image %s\n", effectiveImage)
+	}
+
 	return nil
 }
 
@@ -354,4 +452,42 @@ func renderStampDotEnv(projectName, bindHost string, corePort, dashboardPort int
 	fmt.Fprintf(&b, "# FACTORY_GITHUB_BOT_LOGIN=factory-bot-%s\n", projectName)
 	fmt.Fprintf(&b, "# FACTORY_OPERATORS_JSON='{\"<vpn-op-token>\":{\"actor_id\":\"operator\",\"role\":\"operator\"},\"<hermes-token>\":{\"actor_id\":\"hermes:%s\",\"role\":\"operator\"}}'\n", projectName)
 	return b.String()
+}
+
+func defaultVerifyForToolchain(dt *toolchain.DetectedToolchain) (build, test, lint string) {
+	if dt == nil || len(dt.Tools) == 0 {
+		return "npm run build", "npm test", "npm run lint"
+	}
+	has := make(map[string]bool, len(dt.Tools))
+	for _, t := range dt.Tools {
+		has[t.Name] = true
+	}
+	if has["node"] {
+		return "npm run build", "npm test", "npm run lint"
+	}
+	switch {
+	case has["python"]:
+		return "", "pytest", "ruff check ."
+	case has["go"]:
+		return "go build ./...", "go test ./...", "go vet ./..."
+	case has["rust"]:
+		return "cargo build", "cargo test", "cargo clippy"
+	case has["ruby"]:
+		return "", "bundle exec rspec", "bundle exec rubocop"
+	default:
+		return "npm run build", "npm test", "npm run lint"
+	}
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
