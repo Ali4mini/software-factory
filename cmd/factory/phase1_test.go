@@ -258,6 +258,7 @@ func TestCLI_DoctorExitsNonZeroOnFailedCheck(t *testing.T) {
 		"--bot-token", "bot-good",
 		"--hermes-token", "hermes-bad",
 		"--github-api-url", ghMock.URL,
+		"--check-ports=false",
 	}, &stdout, &stderr)
 	if code != 1 {
 		t.Fatalf("expected exit code 1 when hermes token has push permission, got %d; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
@@ -275,6 +276,7 @@ func TestCLI_DoctorExitsNonZeroOnFailedCheck(t *testing.T) {
 		"--bot-token", "bot-good",
 		"--hermes-token", "hermes-ro",
 		"--github-api-url", ghMock.URL,
+		"--check-ports=false",
 	}, &stdout, &stderr)
 	if passCode != 0 {
 		t.Fatalf("expected exit code 0 when hermes token is read-only, got %d; stdout=%s stderr=%s", passCode, stdout.String(), stderr.String())

@@ -999,3 +999,54 @@ func TestControlPlane_WidgetsDiscoveryAndErrorIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestControlPlane_ConfigExposesRuntimePorts(t *testing.T) {
+	resolved := ResolveRuntimePorts(func(key string) string {
+		switch key {
+		case "FACTORY_HOST_BIND_ADDR":
+			return "127.0.0.1:8082"
+		case "FACTORY_CORE_PORT":
+			return "8082"
+		case "FACTORY_VPN_BIND_ADDR":
+			return "10.0.0.5"
+		case "FACTORY_DASHBOARD_PORT":
+			return "8083"
+		default:
+			return ""
+		}
+	}, ":8080")
+
+	if resolved.BindAddr != "127.0.0.1:8082" || resolved.CorePort != 8082 ||
+		resolved.DashboardAddr != "10.0.0.5:8083" || resolved.DashboardPort != 8083 {
+		t.Fatalf("unexpected ResolveRuntimePorts output: %+v", resolved)
+	}
+
+	srv := NewServer(ServerDeps{
+		Config: testControlPlaneConfig(),
+		Ports:  resolved,
+		OperatorsJSON: `{
+			"tok-alireza": {"actor_id": "alireza", "role": "operator"}
+		}`,
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/config", nil)
+	req.Header.Set("Authorization", "Bearer tok-alireza")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/config: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var resp ConfigResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode ConfigResponse: %v", err)
+	}
+	if resp.Ports == nil {
+		t.Fatalf("expected non-nil Ports in ConfigResponse")
+	}
+	if resp.Ports.BindAddr != "127.0.0.1:8082" || resp.Ports.CorePort != 8082 ||
+		resp.Ports.DashboardAddr != "10.0.0.5:8083" || resp.Ports.DashboardPort != 8083 {
+		t.Fatalf("unexpected Ports in ConfigResponse: %+v", resp.Ports)
+	}
+}

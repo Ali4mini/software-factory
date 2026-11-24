@@ -13,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/Ali4mini/software-factory/internal/ports"
 )
 
 const (
@@ -22,7 +24,7 @@ const (
 	maxAPIErrorBytes    = 64 * 1024
 )
 
-// DoctorInput configures the mechanical Hermes / GitHub / checkout / harness safety checks.
+// DoctorInput configures the mechanical Hermes / GitHub / checkout / harness / port safety checks.
 type DoctorInput struct {
 	Repo                    string
 	DefaultBranch           string
@@ -35,6 +37,15 @@ type DoctorInput struct {
 	OAuthMountPath          string
 	SandboxImage            string
 	AntigravitySandboxProbe func(ctx context.Context, image string) (exitCode int, stdout, stderr string, err error)
+
+	// Host port preflight checks (enabled when CheckPorts or PortsOnly is true,
+	// or when CoreBindAddr / DashboardAddr is explicitly set).
+	CheckPorts    bool
+	PortsOnly     bool
+	ProjectName   string
+	CoreBindAddr  string
+	DashboardAddr string
+	PortProber    *ports.Prober
 }
 
 // DoctorCheck records the outcome of a single mechanical verification check.
@@ -51,48 +62,57 @@ type DoctorReport struct {
 }
 
 // RunDoctor mechanically verifies:
-//  1. The factory GitHub bot token has pull and push permissions on Repo.
-//  2. Branch protection is enabled on DefaultBranch.
+//  1. The factory GitHub bot token has pull and push permissions on Repo (unless PortsOnly is true).
+//  2. Branch protection is enabled on DefaultBranch (unless PortsOnly is true).
 //  3. When HermesToken is provided, it is strictly read-only (fails loudly if push/admin/maintain is true).
 //  4. When LocalCheckoutPath is provided, creating a probe file fails with permission/read-only error.
+//  5. When CheckPorts/PortsOnly or port addresses are provided, host core API and dashboard ports are free
+//     or owned by this factory's own running Compose stack.
 func RunDoctor(ctx context.Context, in DoctorInput) DoctorReport {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	apiURL := strings.TrimRight(strings.TrimSpace(in.GitHubAPIURL), "/")
-	if apiURL == "" {
-		apiURL = defaultGitHubAPIURL
-	}
-	defaultBranch := strings.TrimSpace(in.DefaultBranch)
-	if defaultBranch == "" {
-		defaultBranch = "main"
-	}
-	client := in.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
-	}
-
-	owner, repo, err := splitRepo(in.Repo)
-	if err != nil {
-		return finalizeReport([]DoctorCheck{{
-			Name:   "github_bot_permissions",
-			Passed: false,
-			Detail: err.Error(),
-		}})
-	}
-	fullRepo := owner + "/" + repo
-
 	var checks []DoctorCheck
-	checks = append(checks, checkBotPermissions(ctx, client, apiURL, owner, repo, fullRepo, strings.TrimSpace(in.BotToken)))
-	checks = append(checks, checkBranchProtection(ctx, client, apiURL, owner, repo, fullRepo, defaultBranch, strings.TrimSpace(in.BotToken)))
 
-	if hermesTok := strings.TrimSpace(in.HermesToken); hermesTok != "" {
-		checks = append(checks, checkHermesTokenReadOnly(ctx, client, apiURL, owner, repo, fullRepo, hermesTok))
+	if !in.PortsOnly {
+		apiURL := strings.TrimRight(strings.TrimSpace(in.GitHubAPIURL), "/")
+		if apiURL == "" {
+			apiURL = defaultGitHubAPIURL
+		}
+		defaultBranch := strings.TrimSpace(in.DefaultBranch)
+		if defaultBranch == "" {
+			defaultBranch = "main"
+		}
+		client := in.HTTPClient
+		if client == nil {
+			client = &http.Client{Timeout: 15 * time.Second}
+		}
+
+		owner, repo, err := splitRepo(in.Repo)
+		if err != nil {
+			return finalizeReport([]DoctorCheck{{
+				Name:   "github_bot_permissions",
+				Passed: false,
+				Detail: err.Error(),
+			}})
+		}
+		fullRepo := owner + "/" + repo
+
+		checks = append(checks, checkBotPermissions(ctx, client, apiURL, owner, repo, fullRepo, strings.TrimSpace(in.BotToken)))
+		checks = append(checks, checkBranchProtection(ctx, client, apiURL, owner, repo, fullRepo, defaultBranch, strings.TrimSpace(in.BotToken)))
+
+		if hermesTok := strings.TrimSpace(in.HermesToken); hermesTok != "" {
+			checks = append(checks, checkHermesTokenReadOnly(ctx, client, apiURL, owner, repo, fullRepo, hermesTok))
+		}
+
+		if checkoutPath := strings.TrimSpace(in.LocalCheckoutPath); checkoutPath != "" {
+			checks = append(checks, checkLocalCheckoutReadOnly(checkoutPath))
+		}
 	}
 
-	if checkoutPath := strings.TrimSpace(in.LocalCheckoutPath); checkoutPath != "" {
-		checks = append(checks, checkLocalCheckoutReadOnly(checkoutPath))
+	if in.PortsOnly || in.CheckPorts || strings.TrimSpace(in.CoreBindAddr) != "" || strings.TrimSpace(in.DashboardAddr) != "" {
+		checks = append(checks, checkHostPorts(ctx, in)...)
 	}
 
 	if in.AntigravityRequired {
@@ -103,6 +123,55 @@ func RunDoctor(ctx context.Context, in DoctorInput) DoctorReport {
 	}
 
 	return finalizeReport(checks)
+}
+
+func checkHostPorts(ctx context.Context, in DoctorInput) []DoctorCheck {
+	prober := in.PortProber
+	if prober == nil {
+		prober = ports.DefaultProber()
+	}
+
+	var checks []DoctorCheck
+
+	coreHost, corePort, coreErr := ports.ParseHostPort(in.CoreBindAddr, ports.DefaultHost, ports.DefaultCorePort)
+	if coreErr != nil {
+		checks = append(checks, DoctorCheck{
+			Name:   "host_port_core",
+			Passed: false,
+			Detail: fmt.Sprintf("invalid core bind address %q: %v", in.CoreBindAddr, coreErr),
+		})
+	} else {
+		res := prober.CheckPortAvailable(ctx, coreHost, corePort, in.ProjectName)
+		checks = append(checks, DoctorCheck{
+			Name:   "host_port_core",
+			Passed: res.Available,
+			Detail: res.Detail,
+		})
+	}
+
+	dashHost, dashPort, dashErr := ports.ParseHostPort(in.DashboardAddr, ports.DefaultHost, ports.DefaultDashboardPort)
+	if dashErr != nil {
+		checks = append(checks, DoctorCheck{
+			Name:   "host_port_dashboard",
+			Passed: false,
+			Detail: fmt.Sprintf("invalid dashboard address %q: %v", in.DashboardAddr, dashErr),
+		})
+	} else if coreErr == nil && corePort == dashPort {
+		checks = append(checks, DoctorCheck{
+			Name:   "host_port_dashboard",
+			Passed: false,
+			Detail: fmt.Sprintf("dashboard port %d conflicts with core API port %d", dashPort, corePort),
+		})
+	} else {
+		res := prober.CheckPortAvailable(ctx, dashHost, dashPort, in.ProjectName)
+		checks = append(checks, DoctorCheck{
+			Name:   "host_port_dashboard",
+			Passed: res.Available,
+			Detail: res.Detail,
+		})
+	}
+
+	return checks
 }
 
 func finalizeReport(checks []DoctorCheck) DoctorReport {

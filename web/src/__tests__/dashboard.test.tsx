@@ -447,12 +447,23 @@ describe("Phase 4 Control-Plane Dashboard Pages", () => {
           core_version: "0.4.0",
           plugins: [],
         },
+        ports: {
+          bind_addr: "127.0.0.1:8082",
+          core_port: 8082,
+          dashboard_addr: "127.0.0.1:8083",
+          dashboard_port: 8083,
+        },
       })
     );
 
     const { container } = render(<CrewConfigPage />);
 
     expect(await screen.findByText(/Read-only — change via PR to project repo/i)).toBeInTheDocument();
+    expect(screen.getByText("Factory Host Ports")).toBeInTheDocument();
+    expect(screen.getByText("127.0.0.1:8082")).toBeInTheDocument();
+    expect(screen.getByText("port 8082")).toBeInTheDocument();
+    expect(screen.getByText("127.0.0.1:8083")).toBeInTheDocument();
+    expect(screen.getByText("port 8083")).toBeInTheDocument();
     expect(screen.getByText("acme/demo-app")).toBeInTheDocument();
     expect(screen.getByText("claude-opus-4-6")).toBeInTheDocument();
     expect(screen.getByText("internal/auth/**")).toBeInTheDocument();

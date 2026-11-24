@@ -104,6 +104,7 @@ type ServerDeps struct {
 	GitHubOAuth          *GitHubOAuthConfig
 	DefaultConcurrency   int
 	OnKnobUpdated        func(key string, value int)
+	Ports                *RuntimePorts
 	Version              string
 	Logger               *slog.Logger
 	SSEPollInterval      time.Duration
@@ -124,6 +125,7 @@ type Server struct {
 	retroConfig          *config.RetroConfig
 	retroRunning         atomic.Bool
 	githubPlugin         string
+	ports                *RuntimePorts
 	version              string
 	logger               *slog.Logger
 	auth                 *compiledAuth
@@ -306,6 +308,14 @@ func NewServer(deps ServerDeps) *Server {
 		sseHeartbeat = defaultSSEHeartbeatInterval
 	}
 
+	runtimePorts := deps.Ports
+	if runtimePorts == nil {
+		runtimePorts = ResolveRuntimePorts(os.Getenv, "")
+	} else {
+		cp := *runtimePorts
+		runtimePorts = &cp
+	}
+
 	s := &Server{
 		cfg:                  deps.Config,
 		lockfile:             deps.Lockfile,
@@ -317,6 +327,7 @@ func NewServer(deps ServerDeps) *Server {
 		retroRunner:          deps.RetroRunner,
 		retroConfig:          deps.RetroConfig,
 		githubPlugin:         ghPlugin,
+		ports:                runtimePorts,
 		version:              strings.TrimSpace(deps.Version),
 		logger:               logger,
 		auth:                 compiledAuth,
