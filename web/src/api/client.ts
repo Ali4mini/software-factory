@@ -245,9 +245,29 @@ export interface PluginDecl {
   config?: Record<string, unknown>;
 }
 
+export interface GitSigningConfig {
+  enabled: boolean;
+  method?: string;
+  key_env?: string;
+  key_path?: string;
+  sign_tags?: boolean;
+}
+
+export interface GitConfig {
+  signing?: GitSigningConfig;
+}
+
+export interface GitSigningStatus {
+  enabled: boolean;
+  method?: string;
+  sign_tags: boolean;
+  key_configured: boolean;
+}
+
 export interface FactoryConfig {
   api_version: string;
   project: ProjectConfig;
+  git?: GitConfig;
   sandbox: SandboxConfig;
   verify: VerifyConfig;
   crew: CrewConfig;
@@ -292,6 +312,7 @@ export interface ConfigResponse {
   config: FactoryConfig | null;
   lock: FactoryLockfile | null;
   ports?: RuntimePorts;
+  git_signing?: GitSigningStatus | null;
 }
 
 export interface PluginCapability {

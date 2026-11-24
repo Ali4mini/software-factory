@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Ali4mini/software-factory/internal/config"
 )
 
 func TestDoctor_FailsIfHermesTokenHasPushPermission(t *testing.T) {
@@ -310,6 +312,79 @@ func TestDoctor_CursorChecks(t *testing.T) {
 		})
 		if !present.Passed {
 			t.Fatalf("expected present agent, got %+v", present)
+		}
+	})
+}
+
+func TestDoctor_GitCommitSigningCheck(t *testing.T) {
+	ghMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/acme/web-app":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"full_name":   "acme/web-app",
+				"permissions": map[string]bool{"pull": true, "push": true},
+			})
+		case "/repos/acme/web-app/branches/main/protection":
+			_ = json.NewEncoder(w).Encode(map[string]any{"enabled": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ghMock.Close()
+
+	t.Run("fails loudly when signing enabled and key missing", func(t *testing.T) {
+		report := RunDoctor(context.Background(), DoctorInput{
+			Repo:          "acme/web-app",
+			DefaultBranch: "main",
+			BotToken:      "bot-rw",
+			GitHubAPIURL:  ghMock.URL,
+			GitSigning: config.GitSigningConfig{
+				Enabled: true,
+				Method:  "ssh",
+			},
+			LookupEnv: func(string) (string, bool) { return "", false },
+		})
+		if report.OK {
+			t.Fatalf("expected doctor to FAIL when signing enabled and key missing, got %+v", report)
+		}
+		var found bool
+		for _, chk := range report.Checks {
+			if chk.Name == "git_commit_signing" {
+				found = true
+				if chk.Passed {
+					t.Fatalf("expected git_commit_signing check to fail, got %+v", chk)
+				}
+				if !strings.Contains(chk.Detail, config.DefaultGitSigningKeyEnv) {
+					t.Fatalf("expected detail to mention %s, got %q", config.DefaultGitSigningKeyEnv, chk.Detail)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("expected git_commit_signing check in report: %+v", report.Checks)
+		}
+	})
+
+	t.Run("passes when signing enabled and key present", func(t *testing.T) {
+		keyFile := filepath.Join(t.TempDir(), "signing_key")
+		if err := os.WriteFile(keyFile, []byte("-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n-----END OPENSSH PRIVATE KEY-----\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		report := RunDoctor(context.Background(), DoctorInput{
+			Repo:          "acme/web-app",
+			DefaultBranch: "main",
+			BotToken:      "bot-rw",
+			GitHubAPIURL:  ghMock.URL,
+			GitSigning: config.GitSigningConfig{
+				Enabled:  true,
+				Method:   "ssh",
+				KeyPath:  keyFile,
+				SignTags: true,
+			},
+			LookupEnv: func(string) (string, bool) { return "", false },
+		})
+		if !report.OK {
+			t.Fatalf("expected doctor to PASS when signing key configured, got %+v", report)
 		}
 	})
 }

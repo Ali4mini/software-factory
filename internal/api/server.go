@@ -107,6 +107,7 @@ type ServerDeps struct {
 	Ports                *RuntimePorts
 	Version              string
 	Logger               *slog.Logger
+	LookupEnv            func(string) (string, bool)
 	SSEPollInterval      time.Duration
 	SSEHeartbeatInterval time.Duration
 }
@@ -128,6 +129,7 @@ type Server struct {
 	ports                *RuntimePorts
 	version              string
 	logger               *slog.Logger
+	lookupEnv            func(string) (string, bool)
 	auth                 *compiledAuth
 	knobs                *KnobRegistry
 	onKnobUpdated        func(key string, value int)
@@ -330,6 +332,7 @@ func NewServer(deps ServerDeps) *Server {
 		ports:                runtimePorts,
 		version:              strings.TrimSpace(deps.Version),
 		logger:               logger,
+		lookupEnv:            deps.LookupEnv,
 		auth:                 compiledAuth,
 		knobs:                knobReg,
 		onKnobUpdated:        deps.OnKnobUpdated,

@@ -1017,3 +1017,107 @@ func TestGit_PrepareWorkspaceReuseAndResetWorkingTree(t *testing.T) {
 		t.Fatalf("branch = %q, want factory/issue-202", branch)
 	}
 }
+func TestGit_CommitWorkspaceAndTagWorkspace_Signing(t *testing.T) {
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skip("ssh-keygen not available")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+
+	tmpDir := t.TempDir()
+	keyPath := filepath.Join(tmpDir, "factory_ed25519")
+	if out, err := exec.Command("ssh-keygen", "-t", "ed25519", "-N", "", "-f", keyPath, "-C", "factory-bot@users.noreply.github.com").CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen failed: %v: %s", err, out)
+	}
+	pubBytes, err := os.ReadFile(keyPath + ".pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowedSigners := filepath.Join(tmpDir, "allowed_signers")
+	if err := os.WriteFile(allowedSigners, []byte("factory-bot@users.noreply.github.com "+strings.TrimSpace(string(pubBytes))+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bareRepo := setupBareRepo(t)
+	baseWorkDir := filepath.Join(tmpDir, "workspaces")
+	ctx := context.Background()
+
+	runner := NewRunner(nil, config.SandboxConfig{}, baseWorkDir).
+		WithGitSigning(config.GitSigningConfig{
+			Enabled:  true,
+			Method:   "ssh",
+			KeyPath:  keyPath,
+			SignTags: true,
+		})
+
+	wsDir, err := runner.PrepareWorkspace(ctx, "run-commit-sign", bareRepo, "main", "factory/issue-900", "")
+	if err != nil {
+		t.Fatalf("PrepareWorkspace failed: %v", err)
+	}
+
+	// Verify PrepareWorkspace ensures fallback git author identity is configured.
+	if name := runGitTestCmd(t, wsDir, "config", "--get", "user.name"); name == "" {
+		t.Fatalf("expected fallback user.name configured in workspace")
+	}
+	if email := runGitTestCmd(t, wsDir, "config", "--get", "user.email"); email == "" {
+		t.Fatalf("expected fallback user.email configured in workspace")
+	}
+
+	// Clean working tree is a no-op for CommitWorkspace.
+	headBefore := runGitTestCmd(t, wsDir, "rev-parse", "HEAD")
+	if err := runner.CommitWorkspace(ctx, wsDir, "Software Factory", "factory-bot@users.noreply.github.com", "noop"); err != nil {
+		t.Fatalf("CommitWorkspace on clean tree error = %v", err)
+	}
+	if headAfter := runGitTestCmd(t, wsDir, "rev-parse", "HEAD"); headAfter != headBefore {
+		t.Fatalf("CommitWorkspace on clean tree unexpectedly created a commit")
+	}
+
+	// Uncommitted change is committed and cryptographically signed.
+	if err := os.WriteFile(filepath.Join(wsDir, "signed.txt"), []byte("hello signed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.CommitWorkspace(ctx, wsDir, "Software Factory", "factory-bot@users.noreply.github.com", "feat: signed host commit"); err != nil {
+		t.Fatalf("CommitWorkspace failed: %v", err)
+	}
+	runGitTestCmd(t, wsDir, "-c", "gpg.ssh.allowedSignersFile="+allowedSigners, "verify-commit", "HEAD")
+
+	// TagWorkspace signs tag when sign_tags=true.
+	if err := runner.TagWorkspace(ctx, wsDir, "v1.0.0-signed", "release v1.0.0"); err != nil {
+		t.Fatalf("TagWorkspace(sign_tags=true) failed: %v", err)
+	}
+	runGitTestCmd(t, wsDir, "-c", "gpg.ssh.allowedSignersFile="+allowedSigners, "verify-tag", "v1.0.0-signed")
+
+	// TagWorkspace creates unsigned tag when sign_tags=false.
+	runnerNoTagSign := NewRunner(nil, config.SandboxConfig{}, baseWorkDir).
+		WithGitSigning(config.GitSigningConfig{
+			Enabled:  true,
+			Method:   "ssh",
+			KeyPath:  keyPath,
+			SignTags: false,
+		})
+	if err := runnerNoTagSign.TagWorkspace(ctx, wsDir, "v1.0.0-unsigned", "unsigned tag"); err != nil {
+		t.Fatalf("TagWorkspace(sign_tags=false) failed: %v", err)
+	}
+	verifyCmd := exec.Command("git", "-C", wsDir, "-c", "gpg.ssh.allowedSignersFile="+allowedSigners, "verify-tag", "v1.0.0-unsigned")
+	if err := verifyCmd.Run(); err == nil {
+		t.Fatalf("expected verify-tag to fail on unsigned tag when sign_tags=false")
+	}
+
+	// Missing key fails loudly on CommitWorkspace and TagWorkspace.
+	runnerMissing := NewRunner(nil, config.SandboxConfig{}, baseWorkDir).
+		WithGitSigning(config.GitSigningConfig{
+			Enabled: true,
+			Method:  "ssh",
+		}).
+		WithLookupEnv(func(string) (string, bool) { return "", false })
+	if err := os.WriteFile(filepath.Join(wsDir, "fail.txt"), []byte("should fail\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runnerMissing.CommitWorkspace(ctx, wsDir, "Software Factory", "factory-bot@users.noreply.github.com", "should fail"); err == nil {
+		t.Fatalf("expected CommitWorkspace to fail loudly when signing key missing")
+	}
+	if err := runnerMissing.TagWorkspace(ctx, wsDir, "v1.0.0-fail", "should fail"); err == nil {
+		t.Fatalf("expected TagWorkspace to fail loudly when signing key missing")
+	}
+}

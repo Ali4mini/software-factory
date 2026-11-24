@@ -26,6 +26,7 @@ import (
 
 	"github.com/Ali4mini/software-factory/internal/api"
 	"github.com/Ali4mini/software-factory/internal/config"
+	"github.com/Ali4mini/software-factory/internal/gitsign"
 	"github.com/Ali4mini/software-factory/internal/harness"
 	"github.com/Ali4mini/software-factory/internal/hermes"
 	"github.com/Ali4mini/software-factory/internal/llmproxy"
@@ -171,6 +172,10 @@ func runServe(args []string, stderr io.Writer) error {
 		return preflightErr
 	}
 
+	if err := gitsign.ValidateStartup(cfg.Git.Signing, os.LookupEnv); err != nil {
+		return fmt.Errorf("git commit signing preflight failed: %w", err)
+	}
+
 	lockPath := filepath.Join(filepath.Dir(*configPath), "factory.lock")
 	var lockfile *config.Lockfile
 	if lf, lfErr := config.LoadLock(lockPath); lfErr == nil {
@@ -273,7 +278,8 @@ func runServe(args []string, stderr io.Writer) error {
 
 	sbRunner := sandbox.NewRunner(dockerCli, cfg.Sandbox, workspacesDir).
 		WithProject(cfg.Project.Name).
-		WithStateDirs(*stateDir, os.Getenv("FACTORY_HOST_STATE_DIR"))
+		WithStateDirs(*stateDir, os.Getenv("FACTORY_HOST_STATE_DIR")).
+		WithGitSigning(cfg.Git.Signing)
 
 	bridge := mcpbridge.NewBridge(host).WithBaseDir(bridgesDir)
 	toolBinaryPath := resolveToolBinaryPath(*pluginsDir, os.Getenv("FACTORY_TOOL_BINARY"))

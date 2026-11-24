@@ -14,10 +14,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
     g++ \
     git \
+    gnupg \
     libasan8 \
     libubsan1 \
     llvm \
     ninja-build \
+    openssh-client \
   && rm -rf /var/lib/apt/lists/*
 
 ENV CCACHE_DIR=/cache/ccache \

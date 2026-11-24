@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Ali4mini/software-factory/internal/config"
+	"github.com/Ali4mini/software-factory/internal/gitsign"
 	"github.com/Ali4mini/software-factory/internal/ports"
 )
 
@@ -52,6 +54,8 @@ type DoctorInput struct {
 	// InsideContainer forces the Docker-only port check used when doctor runs
 	// in the core container. Nil detects /.dockerenv or FACTORY_HOST_BIND_ADDR.
 	InsideContainer *bool
+	GitSigning      config.GitSigningConfig
+	LookupEnv       func(string) (string, bool)
 }
 
 // DoctorCheck records the outcome of a single mechanical verification check.
@@ -128,16 +132,13 @@ func RunDoctor(ctx context.Context, in DoctorInput) DoctorReport {
 		}
 	}
 
-	if in.AntigravityRequired {
-		checks = append(checks, CheckAntigravityAuth(in.OAuthMountPath))
-		if img := strings.TrimSpace(in.SandboxImage); img != "" || in.AntigravitySandboxProbe != nil {
-			checks = append(checks, CheckAntigravitySandboxCLI(ctx, img, in.AntigravitySandboxProbe))
-		}
-	}
-
 	if in.CursorRequired {
 		checks = append(checks, CheckCursorAuth(in.OAuthMountPath, in.CursorAPIKey))
 		checks = append(checks, CheckCursorSandboxCLI(ctx, in.SandboxImage, in.CursorSandboxProbe))
+	}
+
+	if in.GitSigning.Enabled {
+		checks = append(checks, checkGitSigning(in.GitSigning, in.LookupEnv))
 	}
 
 	return finalizeReport(checks)
@@ -207,6 +208,22 @@ func doctorInsideContainer(in DoctorInput) bool {
 		return true
 	}
 	return strings.TrimSpace(os.Getenv("FACTORY_HOST_BIND_ADDR")) != ""
+}
+
+func checkGitSigning(cfg config.GitSigningConfig, lookupEnv func(string) (string, bool)) DoctorCheck {
+	const checkName = "git_commit_signing"
+	if err := gitsign.ValidateStartup(cfg, lookupEnv); err != nil {
+		return DoctorCheck{
+			Name:   checkName,
+			Passed: false,
+			Detail: err.Error(),
+		}
+	}
+	return DoctorCheck{
+		Name:   checkName,
+		Passed: true,
+		Detail: fmt.Sprintf("git commit signing configured (method=%s, sign_tags=%v)", strings.ToLower(strings.TrimSpace(cfg.Method)), cfg.SignTags),
+	}
 }
 
 func finalizeReport(checks []DoctorCheck) DoctorReport {

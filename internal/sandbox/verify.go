@@ -61,11 +61,12 @@ func (r *Runner) RunVerify(ctx context.Context, runID, workspaceDir string, veri
 
 	for _, chk := range checks {
 		res, err := r.RunInSandbox(ctx, ExecRequest{
-			RunID:        runID,
-			Project:      r.projectName,
-			WorkspaceDir: workspaceDir,
-			Command:      []string{"sh", "-c", chk.command},
-			DisableOAuth: true,
+			RunID:          runID,
+			Project:        r.projectName,
+			WorkspaceDir:   workspaceDir,
+			Command:        []string{"sh", "-c", chk.command},
+			DisableOAuth:   true,
+			DisableSigning: true,
 		})
 		output := combineCheckOutput(res.Stdout, res.Stderr)
 		if err != nil {

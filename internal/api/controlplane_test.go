@@ -1069,7 +1069,6 @@ func TestControlPlane_ConfigExposesRuntimePorts(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer tok-alireza")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
-
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/v1/config: expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -1084,5 +1083,81 @@ func TestControlPlane_ConfigExposesRuntimePorts(t *testing.T) {
 	if resp.Ports.BindAddr != "127.0.0.1:8082" || resp.Ports.CorePort != 8082 ||
 		resp.Ports.DashboardAddr != "10.0.0.5:8083" || resp.Ports.DashboardPort != 8083 {
 		t.Fatalf("unexpected Ports in ConfigResponse: %+v", resp.Ports)
+	}
+}
+
+func TestControlPlane_ConfigExposesGitSigningStatusWithoutLeakingSecrets(t *testing.T) {
+	st := openTestStore(t)
+	cfg := testControlPlaneConfig()
+	cfg.Git.Signing = config.GitSigningConfig{
+		Enabled:  true,
+		Method:   "ssh",
+		KeyEnv:   "FACTORY_GIT_SIGNING_KEY",
+		SignTags: true,
+	}
+
+	const fakePrivateKey = "-----BEGIN OPENSSH PRIVATE KEY-----\nSUPER_SECRET_SIGNING_MATERIAL_DO_NOT_LEAK\n-----END OPENSSH PRIVATE KEY-----\n"
+
+	srv := NewServer(ServerDeps{
+		Config: cfg,
+		Store:  st,
+		OperatorsJSON: `{
+			"tok-alireza": {"actor_id": "alireza", "role": "operator"}
+		}`,
+		LookupEnv: func(k string) (string, bool) {
+			if k == "FACTORY_GIT_SIGNING_KEY" {
+				return fakePrivateKey, true
+			}
+			return "", false
+		},
+>>>>>>> d0900d8 (feat(git): add opt-in commit and tag signing for factory commits)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/config", nil)
+	req.Header.Set("Authorization", "Bearer tok-alireza")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/config: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	rawBody := rec.Body.String()
+	for _, leaked := range []string{"SUPER_SECRET_SIGNING_MATERIAL_DO_NOT_LEAK", "BEGIN OPENSSH"} {
+		if strings.Contains(rawBody, leaked) {
+			t.Fatalf("GET /api/v1/config leaked signing key material %q:\n%s", leaked, rawBody)
+		}
+	}
+
+	var resp ConfigResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode config response: %v", err)
+	}
+	if resp.GitSigning == nil {
+		t.Fatalf("expected git_signing metadata in ConfigResponse")
+	}
+	if !resp.GitSigning.Enabled || resp.GitSigning.Method != "ssh" || !resp.GitSigning.SignTags || !resp.GitSigning.KeyConfigured {
+		t.Fatalf("unexpected git_signing metadata: %+v", resp.GitSigning)
+	}
+
+	// Missing key reports key_configured=false.
+	srvMissing := NewServer(ServerDeps{
+		Config: cfg,
+		Store:  st,
+		OperatorsJSON: `{
+			"tok-alireza": {"actor_id": "alireza", "role": "operator"}
+		}`,
+		LookupEnv: func(string) (string, bool) { return "", false },
+	})
+	rec2 := httptest.NewRecorder()
+	srvMissing.Handler().ServeHTTP(rec2, req)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/config (missing key): expected 200, got %d", rec2.Code)
+	}
+	var resp2 ConfigResponse
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatalf("decode config response 2: %v", err)
+	}
+	if resp2.GitSigning == nil || resp2.GitSigning.KeyConfigured {
+		t.Fatalf("expected key_configured=false when key missing, got %+v", resp2.GitSigning)
 	}
 }

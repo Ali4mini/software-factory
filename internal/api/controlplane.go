@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Ali4mini/software-factory/internal/config"
+	"github.com/Ali4mini/software-factory/internal/gitsign"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
 	"github.com/Ali4mini/software-factory/internal/ports"
 	"github.com/Ali4mini/software-factory/internal/queue"
@@ -131,12 +132,21 @@ func ResolveRuntimePorts(getenv func(string) string, bindAddr string) *RuntimePo
 	}
 }
 
+// GitSigningStatus describes non-secret commit signing configuration and readiness.
+type GitSigningStatus struct {
+	Enabled       bool   `json:"enabled"`
+	Method        string `json:"method,omitempty"`
+	SignTags      bool   `json:"sign_tags"`
+	KeyConfigured bool   `json:"key_configured"`
+}
+
 // ConfigResponse is returned by GET /api/v1/config.
 type ConfigResponse struct {
-	ReadOnly bool             `json:"read_only"`
-	Config   *config.Config   `json:"config"`
-	Lock     *config.Lockfile `json:"lock"`
-	Ports    *RuntimePorts    `json:"ports,omitempty"`
+	ReadOnly   bool              `json:"read_only"`
+	Config     *config.Config    `json:"config"`
+	Lock       *config.Lockfile  `json:"lock"`
+	Ports      *RuntimePorts     `json:"ports,omitempty"`
+	GitSigning *GitSigningStatus `json:"git_signing,omitempty"`
 }
 
 // PluginInfoResponse describes a single plugin entry returned by GET /api/v1/plugins.
@@ -587,11 +597,24 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, ConfigResponse{
-		ReadOnly: true,
-		Config:   sanitizeConfig(s.cfg),
-		Lock:     sanitizeLockfile(s.lockfile),
-		Ports:    rp,
+		ReadOnly:   true,
+		Config:     sanitizeConfig(s.cfg),
+		Lock:       sanitizeLockfile(s.lockfile),
+		Ports:      rp,
+		GitSigning: buildGitSigningStatus(s.cfg, s.lookupEnv),
 	})
+}
+
+func buildGitSigningStatus(cfg *config.Config, lookupEnv func(string) (string, bool)) *GitSigningStatus {
+	if cfg == nil {
+		return nil
+	}
+	return &GitSigningStatus{
+		Enabled:       cfg.Git.Signing.Enabled,
+		Method:        strings.ToLower(strings.TrimSpace(cfg.Git.Signing.Method)),
+		SignTags:      cfg.Git.Signing.SignTags,
+		KeyConfigured: gitsign.IsKeyConfigured(cfg.Git.Signing, lookupEnv),
+	}
 }
 
 func (s *Server) handleGetPlugins(w http.ResponseWriter, r *http.Request) {
@@ -989,6 +1012,12 @@ func sanitizeConfig(cfg *config.Config) *config.Config {
 	cp.RiskPolicy.Labels = slices.Clone(cfg.RiskPolicy.Labels)
 	cp.Preemption.CIProcessPatterns = slices.Clone(cfg.Preemption.CIProcessPatterns)
 	cp.Preemption.CILockFiles = slices.Clone(cfg.Preemption.CILockFiles)
+	if strings.Contains(strings.ToUpper(cp.Git.Signing.KeyEnv), "-----BEGIN") || strings.ContainsAny(cp.Git.Signing.KeyEnv, "\r\n") {
+		cp.Git.Signing.KeyEnv = "[REDACTED]"
+	}
+	if strings.Contains(strings.ToUpper(cp.Git.Signing.KeyPath), "-----BEGIN") || strings.ContainsAny(cp.Git.Signing.KeyPath, "\r\n") {
+		cp.Git.Signing.KeyPath = "[REDACTED]"
+	}
 
 	if cfg.Plugins != nil {
 		cp.Plugins = make([]config.PluginDecl, len(cfg.Plugins))

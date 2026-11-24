@@ -2,6 +2,8 @@ package sandbox
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -317,5 +319,148 @@ func TestWrapCommandWithOAuthCopy_KeepsCredentialsInOwningHome(t *testing.T) {
 	fanOut := `cp "$f" "$HOME_DIR/.codex/"; cp "$f" "$HOME_DIR/.claude/"; cp "$f" "$HOME_DIR/.cursor/"`
 	if strings.Contains(script, fanOut) {
 		t.Fatalf("OAuth copy script still fans one file into every CLI home:\n%s", script)
+	}
+}
+
+func TestRunInSandbox_GitSigningSSHMountTmpfsAndCleanup(t *testing.T) {
+	fake := &fakeDockerAPI{exitCodes: []int64{0, 0}}
+
+	stateDir := t.TempDir()
+	runner := NewRunnerWithConfig(RunnerConfig{
+		Docker: fake,
+		Sandbox: config.SandboxConfig{
+			Image:   "golang:1.24",
+			WorkDir: "/workspace",
+		},
+		GitSigning: config.GitSigningConfig{
+			Enabled:  true,
+			Method:   "ssh",
+			SignTags: true,
+		},
+		LookupEnv: func(k string) (string, bool) {
+			if k == config.DefaultGitSigningKeyEnv {
+				return "-----BEGIN OPENSSH PRIVATE KEY-----\nfake-key-body\n-----END OPENSSH PRIVATE KEY-----\n", true
+			}
+			return "", false
+		},
+		BaseWorkDir:       filepath.Join(stateDir, "workspaces"),
+		ProjectName:       "demo",
+		ContainerStateDir: stateDir,
+		HostStateDir:      "/srv/host/state",
+	})
+
+	_, err := runner.RunInSandbox(context.Background(), ExecRequest{
+		RunID:        "run-sign-1",
+		WorkspaceDir: filepath.Join(stateDir, "workspaces", "run-sign-1"),
+		Command:      []string{"claude", "--print"},
+	})
+	if err != nil {
+		t.Fatalf("RunInSandbox with ssh signing failed: %v", err)
+	}
+
+	call := fake.createCalls[0]
+
+	// 1. Verify RO bind mount of staged signing key translated for DooD.
+	var foundSigningBind string
+	for _, b := range call.HostConfig.Binds {
+		if strings.HasSuffix(b, ":"+SigningReadOnlyMount+"/signing_key:ro") {
+			foundSigningBind = b
+			break
+		}
+	}
+	if foundSigningBind == "" {
+		t.Fatalf("expected signing key RO bind mount in %v", call.HostConfig.Binds)
+	}
+	if !strings.HasPrefix(foundSigningBind, "/srv/host/state/signing/") {
+		t.Fatalf("expected DooD-translated host path in signing bind, got %q", foundSigningBind)
+	}
+
+	// 2. Verify tmpfs mount for ephemeral 0600 key copy is writable by non-root container users.
+	if opts, ok := call.HostConfig.Tmpfs[SigningWritableDir]; !ok || !strings.Contains(opts, "mode=1777") {
+		t.Fatalf("expected tmpfs mount with mode=1777 at %s, got %v", SigningWritableDir, call.HostConfig.Tmpfs)
+	}
+
+	// 3. Verify command creates user-owned 0700 work subdir and wraps signing copy with chmod 0600.
+	joinedCmd := strings.Join(call.Config.Cmd, " ")
+	if !strings.Contains(joinedCmd, "chmod 0700 "+SigningWorkSubdir) || !strings.Contains(joinedCmd, "chmod 0600 "+ContainerSSHSigningKeyPath) {
+		t.Fatalf("expected non-root-safe signing copy wrapper, got cmd=%v", call.Config.Cmd)
+	}
+
+	// 4. Verify GIT_CONFIG_COUNT env vars are injected and private key material is NOT in env.
+	for _, wantEnv := range []string{
+		"GIT_CONFIG_COUNT=4",
+		"GIT_CONFIG_KEY_0=commit.gpgsign",
+		"GIT_CONFIG_VALUE_0=true",
+		"GIT_CONFIG_KEY_1=tag.gpgsign",
+		"GIT_CONFIG_VALUE_1=true",
+		"GIT_CONFIG_KEY_2=gpg.format",
+		"GIT_CONFIG_VALUE_2=ssh",
+		"GIT_CONFIG_KEY_3=user.signingkey",
+		"GIT_CONFIG_VALUE_3=" + ContainerSSHSigningKeyPath,
+	} {
+		if !slices.Contains(call.Config.Env, wantEnv) {
+			t.Fatalf("missing expected git signing env %q in %v", wantEnv, call.Config.Env)
+		}
+	}
+	for _, kv := range call.Config.Env {
+		if strings.Contains(kv, "fake-key-body") || strings.Contains(kv, "BEGIN OPENSSH") {
+			t.Fatalf("private key material leaked into container env: %q", kv)
+		}
+	}
+
+	// 5. Verify ephemeral host signing dir was cleaned up after RunInSandbox returned.
+	entries, err := os.ReadDir(filepath.Join(stateDir, "signing"))
+	if err == nil && len(entries) != 0 {
+		t.Fatalf("expected ephemeral signing staging dir to be cleaned up, found %v", entries)
+	}
+
+	// 6. Verify DisableSigning=true omits signing mounts and env vars.
+	_, err = runner.RunInSandbox(context.Background(), ExecRequest{
+		RunID:          "run-sign-2",
+		WorkspaceDir:   filepath.Join(stateDir, "workspaces", "run-sign-2"),
+		Command:        []string{"go", "test", "./..."},
+		DisableSigning: true,
+	})
+	if err != nil {
+		t.Fatalf("RunInSandbox with DisableSigning=true failed: %v", err)
+	}
+	call2 := fake.createCalls[1]
+	for _, b := range call2.HostConfig.Binds {
+		if strings.Contains(b, SigningReadOnlyMount) {
+			t.Fatalf("DisableSigning=true must not mount signing key, got %v", call2.HostConfig.Binds)
+		}
+	}
+	for _, kv := range call2.Config.Env {
+		if strings.HasPrefix(kv, "GIT_CONFIG_") {
+			t.Fatalf("DisableSigning=true must not inject GIT_CONFIG_* env, got %v", call2.Config.Env)
+		}
+	}
+}
+
+func TestRunInSandbox_GitSigningMissingKeyFailsLoudly(t *testing.T) {
+	fake := &fakeDockerAPI{exitCodes: []int64{0}}
+	runner := NewRunnerWithConfig(RunnerConfig{
+		Docker: fake,
+		Sandbox: config.SandboxConfig{
+			Image:   "golang:1.24",
+			WorkDir: "/workspace",
+		},
+		GitSigning: config.GitSigningConfig{
+			Enabled: true,
+			Method:  "ssh",
+		},
+		LookupEnv: func(string) (string, bool) { return "", false },
+	})
+
+	_, err := runner.RunInSandbox(context.Background(), ExecRequest{
+		RunID:        "run-missing-key",
+		WorkspaceDir: t.TempDir(),
+		Command:      []string{"echo", "hi"},
+	})
+	if err == nil {
+		t.Fatalf("expected error when git signing enabled and key missing")
+	}
+	if len(fake.createCalls) != 0 {
+		t.Fatalf("container must not be created when signing key preparation fails")
 	}
 }

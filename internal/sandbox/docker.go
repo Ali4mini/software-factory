@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Ali4mini/software-factory/internal/config"
+	"github.com/Ali4mini/software-factory/internal/gitsign"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/network"
@@ -39,6 +40,17 @@ const (
 	ContainerToolSocketPath = "/run/factory/tool.sock"
 	// ContainerMCPConfigPath is the read-only mount path for the per-run MCP config inside devcontainers.
 	ContainerMCPConfigPath = "/run/factory/mcp.json"
+
+	// SigningReadOnlyMount is the read-only container mount point for staged git signing keys.
+	SigningReadOnlyMount = "/run/factory-signing-ro"
+	// SigningWritableDir is the ephemeral container tmpfs directory holding 0600 signing key copies.
+	SigningWritableDir = "/run/factory-signing"
+	// SigningWorkSubdir is the user-owned 0700 subdir inside SigningWritableDir created at container start.
+	SigningWorkSubdir = "/run/factory-signing/work"
+	// ContainerSSHSigningKeyPath is the ephemeral tmpfs path for the SSH signing key inside devcontainers.
+	ContainerSSHSigningKeyPath = "/run/factory-signing/work/signing_key"
+	// ContainerGNUPGHomeDir is the ephemeral tmpfs path for the GPG keyring inside devcontainers.
+	ContainerGNUPGHomeDir = "/run/factory-signing/work/gnupg"
 
 	containerRemoveTimeout = 15 * time.Second
 	containerLogsTimeout   = 5 * time.Second
@@ -71,6 +83,8 @@ func NewDockerClient() (DockerAPI, error) {
 type RunnerConfig struct {
 	Docker            DockerAPI
 	Sandbox           config.SandboxConfig
+	GitSigning        config.GitSigningConfig
+	LookupEnv         func(string) (string, bool)
 	BaseWorkDir       string
 	ProjectName       string
 	ContainerStateDir string
@@ -81,6 +95,8 @@ type RunnerConfig struct {
 type Runner struct {
 	docker            DockerAPI
 	cfg               config.SandboxConfig
+	gitSigning        config.GitSigningConfig
+	lookupEnv         func(string) (string, bool)
 	baseWorkDir       string
 	projectName       string
 	ContainerStateDir string
@@ -101,6 +117,8 @@ func NewRunnerWithConfig(cfg RunnerConfig) *Runner {
 	return &Runner{
 		docker:            cfg.Docker,
 		cfg:               cfg.Sandbox,
+		gitSigning:        cfg.GitSigning,
+		lookupEnv:         cfg.LookupEnv,
 		baseWorkDir:       cfg.BaseWorkDir,
 		projectName:       strings.TrimSpace(cfg.ProjectName),
 		ContainerStateDir: strings.TrimSpace(cfg.ContainerStateDir),
@@ -119,6 +137,18 @@ func (r *Runner) WithProject(projectName string) *Runner {
 func (r *Runner) WithStateDirs(containerDir, hostDir string) *Runner {
 	r.ContainerStateDir = strings.TrimSpace(containerDir)
 	r.HostStateDir = strings.TrimSpace(hostDir)
+	return r
+}
+
+// WithGitSigning configures commit/tag signing for host git operations and sandboxed coder runs.
+func (r *Runner) WithGitSigning(cfg config.GitSigningConfig) *Runner {
+	r.gitSigning = cfg
+	return r
+}
+
+// WithLookupEnv overrides environment lookup (used in tests for git signing key resolution).
+func (r *Runner) WithLookupEnv(fn func(string) (string, bool)) *Runner {
+	r.lookupEnv = fn
 	return r
 }
 
@@ -159,6 +189,7 @@ type ExecRequest struct {
 	Timeout          time.Duration
 	Labels           map[string]string
 	DisableOAuth     bool
+	DisableSigning   bool
 	ToolBridgeSocket string
 	ToolBinaryPath   string
 	MCPConfigPath    string
@@ -225,6 +256,30 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 	oauthPath := strings.TrimSpace(r.cfg.OAuthMountPath)
 	oauthEnabled := oauthPath != "" && !req.DisableOAuth && !proxyEnabled
 
+	var (
+		signSess          *gitsign.Session
+		signingNeedsTmpfs bool
+		signingCopyMode   string // "ssh" or "gpg"
+		signingEnv        []string
+	)
+	if r.gitSigning.Enabled && !req.DisableSigning {
+		stageBase := ""
+		if strings.TrimSpace(r.ContainerStateDir) != "" {
+			stageBase = filepath.Join(r.ContainerStateDir, "signing")
+		}
+		// SandboxMount keeps the host key 0600 in a 0700 directory owned by the
+		// sandbox uid. It is never staged world-readable.
+		signSess, err = gitsign.Prepare(r.gitSigning, gitsign.PrepareOptions{
+			LookupEnv:    r.lookupEnv,
+			TempDir:      stageBase,
+			SandboxMount: true,
+		})
+		if err != nil {
+			return res, fmt.Errorf("prepare git signing for sandbox: %w", err)
+		}
+		defer func() { _ = signSess.Close() }()
+	}
+
 	toolBinaryPath := strings.TrimSpace(req.ToolBinaryPath)
 	toolBridgeSocket := strings.TrimSpace(req.ToolBridgeSocket)
 	mcpConfigPath := strings.TrimSpace(req.MCPConfigPath)
@@ -232,6 +287,25 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 	binds := []string{fmt.Sprintf("%s:%s", r.translateBindSource(req.WorkspaceDir), workDir)}
 	if oauthEnabled {
 		binds = append(binds, fmt.Sprintf("%s:%s:ro", oauthPath, OAuthReadOnlyMount))
+	}
+	if signSess != nil {
+		switch signSess.Method {
+		case "ssh":
+			if signSess.KeyFilePath != "" {
+				binds = append(binds, fmt.Sprintf("%s:%s/signing_key:ro", r.translateBindSource(signSess.KeyFilePath), SigningReadOnlyMount))
+				signingNeedsTmpfs = true
+				signingCopyMode = "ssh"
+				signingEnv = append(signingEnv, signSess.GitConfigEnv(ContainerSSHSigningKeyPath)...)
+			}
+		case "gpg":
+			if signSess.GNUPGHome != "" {
+				binds = append(binds, fmt.Sprintf("%s:%s/gnupg:ro", r.translateBindSource(signSess.GNUPGHome), SigningReadOnlyMount))
+				signingNeedsTmpfs = true
+				signingCopyMode = "gpg"
+				signingEnv = append(signingEnv, "GNUPGHOME="+ContainerGNUPGHomeDir)
+			}
+			signingEnv = append(signingEnv, signSess.GitConfigEnv("")...)
+		}
 	}
 	if toolBinaryPath != "" {
 		binds = append(binds, fmt.Sprintf("%s:%s:ro", r.translateBindSource(toolBinaryPath), ContainerToolBinaryPath))
@@ -249,11 +323,17 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 	}
 
 	cmd := append([]string(nil), req.Command...)
+	if signingCopyMode != "" {
+		cmd = wrapCommandWithSigningCopy(cmd, signingCopyMode)
+	}
 	if oauthEnabled {
 		cmd = wrapCommandWithOAuthCopy(cmd)
 	}
 
 	env := sanitizeEnv(req.Env, req.ExtraEnv, oauthEnabled, proxyEnabled)
+	if len(signingEnv) > 0 {
+		env = append(env, signingEnv...)
+	}
 	if toolBridgeSocket != "" {
 		env = append(env, "FACTORY_TOOL_SOCKET="+ContainerToolSocketPath)
 	}
@@ -320,10 +400,14 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 			BlkioWeight: blkioWeight,
 		},
 	}
-	if oauthEnabled {
-		hostCfg.Tmpfs = map[string]string{
-			OAuthWritableDir: "rw,noexec,nosuid,nodev,size=64m",
-			OAuthHomeDir:     "rw,nosuid,nodev,size=128m",
+	if oauthEnabled || signingNeedsTmpfs {
+		hostCfg.Tmpfs = make(map[string]string, 3)
+		if oauthEnabled {
+			hostCfg.Tmpfs[OAuthWritableDir] = "rw,noexec,nosuid,nodev,size=64m"
+			hostCfg.Tmpfs[OAuthHomeDir] = "rw,nosuid,nodev,size=128m"
+		}
+		if signingNeedsTmpfs {
+			hostCfg.Tmpfs[SigningWritableDir] = "rw,noexec,nosuid,nodev,mode=1777,size=16m"
 		}
 	}
 
@@ -558,6 +642,38 @@ func wrapCommandWithOAuthCopy(command []string) []string {
 		OAuthWritableDir,
 		OAuthReadOnlyMount,
 	)
+	wrapped := make([]string, 0, len(command)+4)
+	wrapped = append(wrapped, "sh", "-c", script, "--")
+	wrapped = append(wrapped, command...)
+	return wrapped
+}
+
+func wrapCommandWithSigningCopy(command []string, mode string) []string {
+	var script string
+	switch mode {
+	case "ssh":
+		script = fmt.Sprintf(
+			`set -e; mkdir -p %[1]s; chmod 0700 %[1]s; cp %[2]s/signing_key %[3]s; chmod 0600 %[3]s; exec "$@"`,
+			SigningWorkSubdir,
+			SigningReadOnlyMount,
+			ContainerSSHSigningKeyPath,
+		)
+	case "gpg":
+		script = fmt.Sprintf(
+			`set -e; mkdir -p %[1]s %[3]s; chmod 0700 %[1]s %[3]s; `+
+				`for f in %[2]s/gnupg/* %[2]s/gnupg/.[!.]*; do `+
+				`[ -e "$f" ] || continue; `+
+				`case "${f##*/}" in S.gpg-agent*|*.lock) continue ;; esac; `+
+				`[ -S "$f" ] && continue; `+
+				`cp -R "$f" %[3]s/; `+
+				`done; chmod -R go-rwx %[3]s; exec "$@"`,
+			SigningWorkSubdir,
+			SigningReadOnlyMount,
+			ContainerGNUPGHomeDir,
+		)
+	default:
+		return command
+	}
 	wrapped := make([]string, 0, len(command)+4)
 	wrapped = append(wrapped, "sh", "-c", script, "--")
 	wrapped = append(wrapped, command...)

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Bot, Lock, ShieldAlert, Terminal, Wrench } from "lucide-react";
+import { Bot, KeyRound, Lock, ShieldAlert, Terminal, Wrench } from "lucide-react";
 import { ConfigResponse, RoleConfig, fetchConfig } from "../api/client";
 
 function RoleCard({ title, role }: { title: string; role: RoleConfig }) {
@@ -96,6 +96,12 @@ export function CrewConfigPage() {
   const cfg = data?.config ?? null;
   const lock = data?.lock ?? null;
   const ports = data?.ports ?? null;
+  const gitSigning = data?.git_signing ?? (cfg?.git?.signing ? {
+    enabled: Boolean(cfg.git.signing.enabled),
+    method: cfg.git.signing.method,
+    sign_tags: cfg.git.signing.sign_tags ?? true,
+    key_configured: false,
+  } : null);
 
   return (
     <div className="space-y-6">
@@ -183,6 +189,42 @@ export function CrewConfigPage() {
                 <dd className="mt-1 font-mono text-slate-200">
                   {cfg.project.trigger_label} / {cfg.project.waiting_label} /{" "}
                   {cfg.project.risky_label}
+                </dd>
+              </div>
+              <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 sm:col-span-2 lg:col-span-4">
+                <dt className="flex items-center gap-1.5 text-slate-400">
+                  <KeyRound className="h-3.5 w-3.5 text-cyan-400" />
+                  Git Commit Signing
+                </dt>
+                <dd className="mt-1.5 flex flex-wrap items-center gap-2 font-mono text-xs">
+                  {gitSigning?.enabled ? (
+                    <>
+                      <span className="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-emerald-300">
+                        enabled
+                      </span>
+                      {gitSigning.method && (
+                        <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-slate-200">
+                          method: {gitSigning.method}
+                        </span>
+                      )}
+                      <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-slate-200">
+                        sign_tags: {gitSigning.sign_tags ? "true" : "false"}
+                      </span>
+                      <span
+                        className={
+                          gitSigning.key_configured
+                            ? "rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-200"
+                            : "rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-rose-200"
+                        }
+                      >
+                        {gitSigning.key_configured ? "key configured" : "key missing"}
+                      </span>
+                    </>
+                  ) : (
+                    <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-slate-400">
+                      disabled
+                    </span>
+                  )}
                 </dd>
               </div>
             </dl>
