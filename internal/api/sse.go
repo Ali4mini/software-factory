@@ -33,15 +33,15 @@ type CapacityResponse struct {
 func (s *Server) handleCapacity(w http.ResponseWriter, r *http.Request) {
 	var caps TenantCaps
 	project := ""
-	if s.cfg != nil {
-		project = s.cfg.Project.Name
+	if cfg := s.currentConfig(); cfg != nil {
+		project = cfg.Project.Name
 		caps = TenantCaps{
-			CPULimit:    s.cfg.Sandbox.CPULimit,
-			MemoryLimit: s.cfg.Sandbox.MemoryLimit,
-			IOWeight:    s.cfg.Sandbox.IOWeight,
+			CPULimit:    cfg.Sandbox.CPULimit,
+			MemoryLimit: cfg.Sandbox.MemoryLimit,
+			IOWeight:    cfg.Sandbox.IOWeight,
 		}
-		if s.cfg.Sandbox.StepTimeout > 0 {
-			caps.StepTimeout = s.cfg.Sandbox.StepTimeout.String()
+		if cfg.Sandbox.StepTimeout > 0 {
+			caps.StepTimeout = cfg.Sandbox.StepTimeout.String()
 		}
 	}
 

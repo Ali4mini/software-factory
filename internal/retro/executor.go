@@ -199,7 +199,7 @@ type RetroSummary struct {
 // project PRs, weekly PR caps with runtime knob overrides, and deduplication.
 type Executor struct {
 	store        *store.Store
-	cfg          *config.Config
+	cfgPtr       atomic.Pointer[config.Config]
 	host         PluginCaller
 	sandbox      SandboxBackend
 	harnesses    *harness.Registry
@@ -271,8 +271,7 @@ func NewExecutor(deps ExecutorDeps) *Executor {
 
 	classifier := deps.Classifier
 	if classifier == nil && deps.Host != nil {
-		classifier = &pluginRetroClassifier{
-			cfg:         deps.Config,
+		pc := &pluginRetroClassifier{
 			store:       deps.Store,
 			plugins:     deps.Host,
 			sandbox:     deps.Sandbox,
@@ -283,11 +282,14 @@ func NewExecutor(deps ExecutorDeps) *Executor {
 			githubToken: deps.GitHubToken,
 			logger:      logger,
 		}
+		if deps.Config != nil {
+			pc.cfgPtr.Store(deps.Config)
+		}
+		classifier = pc
 	}
 
-	return &Executor{
+	exec := &Executor{
 		store:        deps.Store,
-		cfg:          deps.Config,
 		host:         deps.Host,
 		sandbox:      deps.Sandbox,
 		harnesses:    harnesses,
@@ -304,6 +306,28 @@ func NewExecutor(deps ExecutorDeps) *Executor {
 		now:          nowFn,
 		logger:       logger,
 	}
+	if deps.Config != nil {
+		exec.cfgPtr.Store(deps.Config)
+	}
+	return exec
+}
+
+// SetConfig atomically updates the configuration used by subsequent retro executions.
+func (e *Executor) SetConfig(cfg *config.Config) {
+	if e == nil || cfg == nil {
+		return
+	}
+	e.cfgPtr.Store(cfg)
+	if pc, ok := e.classifier.(*pluginRetroClassifier); ok && pc != nil {
+		pc.setConfig(cfg)
+	}
+}
+
+func (e *Executor) currentConfig() *config.Config {
+	if e == nil {
+		return nil
+	}
+	return e.cfgPtr.Load()
 }
 
 // IsRunning reports whether RunRetro is currently executing.
@@ -316,7 +340,8 @@ func (e *Executor) IsRunning() bool {
 
 // RunRetro executes a retrospective pass in "scan" (read-only) or "apply" mode.
 func (e *Executor) RunRetro(ctx context.Context, triggerActor string, mode string) (RetroSummary, error) {
-	if e == nil || e.store == nil || e.cfg == nil {
+	cfg := e.currentConfig()
+	if e == nil || e.store == nil || cfg == nil {
 		return RetroSummary{}, errors.New("retro: store and config are required")
 	}
 
@@ -382,7 +407,7 @@ func (e *Executor) RunRetro(ctx context.Context, triggerActor string, mode strin
 		return summary, err
 	}
 
-	minOccurrences := e.cfg.Retro.MinOccurrences
+	minOccurrences := cfg.Retro.MinOccurrences
 	if minOccurrences < 1 {
 		minOccurrences = 3
 	}
@@ -415,14 +440,14 @@ func (e *Executor) RunRetro(ctx context.Context, triggerActor string, mode strin
 		return finishWithError(errors.New("retro: classifier is not configured"))
 	}
 
-	projectRepo := strings.TrimSpace(e.cfg.Project.Repo)
-	coreRepo := cleanRepoSlug(e.cfg.Retro.CoreRepo)
+	projectRepo := strings.TrimSpace(cfg.Project.Repo)
+	coreRepo := cleanRepoSlug(cfg.Retro.CoreRepo)
 
 	proposals, err := e.classifier.Classify(ctx, ClassifyRequest{
 		RunID:           runID,
 		ProjectRepo:     projectRepo,
 		CoreRepo:        coreRepo,
-		VerifySummary:   formatVerifyConfigSummary(e.cfg.Verify),
+		VerifySummary:   formatVerifyConfigSummary(cfg.Verify),
 		MaxPRsRemaining: summary.WeeklyPRsRemaining,
 		Clusters:        clusters,
 	})
@@ -815,11 +840,12 @@ func (e *Executor) executeProjectPR(
 		return outcome
 	}
 
-	baseBranch := strings.TrimSpace(e.cfg.Project.DefaultBranch)
+	cfg := e.currentConfig()
+	baseBranch := strings.TrimSpace(cfg.Project.DefaultBranch)
 	if baseBranch == "" {
 		baseBranch = "main"
 	}
-	branchPrefix := sanitizeBranchPrefix(e.cfg.Project.BranchPrefix)
+	branchPrefix := sanitizeBranchPrefix(cfg.Project.BranchPrefix)
 	branch := fmt.Sprintf("%sretro-%s", branchPrefix, shortHash(patternHash))
 	wsRunID := fmt.Sprintf("%s-p%d", retroRunID, idx)
 
@@ -849,7 +875,7 @@ func (e *Executor) executeProjectPR(
 	}
 
 	// Review Focus #3: Mandatory verify gate BEFORE pushing or opening PR.
-	report, verifyErr := e.verify.RunVerify(ctx, wsRunID, wsDir, e.cfg.Verify)
+	report, verifyErr := e.verify.RunVerify(ctx, wsRunID, wsDir, cfg.Verify)
 	if verifyErr != nil || !report.Passed {
 		errMsg := ""
 		if verifyErr != nil {
@@ -885,7 +911,7 @@ func (e *Executor) executeProjectPR(
 		return outcome
 	}
 
-	riskyLabel := strings.TrimSpace(e.cfg.Project.RiskyLabel)
+	riskyLabel := strings.TrimSpace(cfg.Project.RiskyLabel)
 	if riskyLabel == "" {
 		riskyLabel = defaultRiskyLabel
 	}
@@ -942,7 +968,7 @@ func (e *Executor) executeProjectPR(
 }
 
 func (e *Executor) resolveWeeklyPRCap(ctx context.Context) int {
-	return ResolveWeeklyPRCap(ctx, e.store, e.cfg.Retro, e.logger)
+	return ResolveWeeklyPRCap(ctx, e.store, e.currentConfig().Retro, e.logger)
 }
 
 // ResolveWeeklyPRCap returns the effective weekly retro PR cap, applying the
@@ -1548,7 +1574,7 @@ func (e *Executor) findLatestRawOutputArtifact(ctx context.Context, runID string
 }
 
 type pluginRetroClassifier struct {
-	cfg         *config.Config
+	cfgPtr      atomic.Pointer[config.Config]
 	store       *store.Store
 	plugins     PluginCaller
 	sandbox     SandboxBackend
@@ -1560,21 +1586,29 @@ type pluginRetroClassifier struct {
 	logger      *slog.Logger
 }
 
+func (c *pluginRetroClassifier) setConfig(cfg *config.Config) {
+	if c == nil || cfg == nil {
+		return
+	}
+	c.cfgPtr.Store(cfg)
+}
+
 func (c *pluginRetroClassifier) Classify(ctx context.Context, req ClassifyRequest) ([]pluginhost.RetroProposal, error) {
-	if c.plugins == nil || c.sandbox == nil || c.harnesses == nil || c.cfg == nil {
+	cfg := c.cfgPtr.Load()
+	if c.plugins == nil || c.sandbox == nil || c.harnesses == nil || cfg == nil {
 		return nil, errors.New("retro classifier requires plugins, sandbox, harnesses, and config")
 	}
 
-	harnessName := strings.TrimSpace(c.cfg.Retro.Harness)
+	harnessName := strings.TrimSpace(cfg.Retro.Harness)
 	if harnessName == "" {
 		harnessName = defaultRetroHarness
 	}
-	model := strings.TrimSpace(c.cfg.Retro.Model)
+	model := strings.TrimSpace(cfg.Retro.Model)
 
 	wsDir := strings.TrimSpace(req.WorkspaceDir)
 	projectRules := strings.TrimSpace(req.ProjectRules)
 	if wsDir == "" {
-		baseBranch := strings.TrimSpace(c.cfg.Project.DefaultBranch)
+		baseBranch := strings.TrimSpace(cfg.Project.DefaultBranch)
 		if baseBranch == "" {
 			baseBranch = "main"
 		}
@@ -1633,7 +1667,7 @@ func (c *pluginRetroClassifier) Classify(ctx context.Context, req ClassifyReques
 		return nil, fmt.Errorf("resolve retro harness %q: %w", harnessName, err)
 	}
 
-	containerWorkDir := strings.TrimSpace(c.cfg.Sandbox.WorkDir)
+	containerWorkDir := strings.TrimSpace(cfg.Sandbox.WorkDir)
 	if containerWorkDir == "" {
 		containerWorkDir = "/workspace"
 	}
@@ -1674,7 +1708,7 @@ func (c *pluginRetroClassifier) Classify(ctx context.Context, req ClassifyReques
 
 	execRes, err := c.sandbox.RunInSandbox(ctx, sandbox.ExecRequest{
 		RunID:          req.RunID,
-		Project:        c.cfg.Project.Name,
+		Project:        cfg.Project.Name,
 		WorkspaceDir:   wsDir,
 		Command:        cmd,
 		WorkDir:        containerWorkDir,

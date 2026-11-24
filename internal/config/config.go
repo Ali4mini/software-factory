@@ -110,7 +110,7 @@ type RoleConfig struct {
 	Harness     string      `yaml:"harness,omitempty" json:"harness,omitempty"`
 	HarnessArgs []string    `yaml:"harness_args,omitempty" json:"harness_args,omitempty"`
 	Tiers       []ModelTier `yaml:"tiers,omitempty" json:"tiers,omitempty"`
-	AutoMerge   bool        `yaml:"auto_merge,omitempty" json:"auto_merge,omitempty"`
+	AutoMerge   bool        `yaml:"auto_merge" json:"auto_merge,omitempty"`
 	MergeMethod string      `yaml:"merge_method,omitempty" json:"merge_method,omitempty"`
 }
 
@@ -282,6 +282,128 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("validate config %s: %w", path, err)
 	}
 	return &cfg, nil
+}
+
+// Clone returns a deep copy of Config so callers can safely inspect or mutate
+// a candidate configuration without aliasing slices or maps.
+func (c *Config) Clone() *Config {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.Verify.Custom = slices.Clone(c.Verify.Custom)
+	cp.Crew.Planner.Tiers = slices.Clone(c.Crew.Planner.Tiers)
+	cp.Crew.Coder.Tiers = slices.Clone(c.Crew.Coder.Tiers)
+	cp.Crew.Reviewer.Tiers = slices.Clone(c.Crew.Reviewer.Tiers)
+	cp.Crew.Release.Tiers = slices.Clone(c.Crew.Release.Tiers)
+	cp.RiskPolicy.Paths = slices.Clone(c.RiskPolicy.Paths)
+	cp.RiskPolicy.Labels = slices.Clone(c.RiskPolicy.Labels)
+	cp.Preemption.CIProcessPatterns = slices.Clone(c.Preemption.CIProcessPatterns)
+	cp.Preemption.CILockFiles = slices.Clone(c.Preemption.CILockFiles)
+	if c.Plugins != nil {
+		cp.Plugins = make([]PluginDecl, len(c.Plugins))
+		for i, pl := range c.Plugins {
+			plCopy := pl
+			plCopy.Config = cloneAnyMap(pl.Config)
+			cp.Plugins[i] = plCopy
+		}
+	}
+	return &cp
+}
+
+func cloneAnyMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = cloneAnyValue(v)
+	}
+	return out
+}
+
+func cloneAnyValue(v any) any {
+	switch typed := v.(type) {
+	case map[string]any:
+		return cloneAnyMap(typed)
+	case []any:
+		out := make([]any, len(typed))
+		for i, elem := range typed {
+			out[i] = cloneAnyValue(elem)
+		}
+		return out
+	case []string:
+		return slices.Clone(typed)
+	default:
+		return typed
+	}
+}
+
+// Write validates and writes a v1 factory.yaml file atomically, preserving
+// existing file permissions when the target already exists.
+func Write(path string, cfg *Config) error {
+	if cfg == nil {
+		return errors.New("config must not be nil")
+	}
+	cleanPath := strings.TrimSpace(path)
+	if cleanPath == "" {
+		return errors.New("config path is required")
+	}
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("validate config %s: %w", cleanPath, err)
+	}
+
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(cfg); err != nil {
+		return fmt.Errorf("encode config %s: %w", cleanPath, err)
+	}
+	if err := enc.Close(); err != nil {
+		return fmt.Errorf("close config encoder %s: %w", cleanPath, err)
+	}
+
+	mode := os.FileMode(0o644)
+	if info, err := os.Stat(cleanPath); err == nil {
+		mode = info.Mode().Perm()
+	}
+
+	dir := filepath.Dir(cleanPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create config directory %s: %w", dir, err)
+	}
+
+	tmpFile, err := os.CreateTemp(dir, ".factory.yaml.*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp config in %s: %w", dir, err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}
+
+	if _, err := tmpFile.Write(buf.Bytes()); err != nil {
+		cleanup()
+		return fmt.Errorf("write temp config %s: %w", tmpPath, err)
+	}
+	if err := tmpFile.Chmod(mode); err != nil {
+		cleanup()
+		return fmt.Errorf("chmod temp config %s: %w", tmpPath, err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("sync temp config %s: %w", tmpPath, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("close temp config %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, cleanPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("rename temp config to %s: %w", cleanPath, err)
+	}
+	return nil
 }
 
 // Validate checks all required fields, durations, bounds, and enums in Config.

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Ali4mini/software-factory/internal/config"
@@ -94,6 +95,7 @@ type RunnerConfig struct {
 // Runner coordinates host-side git operations and sibling Docker devcontainer execution.
 type Runner struct {
 	docker            DockerAPI
+	cfgMu             sync.RWMutex
 	cfg               config.SandboxConfig
 	gitSigning        config.GitSigningConfig
 	lookupEnv         func(string) (string, bool)
@@ -101,6 +103,20 @@ type Runner struct {
 	projectName       string
 	ContainerStateDir string
 	HostStateDir      string
+}
+
+// SetConfig updates the sandbox configuration applied to newly launched containers.
+func (r *Runner) SetConfig(cfg config.SandboxConfig) {
+	r.cfgMu.Lock()
+	r.cfg = cfg
+	r.cfgMu.Unlock()
+}
+
+func (r *Runner) sandboxConfig() config.SandboxConfig {
+	r.cfgMu.RLock()
+	cfg := r.cfg
+	r.cfgMu.RUnlock()
+	return cfg
 }
 
 // NewRunner constructs a sandbox Runner using docker, cfg, and baseWorkDir.
@@ -223,27 +239,29 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 		return res, errors.New("ExecRequest.Command is required")
 	}
 
-	image, err := r.resolveImage(req)
+	sbCfg := r.sandboxConfig()
+
+	image, err := r.resolveImage(req, sbCfg)
 	if err != nil {
 		return res, err
 	}
 
-	nanoCPUs, err := parseNanoCPUs(r.cfg.CPULimit)
+	nanoCPUs, err := parseNanoCPUs(sbCfg.CPULimit)
 	if err != nil {
 		return res, fmt.Errorf("parse sandbox.cpu_limit: %w", err)
 	}
-	memoryBytes, err := parseMemoryBytes(r.cfg.MemoryLimit)
+	memoryBytes, err := parseMemoryBytes(sbCfg.MemoryLimit)
 	if err != nil {
 		return res, fmt.Errorf("parse sandbox.memory_limit: %w", err)
 	}
-	blkioWeight, err := parseIOWeight(r.cfg.IOWeight)
+	blkioWeight, err := parseIOWeight(sbCfg.IOWeight)
 	if err != nil {
 		return res, fmt.Errorf("parse sandbox.io_weight: %w", err)
 	}
 
 	workDir := strings.TrimSpace(req.WorkDir)
 	if workDir == "" {
-		workDir = strings.TrimSpace(r.cfg.WorkDir)
+		workDir = strings.TrimSpace(sbCfg.WorkDir)
 	}
 	if workDir == "" {
 		workDir = "/workspace"
@@ -253,7 +271,7 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 	llmProxyToken := strings.TrimSpace(req.LLMProxyToken)
 	proxyEnabled := llmProxyURL != "" && llmProxyToken != ""
 
-	oauthPath := strings.TrimSpace(r.cfg.OAuthMountPath)
+	oauthPath := strings.TrimSpace(sbCfg.OAuthMountPath)
 	oauthEnabled := oauthPath != "" && !req.DisableOAuth && !proxyEnabled
 
 	var (
@@ -370,7 +388,7 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 
 	timeout := req.Timeout
 	if timeout <= 0 {
-		timeout = r.cfg.StepTimeout
+		timeout = sbCfg.StepTimeout
 	}
 	stepCtx := ctx
 	var cancel context.CancelFunc
@@ -750,15 +768,15 @@ func isProxyManagedEnvKey(upperKey string) bool {
 	}
 }
 
-func (r *Runner) resolveImage(req ExecRequest) (string, error) {
+func (r *Runner) resolveImage(req ExecRequest, sbCfg config.SandboxConfig) (string, error) {
 	if img := strings.TrimSpace(req.Image); img != "" {
 		return img, nil
 	}
-	if img := strings.TrimSpace(r.cfg.Image); img != "" {
+	if img := strings.TrimSpace(sbCfg.Image); img != "" {
 		return img, nil
 	}
 
-	devDir := strings.TrimSpace(r.cfg.DevcontainerDir)
+	devDir := strings.TrimSpace(sbCfg.DevcontainerDir)
 	if devDir == "" {
 		devDir = ".devcontainer"
 	}

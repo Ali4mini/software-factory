@@ -14,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -89,6 +90,7 @@ func OperatorFromContext(ctx context.Context) (Operator, bool) {
 // ServerDeps configures the dependencies for the core HTTP API Server.
 type ServerDeps struct {
 	Config               *config.Config
+	ConfigPath           string
 	Lockfile             *config.Lockfile
 	ArtifactsDir         string
 	Store                *store.Store
@@ -105,6 +107,7 @@ type ServerDeps struct {
 	DefaultConcurrency   int
 	OnKnobUpdated        func(key string, value int)
 	Ports                *RuntimePorts
+	OnConfigUpdated      func(updated *config.Config)
 	Version              string
 	Logger               *slog.Logger
 	LookupEnv            func(string) (string, bool)
@@ -115,7 +118,9 @@ type ServerDeps struct {
 // Server serves the /api/v1 HTTP endpoints and provides clean route/middleware
 // hooks for Phase 1–4 extensions (SSE, capacity, retro, full control plane).
 type Server struct {
+	cfgMu                sync.RWMutex
 	cfg                  *config.Config
+	configPath           string
 	lockfile             *config.Lockfile
 	artifactsDir         string
 	store                *store.Store
@@ -133,6 +138,7 @@ type Server struct {
 	auth                 *compiledAuth
 	knobs                *KnobRegistry
 	onKnobUpdated        func(key string, value int)
+	onConfigUpdated      func(updated *config.Config)
 	mux                  *http.ServeMux
 	ssePollInterval      time.Duration
 	sseHeartbeatInterval time.Duration
@@ -319,7 +325,8 @@ func NewServer(deps ServerDeps) *Server {
 	}
 
 	s := &Server{
-		cfg:                  deps.Config,
+		cfg:                  deps.Config.Clone(),
+		configPath:           strings.TrimSpace(deps.ConfigPath),
 		lockfile:             deps.Lockfile,
 		artifactsDir:         strings.TrimSpace(deps.ArtifactsDir),
 		store:                deps.Store,
@@ -336,6 +343,7 @@ func NewServer(deps ServerDeps) *Server {
 		auth:                 compiledAuth,
 		knobs:                knobReg,
 		onKnobUpdated:        deps.OnKnobUpdated,
+		onConfigUpdated:      deps.OnConfigUpdated,
 		mux:                  http.NewServeMux(),
 		ssePollInterval:      ssePoll,
 		sseHeartbeatInterval: sseHeartbeat,
@@ -494,12 +502,12 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	repo := ""
 	triggerLabel := defaultTriggerLabel
 	branchPrefix := defaultBranchPrefix
-	if s.cfg != nil {
-		repo = strings.TrimSpace(s.cfg.Project.Repo)
-		if tl := strings.TrimSpace(s.cfg.Project.TriggerLabel); tl != "" {
+	if cfg := s.currentConfig(); cfg != nil {
+		repo = strings.TrimSpace(cfg.Project.Repo)
+		if tl := strings.TrimSpace(cfg.Project.TriggerLabel); tl != "" {
 			triggerLabel = tl
 		}
-		if bp := strings.TrimSpace(s.cfg.Project.BranchPrefix); bp != "" {
+		if bp := strings.TrimSpace(cfg.Project.BranchPrefix); bp != "" {
 			branchPrefix = bp
 		}
 	}

@@ -1061,3 +1061,81 @@ git:
 		}
 	})
 }
+
+func TestWriteConfig_RoundTripAndModePreservation(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "factory.yaml")
+	if err := os.WriteFile(cfgPath, []byte("placeholder"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := defaultConfig()
+	cfg.APIVersion = "v1"
+	cfg.Project.Name = "demo-app"
+	cfg.Project.Repo = "acme/demo-app"
+	cfg.Verify.Test = "go test ./..."
+	cfg.Verify.Lint = "golangci-lint run"
+	cfg.Crew.Planner.Tiers = []ModelTier{{Model: "claude-sonnet-4-6"}}
+	cfg.Crew.Coder.Tiers = []ModelTier{{Model: "claude-sonnet-4-6"}, {Model: "claude-opus-4-6", Harness: "claude-code"}}
+	cfg.Crew.Reviewer.Tiers = []ModelTier{{Model: "claude-sonnet-4-6"}}
+	cfg.RiskPolicy.Paths = []string{"internal/auth/**"}
+	cfg.Plugins = []PluginDecl{{Name: "github", Source: "builtin://github", Config: map[string]any{"retries": 3}}}
+
+	if err := Write(cfgPath, &cfg); err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+
+	info, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected file mode 0600 preserved, got %o", info.Mode().Perm())
+	}
+
+	reloaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() after Write() error = %v", err)
+	}
+	if reloaded.Project.Name != "demo-app" || reloaded.Crew.Coder.Tiers[1].Model != "claude-opus-4-6" {
+		t.Fatalf("unexpected reloaded config: %+v", reloaded)
+	}
+
+	// Invalid config must be rejected without modifying the file.
+	origBytes, _ := os.ReadFile(cfgPath)
+	bad := reloaded.Clone()
+	bad.Crew.Coder.Harness = "invalid-harness"
+	if err := Write(cfgPath, bad); err == nil {
+		t.Fatal("expected Write() to fail for invalid config")
+	}
+	afterBytes, _ := os.ReadFile(cfgPath)
+	if string(origBytes) != string(afterBytes) {
+		t.Fatal("factory.yaml was modified despite validation error")
+	}
+}
+
+func TestConfigClone_DeepCopy(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.APIVersion = "v1"
+	cfg.RiskPolicy.Paths = []string{"auth/**"}
+	cfg.Crew.Coder.Tiers = []ModelTier{{Model: "m1"}}
+	cfg.Plugins = []PluginDecl{{
+		Name:   "custom",
+		Source: "https://example.com/custom",
+		Config: map[string]any{"nested": map[string]any{"k": "v"}},
+	}}
+
+	cloned := cfg.Clone()
+	cloned.RiskPolicy.Paths[0] = "changed/**"
+	cloned.Crew.Coder.Tiers[0].Model = "m2"
+	cloned.Plugins[0].Config["nested"].(map[string]any)["k"] = "mutated"
+
+	if cfg.RiskPolicy.Paths[0] != "auth/**" {
+		t.Fatal("Clone() aliased RiskPolicy.Paths")
+	}
+	if cfg.Crew.Coder.Tiers[0].Model != "m1" {
+		t.Fatal("Clone() aliased Crew.Coder.Tiers")
+	}
+	if cfg.Plugins[0].Config["nested"].(map[string]any)["k"] != "v" {
+		t.Fatal("Clone() aliased Plugins.Config nested map")
+	}
+}

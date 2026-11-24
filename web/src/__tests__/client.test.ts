@@ -657,4 +657,43 @@ describe("API Client & SSE Hook", () => {
       "http://localhost:8080/api/v1/runs/run-1/artifacts/art-1?download=1"
     );
   });
+
+  it("updateConfig sends PUT /api/v1/config with JSON body and Bearer auth", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          read_only: false,
+          editable: true,
+          config: null,
+          lock: null,
+          changed_sections: ["verify"],
+          restart_required: [],
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }
+      )
+    );
+
+    const client = new FactoryAPIClient({
+      token: "op-token",
+      fetchImpl: fetchMock,
+    });
+
+    const res = await client.updateConfig({
+      verify: { test: "go test -race ./...", lint: "golangci-lint run" },
+    });
+
+    expect(res.changed_sections).toEqual(["verify"]);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/v1/config");
+    expect(init?.method).toBe("PUT");
+    expect((init?.headers as Record<string, string>)["Authorization"]).toBe(
+      "Bearer op-token"
+    );
+    expect(JSON.parse(String(init?.body))).toEqual({
+      verify: { test: "go test -race ./...", lint: "golangci-lint run" },
+    });
+  });
 });

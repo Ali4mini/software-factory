@@ -374,114 +374,200 @@ describe("Phase 4 Control-Plane Dashboard Pages", () => {
     ).toBeDisabled();
   });
 
-  it("CrewConfigPage renders active factory.yaml read-only with zero edit/write buttons", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-      okJSON({
-        read_only: true,
-        config: {
-          api_version: "v1",
-          project: {
-            name: "demo-app",
-            repo: "acme/demo-app",
-            default_branch: "main",
-            branch_prefix: "factory/",
-            trigger_label: "factory",
-            waiting_label: "waiting-human",
-            risky_label: "risky",
+  it("CrewConfigPage renders editable sections, keeps risk_policy strictly read-only, saves updates, and shows validation errors", async () => {
+    const sampleConfig = {
+      api_version: "v1",
+      project: {
+        name: "demo-app",
+        repo: "acme/demo-app",
+        default_branch: "main",
+        branch_prefix: "factory/",
+        trigger_label: "factory",
+        waiting_label: "waiting-human",
+        risky_label: "risky",
+      },
+      sandbox: {
+        devcontainer_dir: ".devcontainer",
+        cpu_limit: "2.0",
+        memory_limit: "4g",
+        io_weight: 100,
+        work_dir: "/workspace",
+        step_timeout: 900_000_000_000, // 15m in nanoseconds
+      },
+      verify: {
+        build: "go build ./...",
+        test: "go test ./...",
+        lint: "golangci-lint run",
+        custom: [{ name: "vet", command: "go vet ./..." }],
+      },
+      crew: {
+        max_rounds_per_tier: 2,
+        planner: {
+          plugin: "builtin/planner",
+          harness: "claude-code",
+          tiers: [{ model: "claude-sonnet-4-6" }],
+        },
+        coder: {
+          plugin: "builtin/coder",
+          harness: "claude-code",
+          tiers: [
+            { model: "claude-sonnet-4-6" },
+            { model: "claude-opus-4-6" },
+          ],
+        },
+        reviewer: {
+          plugin: "builtin/reviewer",
+          harness: "claude-code",
+          tiers: [{ model: "claude-sonnet-4-6" }],
+        },
+        release: {
+          plugin: "builtin/release",
+          auto_merge: true,
+          merge_method: "squash",
+        },
+      },
+      risk_policy: {
+        paths: ["internal/auth/**", ".github/workflows/**"],
+        labels: ["security"],
+        max_files_changed: 15,
+        max_lines_changed: 500,
+        honor_agent_risk_flag: true,
+      },
+      retro: {
+        enabled: true,
+        plugin: "builtin/retro",
+        harness: "claude-code",
+        model: "claude-sonnet-4-6",
+        scan_cron: "0 2 * * *",
+        pr_cron: "0 3 * * 1",
+        max_prs_per_week: 3,
+        min_occurrences: 2,
+        core_repo: "Ali4mini/software-factory",
+      },
+      preemption: {
+        enabled: true,
+        poll_interval: 10_000_000_000, // 10s in nanoseconds
+        max_load_avg_ratio: 0.8,
+        min_free_mem_mb: 1024,
+        ci_process_patterns: ["act_runner"],
+        ci_lock_files: ["/var/run/ci.lock"],
+      },
+      plugins: [{ name: "github", source: "builtin://github" }],
+    };
+
+    const sampleLock = {
+      api_version: "v1",
+      core_version: "0.4.0",
+      plugins: [],
+    };
+
+    let putCallCount = 0;
+    let lastPutBody: Record<string, unknown> | null = null;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/v1/config") && (!init?.method || init.method === "GET")) {
+        return okJSON({
+          read_only: false,
+          editable: true,
+          config: sampleConfig,
+          lock: sampleLock,
+          ports: {
+            bind_addr: "127.0.0.1:8082",
+            core_port: 8082,
+            dashboard_addr: "127.0.0.1:8083",
+            dashboard_port: 8083,
           },
-          sandbox: {
-            devcontainer_dir: ".devcontainer",
-            cpu_limit: "2.0",
-            memory_limit: "4g",
-            io_weight: 100,
-            work_dir: "/workspace",
-            step_timeout: "15m",
+          git_signing: {
+            enabled: true,
+            method: "ssh",
+            sign_tags: true,
+            key_configured: true,
           },
-          verify: {
-            build: "go build ./...",
-            test: "go test ./...",
-            lint: "golangci-lint run",
-            custom: [{ name: "vet", command: "go vet ./..." }],
-          },
-          crew: {
-            max_rounds_per_tier: 2,
-            planner: { plugin: "builtin/planner", harness: "claude-code", tiers: [{ model: "claude-sonnet-4-6" }] },
-            coder: {
-              plugin: "builtin/coder",
-              harness: "claude-code",
-              tiers: [{ model: "claude-sonnet-4-6" }, { model: "claude-opus-4-6" }],
+        });
+      }
+      if (url.endsWith("/api/v1/config") && init?.method === "PUT") {
+        putCallCount += 1;
+        lastPutBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        if (putCallCount === 1) {
+          return new Response(
+            JSON.stringify({
+              error: "invalid config: crew.coder.tiers[0].model is required",
+            }),
+            { status: 400, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return okJSON({
+          read_only: false,
+          editable: true,
+          config: {
+            ...sampleConfig,
+            verify: {
+              ...sampleConfig.verify,
+              test: "go test -race ./...",
             },
-            reviewer: { plugin: "builtin/reviewer", harness: "claude-code", tiers: [{ model: "claude-sonnet-4-6" }] },
-            release: { plugin: "builtin/release", auto_merge: true, merge_method: "squash" },
           },
-          risk_policy: {
-            paths: ["internal/auth/**", ".github/workflows/**"],
-            labels: ["security"],
-            max_files_changed: 15,
-            max_lines_changed: 500,
-            honor_agent_risk_flag: true,
+          lock: sampleLock,
+          changed_sections: ["verify"],
+          restart_required: [],
+          ports: {
+            bind_addr: "127.0.0.1:8082",
+            core_port: 8082,
+            dashboard_addr: "127.0.0.1:8083",
+            dashboard_port: 8083,
           },
-          retro: {
+          git_signing: {
             enabled: true,
-            plugin: "builtin/retro",
-            harness: "claude-code",
-            model: "claude-sonnet-4-6",
-            scan_cron: "0 2 * * *",
-            pr_cron: "0 3 * * 1",
-            max_prs_per_week: 3,
-            min_occurrences: 2,
-            core_repo: "Ali4mini/software-factory",
+            method: "ssh",
+            sign_tags: true,
+            key_configured: true,
           },
-          preemption: {
-            enabled: true,
-            poll_interval: "10s",
-            max_load_avg_ratio: 0.8,
-            min_free_mem_mb: 1024,
-            ci_process_patterns: ["act_runner"],
-            ci_lock_files: ["/var/run/ci.lock"],
-          },
-          plugins: [{ name: "github", source: "builtin://github" }],
-        },
-        lock: {
-          api_version: "v1",
-          core_version: "0.4.0",
-          plugins: [],
-        },
-        ports: {
-          bind_addr: "127.0.0.1:8082",
-          core_port: 8082,
-          dashboard_addr: "127.0.0.1:8083",
-          dashboard_port: 8083,
-        },
-        git_signing: {
-          enabled: true,
-          method: "ssh",
-          sign_tags: true,
-          key_configured: true,
-        },
-      })
-    );
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
 
-    const { container } = render(<CrewConfigPage />);
+    render(<CrewConfigPage />);
 
-    expect(await screen.findByText(/Read-only — change via PR to project repo/i)).toBeInTheDocument();
+    // Wait for editable form to load
+    const repoInput = (await screen.findByLabelText(/Repository/i)) as HTMLInputElement;
+    expect(repoInput.value).toBe("acme/demo-app");
+    expect((screen.getByLabelText(/Step Timeout/i) as HTMLInputElement).value).toBe("15m");
+    expect((screen.getByLabelText(/Poll Interval/i) as HTMLInputElement).value).toBe("10s");
     expect(screen.getByText("Factory Host Ports")).toBeInTheDocument();
     expect(screen.getByText("127.0.0.1:8082")).toBeInTheDocument();
     expect(screen.getByText("port 8082")).toBeInTheDocument();
     expect(screen.getByText("127.0.0.1:8083")).toBeInTheDocument();
     expect(screen.getByText("port 8083")).toBeInTheDocument();
-    expect(screen.getByText("acme/demo-app")).toBeInTheDocument();
-    expect(screen.getByText("claude-opus-4-6")).toBeInTheDocument();
-    expect(screen.getByText("internal/auth/**")).toBeInTheDocument();
-    expect(screen.getByText("go test ./...")).toBeInTheDocument();
     expect(screen.getByText("0.4.0")).toBeInTheDocument();
     expect(screen.getByText("Git Commit Signing")).toBeInTheDocument();
     expect(screen.getByText("method: ssh")).toBeInTheDocument();
     expect(screen.getByText("key configured")).toBeInTheDocument();
 
-    // Strictly zero edit/save/write buttons or mutable form controls
-    expect(screen.queryByRole("button", { name: /edit|save|write|apply|update/i })).not.toBeInTheDocument();
-    expect(container.querySelectorAll("input, textarea, select")).toHaveLength(0);
+    // Verify risk_policy is strictly read-only with ZERO inputs/selects/textareas/buttons
+    const riskSection = screen.getByTestId("risk-policy-section");
+    expect(riskSection).toHaveTextContent(/Strictly read-only/i);
+    expect(riskSection).toHaveTextContent(/edit factory\.yaml directly on the host/i);
+    expect(riskSection).toHaveTextContent("internal/auth/**");
+    expect(riskSection.querySelectorAll("input, textarea, select, button")).toHaveLength(0);
+
+    // 1. Trigger a server validation error and verify it renders cleanly
+    const testCmdInput = screen.getByLabelText(/Test Command/i);
+    fireEvent.change(testCmdInput, { target: { value: "go test -race ./..." } });
+    fireEvent.click(screen.getByRole("button", { name: /Save Configuration/i }));
+
+    expect(
+      await screen.findByText(/crew\.coder\.tiers\[0\]\.model is required/i)
+    ).toBeInTheDocument();
+    // Frontend must NEVER send risk_policy in PUT payload
+    expect(lastPutBody).not.toBeNull();
+    expect(lastPutBody).not.toHaveProperty("risk_policy");
+
+    // 2. Save again and verify success confirmation
+    fireEvent.click(screen.getByRole("button", { name: /Save Configuration/i }));
+    expect(
+      await screen.findByText(/Configuration saved to factory\.yaml \(verify\)/i)
+    ).toBeInTheDocument();
   });
 
   it("PluginsPage renders plugin capabilities, permissions, and health read-only", async () => {

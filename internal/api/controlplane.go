@@ -140,13 +140,16 @@ type GitSigningStatus struct {
 	KeyConfigured bool   `json:"key_configured"`
 }
 
-// ConfigResponse is returned by GET /api/v1/config.
+// ConfigResponse is returned by GET /api/v1/config and PUT /api/v1/config.
 type ConfigResponse struct {
-	ReadOnly   bool              `json:"read_only"`
-	Config     *config.Config    `json:"config"`
-	Lock       *config.Lockfile  `json:"lock"`
-	Ports      *RuntimePorts     `json:"ports,omitempty"`
-	GitSigning *GitSigningStatus `json:"git_signing,omitempty"`
+	ReadOnly        bool              `json:"read_only"`
+	Editable        bool              `json:"editable"`
+	Config          *config.Config    `json:"config"`
+	Lock            *config.Lockfile  `json:"lock"`
+	Ports           *RuntimePorts     `json:"ports,omitempty"`
+	GitSigning      *GitSigningStatus `json:"git_signing,omitempty"`
+	ChangedSections []string          `json:"changed_sections,omitempty"`
+	RestartRequired []string          `json:"restart_required,omitempty"`
 }
 
 // PluginInfoResponse describes a single plugin entry returned by GET /api/v1/plugins.
@@ -197,7 +200,8 @@ func (s *Server) registerControlPlaneRoutes() {
 	s.mux.Handle("POST /api/v1/queue/resume", opOnly(s.handleQueueResume))
 
 	s.mux.Handle("GET /api/v1/config", s.RequireAuth(http.HandlerFunc(s.handleGetConfig)))
-	s.mux.Handle("/api/v1/config", s.RequireAuth(http.HandlerFunc(s.handleReadOnlyMethodNotAllowed)))
+	s.mux.Handle("PUT /api/v1/config", opOnly(s.handlePutConfig))
+	s.mux.Handle("/api/v1/config", s.RequireAuth(http.HandlerFunc(s.handleConfigMethodNotAllowed)))
 
 	s.mux.Handle("GET /api/v1/plugins", s.RequireAuth(http.HandlerFunc(s.handleGetPlugins)))
 	s.mux.Handle("/api/v1/plugins", s.RequireAuth(http.HandlerFunc(s.handleReadOnlyMethodNotAllowed)))
@@ -210,6 +214,11 @@ func (s *Server) registerControlPlaneRoutes() {
 func (s *Server) handleReadOnlyMethodNotAllowed(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Allow", "GET, HEAD")
 	writeError(w, http.StatusMethodNotAllowed, fmt.Sprintf("method %s not allowed: resource is strictly read-only", r.Method))
+}
+
+func (s *Server) handleConfigMethodNotAllowed(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Allow", "GET, HEAD, PUT")
+	writeError(w, http.StatusMethodNotAllowed, fmt.Sprintf("method %s not allowed on /api/v1/config", r.Method))
 }
 
 func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
@@ -341,8 +350,8 @@ func (s *Server) handleRerunRun(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "start_tier must be >= 0")
 			return
 		}
-		if s.cfg != nil && len(s.cfg.Crew.Coder.Tiers) > 0 && startTier >= len(s.cfg.Crew.Coder.Tiers) {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("start_tier %d out of range [0, %d)", startTier, len(s.cfg.Crew.Coder.Tiers)))
+		if cfg := s.currentConfig(); cfg != nil && len(cfg.Crew.Coder.Tiers) > 0 && startTier >= len(cfg.Crew.Coder.Tiers) {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("start_tier %d out of range [0, %d)", startTier, len(cfg.Crew.Coder.Tiers)))
 			return
 		}
 	}
@@ -473,8 +482,8 @@ func (s *Server) handleAnswerRun(w http.ResponseWriter, r *http.Request) {
 	var commentRes statemachine.PostCommentResult
 	if s.plugins != nil && run.IssueNumber > 0 {
 		repo := ""
-		if s.cfg != nil {
-			repo = strings.TrimSpace(s.cfg.Project.Repo)
+		if cfg := s.currentConfig(); cfg != nil {
+			repo = strings.TrimSpace(cfg.Project.Repo)
 		}
 		commentBody := fmt.Sprintf("Answer from %s:\n\n%s", p.ActorID, answer)
 		if err := s.plugins.Call(r.Context(), s.githubPlugin, pluginhost.MethodSinkPostComment, statemachine.PostCommentParams{
@@ -597,12 +606,15 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		rp = &cp
 	}
 
+	cfg := s.currentConfig()
+	editable := s.configPath != "" && cfg != nil
 	writeJSON(w, http.StatusOK, ConfigResponse{
-		ReadOnly:   true,
-		Config:     sanitizeConfig(s.cfg),
+		ReadOnly:   !editable,
+		Editable:   editable,
+		Config:     sanitizeConfig(cfg),
 		Lock:       sanitizeLockfile(s.lockfile),
 		Ports:      rp,
-		GitSigning: buildGitSigningStatus(s.cfg, s.lookupEnv),
+		GitSigning: buildGitSigningStatus(cfg, s.lookupEnv),
 	})
 }
 
@@ -639,8 +651,8 @@ func (s *Server) handleGetPlugins(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	cfgByName := map[string]config.PluginDecl{}
-	if s.cfg != nil {
-		for _, pd := range s.cfg.Plugins {
+	if cfg := s.currentConfig(); cfg != nil {
+		for _, pd := range cfg.Plugins {
 			cfgByName[pd.Name] = pd
 		}
 	}
