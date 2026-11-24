@@ -75,9 +75,11 @@ func (a *CursorAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) {
 		env["CURSOR_API_KEY"] = key
 	}
 
-	// -p is print mode. --force and --trust are required headless; without them
-	// write tools stall on approval prompts. --approve-mcps is only added when
-	// an MCP config is supplied, otherwise configured MCP servers are never invoked.
+	// -p is print mode. --force and --trust skip tool-approval prompts and are
+	// only safe because every factory harness command is executed inside
+	// RunInSandbox. Do not reuse this command on the host. --approve-mcps is
+	// only added when an MCP config is supplied, otherwise configured MCP
+	// servers are never invoked.
 	args := []string{
 		"agent", "-p",
 		"--output-format", "stream-json",
@@ -224,23 +226,18 @@ func (a *CursorAdapter) ParseOutput(stdout, stderr []byte) (Result, error) {
 }
 
 // ClassifyQuotaError reports a Cursor weekly-pool (or other usage-quota) stop
-// so the run can park instead of failing. Successful assistant text that merely
-// mentions limits is ignored.
+// so the run can park instead of failing. A quota phrase counts only after a
+// non-zero exit or an is_error / error result event. Successful assistant text
+// and stderr that merely mention limits are ignored.
 func (a *CursorAdapter) ClassifyQuotaError(exitCode int, stdout, stderr []byte) *QuotaError {
 	var errParts []string
 	hasErrorSignal := exitCode != 0
+	parsedEvents := false
 
 	if events, ok := parseCursorEvents(stdout); ok {
+		parsedEvents = true
 		for _, ev := range events {
-			if ev.IsError != nil && *ev.IsError {
-				hasErrorSignal = true
-			}
-			sub := strings.ToLower(strings.TrimSpace(ev.Subtype))
-			kind := strings.ToLower(strings.TrimSpace(ev.Type))
-			if kind == "error" || sub == "error" {
-				hasErrorSignal = true
-			}
-			if !cursorEventLooksLikeError(ev) && !(ev.IsError != nil && *ev.IsError) && kind != "error" && sub != "error" {
+			if !cursorEventLooksLikeError(ev) {
 				continue
 			}
 			hasErrorSignal = true
@@ -253,20 +250,21 @@ func (a *CursorAdapter) ClassifyQuotaError(exitCode int, stdout, stderr []byte) 
 		}
 	}
 
-	stderrText := strings.TrimSpace(string(stderr))
-	if stderrText != "" {
-		errParts = append(errParts, stderrText)
-		hasErrorSignal = true
+	if !hasErrorSignal {
+		return nil
 	}
-	if exitCode != 0 {
+	if stderrText := strings.TrimSpace(string(stderr)); stderrText != "" {
+		errParts = append(errParts, stderrText)
+	}
+	// Unstructured stdout is only a quota channel when the process failed and
+	// there is no event stream to take error text from. A parsed success or
+	// error event already contributed its own text above.
+	if exitCode != 0 && !parsedEvents {
 		if stdoutText := strings.TrimSpace(string(stdout)); stdoutText != "" {
 			errParts = append(errParts, stdoutText)
 		}
 	}
 
-	if !hasErrorSignal {
-		return nil
-	}
 	combined := strings.Join(errParts, "\n")
 	if !isCursorPoolText(combined) {
 		return nil
@@ -295,6 +293,8 @@ func isCursorPoolText(text string) bool {
 		return true
 	}
 	lower := strings.ToLower(text)
+	// "cursor models" is intentionally not a phrase: successful and failed
+	// steps both mention it ("using cursor models") without being exhausted.
 	patterns := []string{
 		"usage limit",
 		"usage pool",
@@ -305,7 +305,6 @@ func isCursorPoolText(text string) bool {
 		"out of usage",
 		"spend limit",
 		"weekly pool",
-		"cursor models",
 		"hit your usage",
 	}
 	for _, p := range patterns {

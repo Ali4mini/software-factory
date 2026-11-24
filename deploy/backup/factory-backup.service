@@ -1,5 +1,5 @@
 [Unit]
-Description=Snapshot project factories and ship them off-host
+Description=Snapshot factory.yaml, state/factory.db, and state/artifacts (not the whole state/ tree) and ship them off-host
 Wants=network-online.target
 After=network-online.target
 

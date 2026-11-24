@@ -600,6 +600,26 @@ func TestCursorAdapter_ClassifyPoolExhaustion(t *testing.T) {
 			stdout:    `{"type":"result","subtype":"success","is_error":false,"result":"Documented the weekly usage pool in the README."}`,
 			wantQuota: false,
 		},
+		{
+			name:      "exit zero stderr mentioning cursor models is not exhaustion",
+			exitCode:  0,
+			stdout:    `{"type":"result","subtype":"success","is_error":false,"result":"done"}`,
+			stderr:    "using cursor models",
+			wantQuota: false,
+		},
+		{
+			name:      "exit zero stderr usage limit without is_error is not exhaustion",
+			exitCode:  0,
+			stdout:    `{"type":"result","subtype":"success","is_error":false,"result":"done"}`,
+			stderr:    "usage limit mentioned in a side channel",
+			wantQuota: false,
+		},
+		{
+			name:      "cursor models phrase alone is not a quota signal",
+			exitCode:  1,
+			stderr:    "Error: failed while selecting cursor models",
+			wantQuota: false,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

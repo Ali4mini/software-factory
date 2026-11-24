@@ -15,7 +15,7 @@ import (
 func runBackup(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	root := fs.String("root", "", "project factory directory (contains factory.yaml and state/)")
+	root := fs.String("root", "", "project factory directory (factory.yaml, state/factory.db, and state/artifacts are archived; .env and workspaces are not)")
 	project := fs.String("project", "", "project slug used in the archive name (defaults to the directory name)")
 	out := fs.String("out", "", "directory for the snapshot archive")
 	retain := fs.Int("retain-days", 14, "delete local archives for this project older than N days")

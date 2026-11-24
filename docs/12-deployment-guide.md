@@ -243,7 +243,7 @@ docker restart factory-overview
 
 ## Backup and restore
 
-Each factory's memory is the stamped directory on the host. Back up `state/` (the SQLite run history, queue, and audit log), `factory.yaml`, and the small stamped files (`docker-compose.yml`, README, `.devcontainer`). Do not back up Docker images (rebuild them), sandbox workspaces, or the project git repos. **Never put `.env` in the archive** — the bot token and operator tokens stay in the password manager.
+Each factory's memory is the stamped directory on the host. The archive contains `factory.yaml`, `docker-compose.yml`, `README.md`, `.devcontainer`, a consistent copy of `state/factory.db` (run history, queue, and audit log), and `state/artifacts`. It does not contain the rest of `state/` (sandbox workspaces), Docker images, or the project git repos. **Never put `.env` in the archive** — the bot token and operator tokens stay in the password manager. The backup container mounts only `factory.yaml`, `state/`, compose, and `.devcontainer`, so it cannot read `.env`.
 
 The snapshot uses SQLite's online backup API, so it is consistent while `core` is running. Daily retention is 14 days.
 

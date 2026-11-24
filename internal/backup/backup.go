@@ -38,7 +38,8 @@ type Result struct {
 }
 
 // Snapshot writes a gzipped tar of factory.yaml, the stamped compose/README,
-// .devcontainer, and a consistent SQLite copy of state/factory.db.
+// .devcontainer, a consistent SQLite copy of state/factory.db, and
+// state/artifacts. Sandbox workspaces and the rest of state/ are left behind.
 // .env is never included. The snapshot is safe while the factory database is open.
 func Snapshot(ctx context.Context, opt Options) (Result, error) {
 	if ctx == nil {
@@ -155,7 +156,8 @@ func Restore(archivePath, dest string) error {
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+			perm := restoreFileMode(name)
+			out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
 			if err != nil {
 				return err
 			}
@@ -164,6 +166,9 @@ func Restore(archivePath, dest string) error {
 				return err
 			}
 			if err := out.Close(); err != nil {
+				return err
+			}
+			if err := os.Chmod(target, perm); err != nil {
 				return err
 			}
 		default:
@@ -222,7 +227,7 @@ func snapshotSQLite(ctx context.Context, src, dst string) error {
 	})
 }
 
-func writeArchive(archivePath, root, snapDB, project string, created time.Time) error {
+func writeArchive(archivePath, root, snapDB, project string, created time.Time) (err error) {
 	if err := os.MkdirAll(filepath.Dir(archivePath), 0o755); err != nil {
 		return err
 	}
@@ -230,10 +235,28 @@ func writeArchive(archivePath, root, snapDB, project string, created time.Time) 
 	if err != nil {
 		return err
 	}
+	// Always close the tar, gzip, and file, including the mid-write error path,
+	// so a failed snapshot cannot leave a truncated gzip that a later ls -1t
+	// would upload. Snapshot removes archivePath when this returns an error.
+	defer func() {
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+	}()
 	gz := gzip.NewWriter(f)
+	defer func() {
+		if cerr := gz.Close(); err == nil {
+			err = cerr
+		}
+	}()
 	tw := tar.NewWriter(gz)
+	defer func() {
+		if cerr := tw.Close(); err == nil {
+			err = cerr
+		}
+	}()
 
-	manifest := fmt.Sprintf("project: %s\ncreated_at: %s\nexcludes:\n  - .env\n", project, created.Format(time.RFC3339))
+	manifest := fmt.Sprintf("project: %s\ncreated_at: %s\nincludes:\n  - factory.yaml\n  - docker-compose.yml\n  - README.md\n  - .devcontainer\n  - state/factory.db\n  - state/artifacts\nexcludes:\n  - .env\n  - state workspaces\n", project, created.Format(time.RFC3339))
 	if err := writeBytes(tw, "backup-manifest.yaml", []byte(manifest), created); err != nil {
 		return err
 	}
@@ -251,13 +274,10 @@ func writeArchive(archivePath, root, snapDB, project string, created time.Time) 
 	if err := writeFile(tw, "state/factory.db", snapDB, created); err != nil {
 		return err
 	}
-	if err := tw.Close(); err != nil {
+	if err := addTreeOptional(tw, root, "state/artifacts", created); err != nil {
 		return err
 	}
-	if err := gz.Close(); err != nil {
-		return err
-	}
-	return f.Close()
+	return nil
 }
 
 func addFile(tw *tar.Writer, root, rel string, mod time.Time) error {
@@ -314,7 +334,7 @@ func addTreeOptional(tw *tar.Writer, root, rel string, mod time.Time) error {
 			hdr := &tar.Header{
 				Name:     name + "/",
 				Typeflag: tar.TypeDir,
-				Mode:     0o755,
+				Mode:     archiveDirMode(name),
 				ModTime:  mod,
 			}
 			return tw.WriteHeader(hdr)
@@ -338,7 +358,7 @@ func writeBytes(tw *tar.Writer, name string, data []byte, mod time.Time) error {
 	hdr := &tar.Header{
 		Name:     filepath.ToSlash(name),
 		Typeflag: tar.TypeReg,
-		Mode:     0o644,
+		Mode:     archiveFileMode(name),
 		Size:     int64(len(data)),
 		ModTime:  mod,
 	}
@@ -347,6 +367,34 @@ func writeBytes(tw *tar.Writer, name string, data []byte, mod time.Time) error {
 	}
 	_, err := tw.Write(data)
 	return err
+}
+
+// archiveFileMode keeps the database and artifact bodies owner-readable only.
+// The archive itself is 0600; a restore must not widen those files to 0644.
+func archiveFileMode(name string) int64 {
+	if isPrivateArchivePath(name) {
+		return 0o600
+	}
+	return 0o644
+}
+
+func archiveDirMode(name string) int64 {
+	if isPrivateArchivePath(name) || isPrivateArchivePath(strings.TrimSuffix(name, "/")) {
+		return 0o700
+	}
+	return 0o755
+}
+
+func restoreFileMode(name string) os.FileMode {
+	return os.FileMode(archiveFileMode(name))
+}
+
+func isPrivateArchivePath(name string) bool {
+	name = filepath.ToSlash(name)
+	if name == "state/factory.db" {
+		return true
+	}
+	return name == "state/artifacts" || strings.HasPrefix(name, "state/artifacts/")
 }
 
 func pruneArchives(outDir, project string, cutoff time.Time) error {
