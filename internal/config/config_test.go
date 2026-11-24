@@ -63,14 +63,20 @@ func TestLoadConfig_DefaultsAndValidation(t *testing.T) {
 		if cfg.Project.RiskyLabel != "factory:needs-human" {
 			t.Errorf("Project.RiskyLabel = %q, want factory:needs-human", cfg.Project.RiskyLabel)
 		}
+		if cfg.Sandbox.Backend != "docker" {
+			t.Errorf("Sandbox.Backend = %q, want docker", cfg.Sandbox.Backend)
+		}
 		if cfg.Sandbox.DevcontainerDir != ".devcontainer" {
 			t.Errorf("Sandbox.DevcontainerDir = %q, want .devcontainer", cfg.Sandbox.DevcontainerDir)
 		}
-		if cfg.Sandbox.CPULimit != "2.0" {
-			t.Errorf("Sandbox.CPULimit = %q, want 2.0", cfg.Sandbox.CPULimit)
+		if cfg.Sandbox.CPULimit != "1.0" {
+			t.Errorf("Sandbox.CPULimit = %q, want 1.0", cfg.Sandbox.CPULimit)
 		}
-		if cfg.Sandbox.MemoryLimit != "4g" {
-			t.Errorf("Sandbox.MemoryLimit = %q, want 4g", cfg.Sandbox.MemoryLimit)
+		if cfg.Sandbox.MemoryLimit != "2g" {
+			t.Errorf("Sandbox.MemoryLimit = %q, want 2g", cfg.Sandbox.MemoryLimit)
+		}
+		if cfg.Concurrency.AgentSlots != 1 || cfg.Concurrency.VerifySlots != 2 || cfg.Concurrency.MaxSlots != 32 {
+			t.Errorf("Concurrency defaults = %+v, want {AgentSlots:1 VerifySlots:2 MaxSlots:32}", cfg.Concurrency)
 		}
 		if cfg.Sandbox.IOWeight != 100 {
 			t.Errorf("Sandbox.IOWeight = %d, want 100", cfg.Sandbox.IOWeight)
@@ -1197,4 +1203,63 @@ func TestValidate_CronResourceLimitsAndDuplicatePlugins(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoadConfig_TwoTierConcurrencyAndSandboxBackend(t *testing.T) {
+	t.Run("accepts two-tier concurrency and host sandbox backend", func(t *testing.T) {
+		yml := minimalValidYAML + `
+concurrency:
+  agent_slots: 12
+  verify_slots: 2
+  max_slots: 32
+sandbox:
+  backend: host
+`
+		p := writeTempFile(t, "factory.yaml", yml)
+		cfg, err := Load(p)
+		if err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+		if cfg.Concurrency.AgentSlots != 12 || cfg.Concurrency.VerifySlots != 2 || cfg.Concurrency.MaxSlots != 32 {
+			t.Fatalf("unexpected concurrency config: %+v", cfg.Concurrency)
+		}
+		if cfg.Sandbox.Backend != "host" {
+			t.Fatalf("Sandbox.Backend = %q, want host", cfg.Sandbox.Backend)
+		}
+	})
+
+	t.Run("rejects invalid sandbox backend", func(t *testing.T) {
+		yml := minimalValidYAML + `
+sandbox:
+  backend: podman
+`
+		p := writeTempFile(t, "factory.yaml", yml)
+		if _, err := Load(p); err == nil {
+			t.Fatalf("expected error for invalid sandbox.backend")
+		}
+	})
+
+	t.Run("rejects concurrency agent_slots exceeding max_slots", func(t *testing.T) {
+		yml := minimalValidYAML + `
+concurrency:
+  agent_slots: 16
+  verify_slots: 2
+  max_slots: 10
+`
+		p := writeTempFile(t, "factory.yaml", yml)
+		if _, err := Load(p); err == nil {
+			t.Fatalf("expected error when agent_slots > max_slots")
+		}
+	})
+
+	t.Run("rejects non-positive verify_slots", func(t *testing.T) {
+		yml := minimalValidYAML + `
+concurrency:
+  verify_slots: 0
+`
+		p := writeTempFile(t, "factory.yaml", yml)
+		if _, err := Load(p); err == nil {
+			t.Fatalf("expected error for verify_slots: 0")
+		}
+	})
 }

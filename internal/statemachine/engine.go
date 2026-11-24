@@ -99,6 +99,9 @@ var (
 	_ containerCleaner     = (*sandbox.Runner)(nil)
 	_ workingTreeResetter  = (*sandbox.Runner)(nil)
 	_ workspaceCommitter   = (*sandbox.Runner)(nil)
+	_ SandboxRunner        = (*sandbox.HostRunner)(nil)
+	_ containerCleaner     = (*sandbox.HostRunner)(nil)
+	_ workingTreeResetter  = (*sandbox.HostRunner)(nil)
 	_ PluginCaller         = (*pluginhost.Host)(nil)
 	_ toolCapabilityLister = (*pluginhost.Host)(nil)
 )
@@ -188,6 +191,7 @@ type EngineDeps struct {
 	LLMProxy       *llmproxy.Proxy
 	LLMProxyURL    string
 	LLMProxyBudget llmproxy.Budget
+	VerifyGate     *VerifyGate
 	Logger         *slog.Logger
 }
 
@@ -208,6 +212,7 @@ type Engine struct {
 	llmProxy       *llmproxy.Proxy
 	llmProxyURL    string
 	llmProxyBudget llmproxy.Budget
+	verifyGate     *VerifyGate
 	logger         *slog.Logger
 }
 
@@ -230,6 +235,14 @@ func NewEngine(deps EngineDeps) *Engine {
 	if repoHTTPS == "" && deps.Config != nil && strings.TrimSpace(deps.Config.Project.Repo) != "" {
 		repoHTTPS = "https://github.com/" + strings.TrimSpace(deps.Config.Project.Repo) + ".git"
 	}
+	verifyGate := deps.VerifyGate
+	if verifyGate == nil {
+		limit := DefaultVerifyConcurrency
+		if deps.Config != nil && deps.Config.Concurrency.VerifySlots > 0 {
+			limit = deps.Config.Concurrency.VerifySlots
+		}
+		verifyGate = NewVerifyGate(limit)
+	}
 
 	eng := &Engine{
 		store:          deps.Store,
@@ -245,6 +258,7 @@ func NewEngine(deps EngineDeps) *Engine {
 		llmProxy:       deps.LLMProxy,
 		llmProxyURL:    strings.TrimRight(strings.TrimSpace(deps.LLMProxyURL), "/"),
 		llmProxyBudget: deps.LLMProxyBudget,
+		verifyGate:     verifyGate,
 		logger:         logger,
 	}
 	if deps.Config != nil {
@@ -266,6 +280,11 @@ func (e *Engine) currentConfig() *config.Config {
 		return nil
 	}
 	return e.cfgPtr.Load()
+}
+
+// VerifyGate returns the heavy-tier verify concurrency gate used by the engine.
+func (e *Engine) VerifyGate() *VerifyGate {
+	return e.verifyGate
 }
 
 type agentRuntimeOptions struct {
@@ -1009,7 +1028,21 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						return err
 					}
 
+					var releaseVerify func()
+					if e.verifyGate != nil {
+						var acqErr error
+						releaseVerify, acqErr = e.verifyGate.Acquire(ctx, run.ID)
+						if acqErr != nil {
+							if ctx.Err() != nil {
+								return e.handleInterrupted(ctx, run, activeStep, cleanup)
+							}
+							return e.failRun(ctx, run, activeStep, cleanupOnce, fmt.Sprintf("acquire verify slot failed: %v", acqErr), rawOutputRef{})
+						}
+					}
 					verifyReport, verifyErr := e.sandbox.RunVerify(ctx, run.ID, workspaceDir, cfg.Verify)
+					if releaseVerify != nil {
+						releaseVerify()
+					}
 					if ctx.Err() != nil {
 						return e.handleInterrupted(ctx, run, activeStep, cleanup)
 					}
@@ -1571,12 +1604,17 @@ func (e *Engine) runAgentStep(
 	}
 
 	cfg := e.currentConfig()
-	containerWorkDir := strings.TrimSpace(cfg.Sandbox.WorkDir)
-	if containerWorkDir == "" {
-		containerWorkDir = "/workspace"
+	isHostBackend := strings.EqualFold(strings.TrimSpace(cfg.Sandbox.Backend), "host")
+	execWorkDir := strings.TrimSpace(cfg.Sandbox.WorkDir)
+	if execWorkDir == "" {
+		execWorkDir = "/workspace"
 	}
 	promptName := fmt.Sprintf(".factory-prompt-%s.txt", step.ID)
-	containerPromptPath := path.Join(containerWorkDir, promptName)
+	execPromptPath := path.Join(execWorkDir, promptName)
+	if isHostBackend {
+		execWorkDir = workspaceDir
+		execPromptPath = filepath.Join(workspaceDir, promptName)
+	}
 
 	// Write prompt file into workspace if workspaceDir exists on host, and clean it up
 	// immediately after sandbox execution so it never pollutes git diff.
@@ -1587,18 +1625,22 @@ func (e *Engine) runAgentStep(
 		}
 	}
 
-	containerMCPConfigPath := ""
+	execMCPConfigPath := ""
 	if strings.TrimSpace(rt.mcpConfigPath) != "" {
-		containerMCPConfigPath = sandbox.ContainerMCPConfigPath
+		if isHostBackend {
+			execMCPConfigPath = rt.mcpConfigPath
+		} else {
+			execMCPConfigPath = sandbox.ContainerMCPConfigPath
+		}
 	}
 
 	inv := harness.Invocation{
-		PromptFile:      containerPromptPath,
+		PromptFile:      execPromptPath,
 		Model:           params.Model,
 		ReasoningEffort: reasoningEffort,
 		HarnessArgs:     harnessArgs,
-		WorkDir:         containerWorkDir,
-		MCPConfigPath:   containerMCPConfigPath,
+		WorkDir:         execWorkDir,
+		MCPConfigPath:   execMCPConfigPath,
 		ProxyBaseURL:    rt.llmProxyURL,
 		Env:             harness.WithProcessCursorAPIKey(nil),
 	}
@@ -1626,7 +1668,7 @@ func (e *Engine) runAgentStep(
 		Project:          cfg.Project.Name,
 		WorkspaceDir:     workspaceDir,
 		Command:          cmd,
-		WorkDir:          containerWorkDir,
+		WorkDir:          execWorkDir,
 		ExtraEnv:         extraEnv,
 		DisableSigning:   params.Step != "build",
 		ToolBridgeSocket: rt.toolBridgeSocket,
@@ -2000,6 +2042,10 @@ func (e *Engine) saveRawAgentOutput(ctx context.Context, runID string, step *sto
 	}
 	if payload.Error != "" {
 		meta["error"] = payload.Error
+	}
+
+	if e.store == nil {
+		return ref
 	}
 
 	art, err := e.saveArtifact(saveCtx, runID, ref.StepID, store.ArtifactKindRawOutput, "json", rawJSON, meta)

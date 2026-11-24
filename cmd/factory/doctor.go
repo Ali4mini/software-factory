@@ -68,6 +68,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 	cursorRequired := *checkCursor
 	var verifyBinaries []string
 	checkSandbox := *sandboxOnly || resolvedSandboxImage != ""
+	sandboxBackend := "docker"
 
 	if cfgFile := strings.TrimSpace(*configPath); cfgFile != "" {
 		cfg, err := config.Load(cfgFile)
@@ -88,6 +89,9 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 		}
 		if resolvedSandboxImage == "" {
 			resolvedSandboxImage = resolveConfigSandboxImage(cfgFile, cfg)
+		}
+		if b := strings.ToLower(strings.TrimSpace(cfg.Sandbox.Backend)); b != "" {
+			sandboxBackend = b
 		}
 		if configUsesHarness(cfg, "antigravity") {
 			antigravityRequired = true
@@ -164,11 +168,17 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 	defer cancel()
 
 	var sandboxProbe func(ctx context.Context, image string) (int, string, string, error)
-	if antigravityRequired && resolvedImage != "" {
+	effectiveSandboxImage := firstNonEmpty(resolvedSandboxImage, resolvedImage)
+	if sandboxBackend == "host" {
+		// Host-worktree backend does not run Docker devcontainers; skip Docker-daemon probes.
+		effectiveSandboxImage = ""
+		checkSandbox = false
+		verifyBinaries = nil
+	} else if antigravityRequired && effectiveSandboxImage != "" {
 		sandboxProbe = probeAntigravityInSandbox
 	}
 	var cursorProbe func(ctx context.Context, image string) (int, string, string, error)
-	if cursorRequired && resolvedImage != "" {
+	if cursorRequired && effectiveSandboxImage != "" {
 		cursorProbe = probeCursorInSandbox
 	}
 
@@ -183,7 +193,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 		CursorRequired:          cursorRequired,
 		CursorAPIKey:            os.Getenv("CURSOR_API_KEY"),
 		OAuthMountPath:          resolvedOAuth,
-		SandboxImage:            firstNonEmpty(resolvedSandboxImage, resolvedImage),
+		SandboxImage:            effectiveSandboxImage,
 		AntigravitySandboxProbe: sandboxProbe,
 		CursorSandboxProbe:      cursorProbe,
 		CheckPorts:              *checkPorts,
@@ -197,6 +207,13 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 		VerifyBinaries:          verifyBinaries,
 		SandboxInspector:        doctorSandboxInspector,
 	})
+	if sandboxBackend == "host" {
+		report.Checks = append(report.Checks, hermes.DoctorCheck{
+			Name:   "sandbox_backend",
+			Passed: true,
+			Detail: "host-worktree backend configured (Docker sandbox probes skipped; no container isolation)",
+		})
+	}
 
 	if *asJSON {
 		enc := json.NewEncoder(stdout)

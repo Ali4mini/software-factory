@@ -34,6 +34,17 @@ type verifyCheckSpec struct {
 // (skipped when empty), test, lint, and custom[]. Execution short-circuits on
 // the first failing check and reports its name, exit code, and combined output.
 func (r *Runner) RunVerify(ctx context.Context, runID, workspaceDir string, verify config.VerifyConfig) (VerifyReport, error) {
+	return runVerifyWithExecutor(ctx, runID, r.projectName, workspaceDir, verify, r.RunInSandbox)
+}
+
+func runVerifyWithExecutor(
+	ctx context.Context,
+	runID string,
+	projectName string,
+	workspaceDir string,
+	verify config.VerifyConfig,
+	execFn func(context.Context, ExecRequest) (ExecResult, error),
+) (VerifyReport, error) {
 	var checks []verifyCheckSpec
 
 	if cmd := strings.TrimSpace(verify.Build); cmd != "" {
@@ -60,9 +71,9 @@ func (r *Runner) RunVerify(ctx context.Context, runID, workspaceDir string, veri
 	}
 
 	for _, chk := range checks {
-		res, err := r.RunInSandbox(ctx, ExecRequest{
+		res, err := execFn(ctx, ExecRequest{
 			RunID:          runID,
-			Project:        r.projectName,
+			Project:        projectName,
 			WorkspaceDir:   workspaceDir,
 			Command:        []string{"sh", "-c", chk.command},
 			DisableOAuth:   true,

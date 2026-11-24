@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   Activity,
+  Clock,
   Cpu,
+  Layers,
   PauseCircle,
   PlayCircle,
   ShieldAlert,
   SlidersHorizontal,
+  Wrench,
 } from "lucide-react";
 import {
   APIError,
@@ -23,11 +26,17 @@ import { formatTimestamp } from "../utils/format";
 
 export interface CapacityPageProps {
   principal?: Principal | null;
+  refreshTrigger?: number;
+  pollIntervalMs?: number;
   onCapacityChanged?: () => void;
 }
 
+const DEFAULT_CAPACITY_POLL_MS = 3000;
+
 export function CapacityPage({
   principal: propPrincipal,
+  refreshTrigger = 0,
+  pollIntervalMs = DEFAULT_CAPACITY_POLL_MS,
   onCapacityChanged,
 }: CapacityPageProps) {
   const [resolvedPrincipal, setResolvedPrincipal] = useState<Principal | null>(
@@ -94,6 +103,24 @@ export function CapacityPage({
     void loadState();
   }, [loadState]);
 
+  useEffect(() => {
+    if (refreshTrigger > 0) {
+      void loadState();
+    }
+  }, [refreshTrigger, loadState]);
+
+  useEffect(() => {
+    if (pollIntervalMs <= 0) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void loadState();
+    }, pollIntervalMs);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [pollIntervalMs, loadState]);
+
   const isOperator = resolvedPrincipal?.role === "operator";
 
   const handleQueueToggle = async (pause: boolean) => {
@@ -153,6 +180,7 @@ export function CapacityPage({
       setKnobs((prev) => prev.map((k) => (k.key === updated.key ? updated : k)));
       setDraftValues((prev) => ({ ...prev, [updated.key]: String(updated.value) }));
       setKnobNotice(`Updated ${updated.key} to ${updated.value}.`);
+      await loadState();
       onCapacityChanged?.();
     } catch (err) {
       setKnobErrors((prev) => ({
@@ -194,6 +222,25 @@ export function CapacityPage({
           label: "Admitting",
           classes: "border-emerald-500/40 bg-emerald-500/10 text-emerald-300",
         };
+
+  const agentActive = capacity.agent_active ?? capacity.active_runs;
+  const agentLimit =
+    capacity.agent_limit ??
+    knobs.find((k) => k.key === "concurrency")?.value ??
+    1;
+  const verifyActive = capacity.verify_active ?? 0;
+  const verifyLimit =
+    capacity.verify_limit ??
+    knobs.find((k) => k.key === "verify_concurrency")?.value ??
+    2;
+  const verifyQueued = capacity.verify_queued ?? 0;
+  const waitingSlot = capacity.waiting_slot ?? 0;
+  const waitingModel = capacity.waiting_model ?? 0;
+  const waitingHuman = capacity.waiting_human ?? 0;
+  const sandboxBackend = capacity.tenant_caps.backend || "docker";
+
+  const agentPct = Math.min(100, Math.round((agentActive / Math.max(1, agentLimit)) * 100));
+  const verifyPct = Math.min(100, Math.round((verifyActive / Math.max(1, verifyLimit)) * 100));
 
   return (
     <div className="space-y-6">
@@ -258,9 +305,124 @@ export function CapacityPage({
             {capacity.tenant_caps.cpu_limit} CPU · {capacity.tenant_caps.memory_limit} RAM
           </div>
           <div className="mt-1 font-mono text-[11px] text-slate-400">
-            io_weight: {capacity.tenant_caps.io_weight}
+            backend: {sandboxBackend} · io_weight: {capacity.tenant_caps.io_weight}
           </div>
         </div>
+      </div>
+
+      {/* Two-Tier Concurrency & Wait Breakdown */}
+      <div className="grid gap-4 lg:grid-cols-3" data-testid="two-tier-capacity">
+        <section
+          className="rounded-xl border border-slate-800/90 bg-slate-900/50 p-5"
+          data-testid="light-tier-card"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Layers className="h-4 w-4 text-cyan-400" />
+              <h3 className="text-sm font-semibold text-slate-100">
+                Light Tier · Agent Slots
+              </h3>
+            </div>
+            <span className="font-mono text-sm font-semibold text-cyan-300">
+              {agentActive} / {agentLimit}
+            </span>
+          </div>
+          <p className="mt-1.5 text-xs text-slate-400">
+            Runs in progress (planning, coding, reviewing — LLM-bound).
+          </p>
+          <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-800">
+            <div
+              className="h-full rounded-full bg-cyan-500 transition-all"
+              style={{ width: `${agentPct}%` }}
+            />
+          </div>
+        </section>
+
+        <section
+          className="rounded-xl border border-slate-800/90 bg-slate-900/50 p-5"
+          data-testid="heavy-tier-card"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Wrench className="h-4 w-4 text-amber-400" />
+              <h3 className="text-sm font-semibold text-slate-100">
+                Heavy Tier · Verify Slots
+              </h3>
+            </div>
+            <span className="font-mono text-sm font-semibold text-amber-300">
+              {verifyActive} / {verifyLimit}
+            </span>
+          </div>
+          <p className="mt-1.5 text-xs text-slate-400">
+            Build, test, and lint executions (CPU/RAM-bound).
+          </p>
+          <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-800">
+            <div
+              className="h-full rounded-full bg-amber-500 transition-all"
+              style={{ width: `${verifyPct}%` }}
+            />
+          </div>
+          <div className="mt-2.5 flex flex-col gap-1 font-mono text-[11px] text-slate-400">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span>
+                verify queue:{" "}
+                <strong className={verifyQueued > 0 ? "text-amber-300" : "text-slate-300"}>
+                  {verifyQueued} queued
+                </strong>
+              </span>
+              {(capacity.verify_active_run_ids ?? []).length > 0 && (
+                <span className="truncate text-slate-300">
+                  active: {capacity.verify_active_run_ids!.join(", ")}
+                </span>
+              )}
+            </div>
+            {(capacity.verify_queued_run_ids ?? []).length > 0 && (
+              <span className="truncate text-amber-200" data-testid="verify-queued-run-ids">
+                queued: {capacity.verify_queued_run_ids!.join(", ")}
+              </span>
+            )}
+          </div>
+        </section>
+
+        <section
+          className="rounded-xl border border-slate-800/90 bg-slate-900/50 p-5"
+          data-testid="waiting-breakdown-card"
+        >
+          <div className="flex items-center gap-2">
+            <Clock className="h-4 w-4 text-indigo-400" />
+            <h3 className="text-sm font-semibold text-slate-100">
+              Waiting Breakdown
+            </h3>
+          </div>
+          <div className="mt-3 space-y-2 text-xs">
+            <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-1.5">
+              <span className="text-slate-300">Waiting for Slot</span>
+              <span className="font-mono font-semibold text-cyan-300" data-testid="waiting-slot-count">
+                {waitingSlot}
+              </span>
+            </div>
+            <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-1.5">
+              <span className="text-slate-300">Waiting on Model</span>
+              <span className="font-mono font-semibold text-amber-300" data-testid="waiting-model-count">
+                {waitingModel}
+              </span>
+            </div>
+            <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-1.5">
+              <span className="text-slate-300">Verify Queue</span>
+              <span className="font-mono font-semibold text-amber-200" data-testid="verify-queued-count">
+                {verifyQueued}
+              </span>
+            </div>
+            {waitingHuman > 0 && (
+              <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-1.5">
+                <span className="text-slate-300">Waiting on Human</span>
+                <span className="font-mono font-semibold text-slate-200">
+                  {waitingHuman}
+                </span>
+              </div>
+            )}
+          </div>
+        </section>
       </div>
 
       {/* Queue Controls & Active Sandboxes */}

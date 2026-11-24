@@ -14,22 +14,27 @@ import (
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/queue"
 	"github.com/Ali4mini/software-factory/internal/retro"
+	"github.com/Ali4mini/software-factory/internal/statemachine"
 	"github.com/Ali4mini/software-factory/internal/store"
 )
 
 const (
-	// KnobConcurrency is the allowlisted runtime knob controlling max parallel runs.
+	// KnobConcurrency is the allowlisted runtime knob controlling max parallel runs (light agent slots).
 	KnobConcurrency = "concurrency"
+	// KnobVerifyConcurrency is the allowlisted runtime knob controlling max parallel heavy verify steps.
+	KnobVerifyConcurrency = "verify_concurrency"
 	// KnobRetroMaxPRsPerWeek is the allowlisted runtime knob controlling the weekly retro PR cap.
 	KnobRetroMaxPRsPerWeek = "retro_max_prs_per_week"
 
-	defaultConcurrencyValue    = 1
-	minConcurrencyValue        = 1
-	maxConcurrencyValue        = 4
-	defaultRetroMaxPRsValue    = 2
-	minRetroMaxPRsValue        = 0
-	maxRetroMaxPRsValue        = retro.MaxKnobWeeklyPRCap
-	maxKnobUpdateBodyBytes     = 16 * 1024
+	defaultConcurrencyValue       = 1
+	minConcurrencyValue           = 1
+	maxConcurrencyValue           = 32
+	defaultVerifyConcurrencyValue = statemachine.DefaultVerifyConcurrency
+	minVerifyConcurrencyValue     = 1
+	defaultRetroMaxPRsValue       = 2
+	minRetroMaxPRsValue           = 0
+	maxRetroMaxPRsValue           = retro.MaxKnobWeeklyPRCap
+	maxKnobUpdateBodyBytes        = 16 * 1024
 )
 
 // ConcurrencySetter is optionally implemented by schedulers supporting live concurrency updates.
@@ -37,7 +42,15 @@ type ConcurrencySetter interface {
 	SetConcurrency(n int)
 }
 
-var _ ConcurrencySetter = (*queue.Scheduler)(nil)
+// VerifyConcurrencySetter is optionally implemented by verify gates supporting live limit updates.
+type VerifyConcurrencySetter interface {
+	SetLimit(n int)
+}
+
+var (
+	_ ConcurrencySetter       = (*queue.Scheduler)(nil)
+	_ VerifyConcurrencySetter = (*statemachine.VerifyGate)(nil)
+)
 
 // KnobSpec defines an allowlisted, bounded runtime-mutable integer knob.
 type KnobSpec struct {
@@ -73,15 +86,24 @@ type KnobRegistry struct {
 
 // DefaultKnobSpecs returns the built-in runtime-safe knob specifications with fallback defaults.
 func DefaultKnobSpecs() []KnobSpec {
-	return defaultKnobSpecsWithDefaults(defaultConcurrencyValue, defaultRetroMaxPRsValue)
+	return defaultKnobSpecsWithDefaults(defaultConcurrencyValue, defaultVerifyConcurrencyValue, maxConcurrencyValue, defaultRetroMaxPRsValue)
 }
 
-func defaultKnobSpecsWithDefaults(concurrencyDefault, retroCapDefault int) []KnobSpec {
+func defaultKnobSpecsWithDefaults(concurrencyDefault, verifyConcurrencyDefault, maxConcurrency, retroCapDefault int) []KnobSpec {
+	if maxConcurrency < minConcurrencyValue {
+		maxConcurrency = maxConcurrencyValue
+	}
 	if concurrencyDefault < minConcurrencyValue {
 		concurrencyDefault = minConcurrencyValue
 	}
-	if concurrencyDefault > maxConcurrencyValue {
-		concurrencyDefault = maxConcurrencyValue
+	if concurrencyDefault > maxConcurrency {
+		concurrencyDefault = maxConcurrency
+	}
+	if verifyConcurrencyDefault < minVerifyConcurrencyValue {
+		verifyConcurrencyDefault = minVerifyConcurrencyValue
+	}
+	if verifyConcurrencyDefault > maxConcurrency {
+		verifyConcurrencyDefault = maxConcurrency
 	}
 	if retroCapDefault < minRetroMaxPRsValue {
 		retroCapDefault = minRetroMaxPRsValue
@@ -95,8 +117,15 @@ func defaultKnobSpecsWithDefaults(concurrencyDefault, retroCapDefault int) []Kno
 			Key:         KnobConcurrency,
 			Default:     concurrencyDefault,
 			Min:         minConcurrencyValue,
-			Max:         maxConcurrencyValue,
-			Description: "Maximum concurrent run sandboxes admitted by the scheduler",
+			Max:         maxConcurrency,
+			Description: "Maximum concurrent runs admitted on light agent slots",
+		},
+		{
+			Key:         KnobVerifyConcurrency,
+			Default:     verifyConcurrencyDefault,
+			Min:         minVerifyConcurrencyValue,
+			Max:         maxConcurrency,
+			Description: "Maximum concurrent heavy verify (build/test/lint) executions",
 		},
 		{
 			Key:         KnobRetroMaxPRsPerWeek,
@@ -124,19 +153,30 @@ func NewKnobRegistry(specs []KnobSpec) *KnobRegistry {
 
 // NewDefaultKnobRegistry builds a KnobRegistry using defaults derived from cfg and initialConcurrency.
 func NewDefaultKnobRegistry(cfg *config.Config, initialConcurrency int) *KnobRegistry {
+	maxSlots := maxConcurrencyValue
+	verifyDefault := defaultVerifyConcurrencyValue
 	concDefault := initialConcurrency
-	if concDefault <= 0 {
-		concDefault = defaultConcurrencyValue
-	}
 	retroDefault := defaultRetroMaxPRsValue
 	if cfg != nil {
+		if cfg.Concurrency.MaxSlots > 0 {
+			maxSlots = cfg.Concurrency.MaxSlots
+		}
+		if concDefault <= 0 && cfg.Concurrency.AgentSlots > 0 {
+			concDefault = cfg.Concurrency.AgentSlots
+		}
+		if cfg.Concurrency.VerifySlots > 0 {
+			verifyDefault = cfg.Concurrency.VerifySlots
+		}
 		if cfg.Retro.MaxPRsPerWeek > 0 {
 			retroDefault = cfg.Retro.MaxPRsPerWeek
 		} else if cfg.Retro.Enabled {
 			retroDefault = 0
 		}
 	}
-	return NewKnobRegistry(defaultKnobSpecsWithDefaults(concDefault, retroDefault))
+	if concDefault <= 0 {
+		concDefault = defaultConcurrencyValue
+	}
+	return NewKnobRegistry(defaultKnobSpecsWithDefaults(concDefault, verifyDefault, maxSlots, retroDefault))
 }
 
 // Spec returns the KnobSpec for key if it is allowlisted.
@@ -361,6 +401,11 @@ func (s *Server) handlePatchKnob(w http.ResponseWriter, r *http.Request) {
 	if key == KnobConcurrency {
 		if setter, ok := s.scheduler.(ConcurrencySetter); ok && setter != nil {
 			setter.SetConcurrency(newVal)
+		}
+	}
+	if key == KnobVerifyConcurrency {
+		if setter, ok := s.verifyGate.(VerifyConcurrencySetter); ok && setter != nil {
+			setter.SetLimit(newVal)
 		}
 	}
 	if s.onKnobUpdated != nil {

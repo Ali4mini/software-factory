@@ -137,7 +137,7 @@ func runServe(args []string, stderr io.Writer) error {
 	stateDir := fs.String("state-dir", envOrDefault("FACTORY_STATE_DIR", defaultStateDir), "state directory for SQLite DB, workspaces, and artifacts")
 	pluginsDir := fs.String("plugins-dir", envOrDefault("FACTORY_PLUGINS_DIR", defaultPluginsDir), "directory containing built-in factory-plugin-* binaries")
 	bindAddr := fs.String("bind", envOrDefault("FACTORY_BIND_ADDR", defaultBindAddr), "HTTP listen address")
-	concurrency := fs.Int("concurrency", 1, "maximum number of concurrent runs")
+	concurrency := fs.Int("concurrency", 0, "maximum number of concurrent runs (0 uses factory.yaml concurrency.agent_slots)")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -145,7 +145,13 @@ func runServe(args []string, stderr io.Writer) error {
 	if strings.TrimSpace(*configPath) == "" {
 		return errors.New("--config is required")
 	}
-	if *concurrency < 1 {
+	concurrencyExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "concurrency" {
+			concurrencyExplicit = true
+		}
+	})
+	if concurrencyExplicit && *concurrency < 1 {
 		return fmt.Errorf("--concurrency must be >= 1, got %d", *concurrency)
 	}
 
@@ -209,20 +215,31 @@ func runServe(args []string, stderr io.Writer) error {
 		}
 	}()
 
-	dockerCli, err := sandbox.NewDockerClient()
-	if err != nil {
-		return fmt.Errorf("initialize docker client: %w", err)
+	sandboxBackend := strings.ToLower(strings.TrimSpace(cfg.Sandbox.Backend))
+	if sandboxBackend == "" {
+		sandboxBackend = "docker"
+	}
+	needsDocker := sandboxBackend != "host" || (lockfile != nil && len(lockfile.Plugins) > 0)
+
+	var dockerCli sandbox.DockerAPI
+	if needsDocker {
+		dockerCli, err = sandbox.NewDockerClient()
+		if err != nil {
+			return fmt.Errorf("initialize docker client: %w", err)
+		}
 	}
 
 	host := pluginhost.NewHost().WithLogger(logger)
-	if pluginDocker, ok := dockerCli.(pluginhost.PluginDockerAPI); ok {
-		host.SetDockerClient(pluginDocker)
-	} else {
-		pluginDockerCli, pdErr := pluginhost.NewPluginDockerClient()
-		if pdErr != nil {
-			return fmt.Errorf("initialize plugin docker client: %w", pdErr)
+	if dockerCli != nil {
+		if pluginDocker, ok := dockerCli.(pluginhost.PluginDockerAPI); ok {
+			host.SetDockerClient(pluginDocker)
+		} else {
+			pluginDockerCli, pdErr := pluginhost.NewPluginDockerClient()
+			if pdErr != nil {
+				return fmt.Errorf("initialize plugin docker client: %w", pdErr)
+			}
+			host.SetDockerClient(pluginDockerCli)
 		}
-		host.SetDockerClient(pluginDockerCli)
 	}
 
 	ghEnv := []string{
@@ -276,13 +293,38 @@ func runServe(args []string, stderr io.Writer) error {
 		}
 	}()
 
-	sbRunner := sandbox.NewRunner(dockerCli, cfg.Sandbox, workspacesDir).
-		WithProject(cfg.Project.Name).
-		WithStateDirs(*stateDir, os.Getenv("FACTORY_HOST_STATE_DIR")).
-		WithGitSigning(cfg.Git.Signing)
+	type factorySandbox interface {
+		statemachine.SandboxRunner
+		retro.SandboxBackend
+		queue.OrphanSweeper
+		SetConfig(config.SandboxConfig)
+	}
+	var sbRunner factorySandbox
+	if sandboxBackend == "host" {
+		logger.Warn("using host-worktree sandbox backend (no container filesystem/process/cgroup isolation; use only for trusted repos)",
+			"project", cfg.Project.Name,
+			"workspaces_dir", workspacesDir,
+		)
+		sbRunner = sandbox.NewHostRunner(cfg.Sandbox, workspacesDir).
+			WithProject(cfg.Project.Name)
+	} else {
+		sbRunner = sandbox.NewRunner(dockerCli, cfg.Sandbox, workspacesDir).
+			WithProject(cfg.Project.Name).
+			WithStateDirs(*stateDir, os.Getenv("FACTORY_HOST_STATE_DIR")).
+			WithGitSigning(cfg.Git.Signing)
+	}
+
+	initialConcurrency, err := resolveInitialConcurrency(cfg, *concurrency, concurrencyExplicit)
+	if err != nil {
+		return err
+	}
+	verifyGate := statemachine.NewVerifyGate(cfg.Concurrency.VerifySlots)
 
 	bridge := mcpbridge.NewBridge(host).WithBaseDir(bridgesDir)
 	toolBinaryPath := resolveToolBinaryPath(*pluginsDir, os.Getenv("FACTORY_TOOL_BINARY"))
+	if sandboxBackend == "host" {
+		bridge.WithHostMode(toolBinaryPath)
+	}
 
 	llmProxy, llmProxyURL, llmProxyLoop, err := setupLLMProxy(os.Getenv, logger)
 	if err != nil {
@@ -318,11 +360,12 @@ func runServe(args []string, stderr io.Writer) error {
 		ToolBinaryPath: toolBinaryPath,
 		LLMProxy:       llmProxy,
 		LLMProxyURL:    llmProxyURL,
+		VerifyGate:     verifyGate,
 		Logger:         logger,
 	})
 
 	scheduler := queue.NewScheduler(st, engine, queue.Config{
-		Concurrency:   *concurrency,
+		Concurrency:   initialConcurrency,
 		Logger:        logger,
 		OrphanSweeper: sbRunner,
 		Project:       cfg.Project.Name,
@@ -330,13 +373,21 @@ func runServe(args []string, stderr io.Writer) error {
 	preemptMonitor := preemption.NewMonitor(cfg.Preemption, nil)
 	scheduler.AttachPreemptionMonitor(preemptMonitor)
 
+	knobReg := api.NewDefaultKnobRegistry(cfg, initialConcurrency)
 	recoverCtx, recoverCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	if err := scheduler.RecoverOnStartup(recoverCtx); err != nil {
 		logger.Warn("startup recovery encountered errors", "error", err)
 	}
-	if knob, kErr := st.GetKnob(recoverCtx, api.KnobConcurrency); kErr == nil {
-		if n, vErr := api.ValidateKnob(api.KnobConcurrency, json.Number(strings.TrimSpace(knob.Value))); vErr == nil {
-			scheduler.SetConcurrency(n)
+	if !concurrencyExplicit {
+		if knob, kErr := st.GetKnob(recoverCtx, api.KnobConcurrency); kErr == nil {
+			if n, vErr := knobReg.ValidateKnob(api.KnobConcurrency, json.Number(strings.TrimSpace(knob.Value))); vErr == nil {
+				scheduler.SetConcurrency(n)
+			}
+		}
+	}
+	if knob, kErr := st.GetKnob(recoverCtx, api.KnobVerifyConcurrency); kErr == nil {
+		if n, vErr := knobReg.ValidateKnob(api.KnobVerifyConcurrency, json.Number(strings.TrimSpace(knob.Value))); vErr == nil {
+			verifyGate.SetLimit(n)
 		}
 	}
 	recoverCancel()
@@ -387,6 +438,7 @@ func runServe(args []string, stderr io.Writer) error {
 		ArtifactsDir:       artifactsDir,
 		Store:              st,
 		Scheduler:          scheduler,
+		VerifyGate:         verifyGate,
 		Preemption:         preemptMonitor,
 		Plugins:            host,
 		RetroRunner:        retroExec,
@@ -394,7 +446,7 @@ func runServe(args []string, stderr io.Writer) error {
 		SandboxBuilder:     sandboxMgr,
 		GitHubPlugin:       "github",
 		OperatorsJSON:      rawOperatorsJSON,
-		DefaultConcurrency: *concurrency,
+		DefaultConcurrency: initialConcurrency,
 		Ports:              api.ResolveRuntimePorts(os.Getenv, *bindAddr),
 		OnConfigUpdated: func(updated *config.Config) {
 			engine.SetConfig(updated)
@@ -493,6 +545,32 @@ func isEphemeralBindAddr(raw string) bool {
 		return strings.TrimSpace(portStr) == "0"
 	}
 	return trimmed == "0"
+}
+
+func resolveInitialConcurrency(cfg *config.Config, cliConcurrency int, cliExplicit bool) (int, error) {
+	maxSlots := 32
+	agentDefault := 1
+	if cfg != nil {
+		if cfg.Concurrency.MaxSlots > 0 {
+			maxSlots = cfg.Concurrency.MaxSlots
+		}
+		if cfg.Concurrency.AgentSlots > 0 {
+			agentDefault = cfg.Concurrency.AgentSlots
+		}
+	}
+	if cliExplicit {
+		if cliConcurrency < 1 || cliConcurrency > maxSlots {
+			return 0, fmt.Errorf("--concurrency must be between 1 and %d, got %d", maxSlots, cliConcurrency)
+		}
+		return cliConcurrency, nil
+	}
+	if agentDefault < 1 {
+		agentDefault = 1
+	}
+	if agentDefault > maxSlots {
+		agentDefault = maxSlots
+	}
+	return agentDefault, nil
 }
 
 func registerLockedPlugins(

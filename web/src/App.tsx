@@ -584,6 +584,7 @@ export function App() {
             {activeSection === "capacity" && (
               <CapacityPage
                 principal={principal}
+                refreshTrigger={runsRefreshTick}
                 onCapacityChanged={() => void refreshSnapshot()}
               />
             )}

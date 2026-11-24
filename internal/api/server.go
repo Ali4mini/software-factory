@@ -59,12 +59,18 @@ type PreemptionStatusProvider interface {
 	Status() preemption.CapacityStatus
 }
 
+// VerifyGateInspector abstracts read-only heavy verify tier snapshots consumed by /api/v1/capacity and /api/v1/health.
+type VerifyGateInspector interface {
+	Status() statemachine.VerifyGateStatus
+}
+
 // Compile-time interface satisfaction checks.
 var (
 	_ PluginClient             = (*pluginhost.Host)(nil)
 	_ RunEnqueuer              = (*queue.Scheduler)(nil)
 	_ QueueInspector           = (*queue.Scheduler)(nil)
 	_ PreemptionStatusProvider = (*preemption.Monitor)(nil)
+	_ VerifyGateInspector      = (*statemachine.VerifyGate)(nil)
 )
 
 // Operator represents an authenticated API actor resolved from a Bearer token.
@@ -95,6 +101,7 @@ type ServerDeps struct {
 	ArtifactsDir         string
 	Store                *store.Store
 	Scheduler            RunEnqueuer
+	VerifyGate           VerifyGateInspector
 	Preemption           PreemptionStatusProvider
 	Plugins              PluginClient
 	RetroRunner          RetroRunner
@@ -128,6 +135,7 @@ type Server struct {
 	artifactsDir         string
 	store                *store.Store
 	scheduler            RunEnqueuer
+	verifyGate           VerifyGateInspector
 	preemption           PreemptionStatusProvider
 	plugins              PluginClient
 	retroRunner          RetroRunner
@@ -158,6 +166,17 @@ type SQLiteHealth struct {
 	Error string `json:"error,omitempty"`
 }
 
+// HealthCapacitySummary provides a compact two-tier concurrency snapshot in /api/v1/health.
+type HealthCapacitySummary struct {
+	AgentActive  int `json:"agent_active"`
+	AgentLimit   int `json:"agent_limit"`
+	VerifyActive int `json:"verify_active"`
+	VerifyLimit  int `json:"verify_limit"`
+	VerifyQueued int `json:"verify_queued"`
+	WaitingSlot  int `json:"waiting_slot"`
+	WaitingModel int `json:"waiting_model"`
+}
+
 // HealthResponse is returned by GET /api/v1/health.
 type HealthResponse struct {
 	OK           bool                               `json:"ok"`
@@ -166,6 +185,7 @@ type HealthResponse struct {
 	SQLite       SQLiteHealth                       `json:"sqlite"`
 	Plugins      map[string]pluginhost.HealthStatus `json:"plugins"`
 	SandboxImage *SandboxImageStatus                `json:"sandbox_image,omitempty"`
+	Capacity     *HealthCapacitySummary             `json:"capacity,omitempty"`
 }
 
 // SubmitRequest is the JSON request payload for POST /api/v1/submit.
@@ -340,6 +360,7 @@ func NewServer(deps ServerDeps) *Server {
 		artifactsDir:         strings.TrimSpace(deps.ArtifactsDir),
 		store:                deps.Store,
 		scheduler:            deps.Scheduler,
+		verifyGate:           deps.VerifyGate,
 		preemption:           deps.Preemption,
 		plugins:              deps.Plugins,
 		retroRunner:          deps.RetroRunner,
@@ -472,6 +493,20 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		httpCode = http.StatusServiceUnavailable
 	}
 
+	var capSummary *HealthCapacitySummary
+	if s.scheduler != nil || s.verifyGate != nil {
+		snap := s.collectCapacitySnapshot(ctx)
+		capSummary = &HealthCapacitySummary{
+			AgentActive:  snap.AgentActive,
+			AgentLimit:   snap.AgentLimit,
+			VerifyActive: snap.VerifyActive,
+			VerifyLimit:  snap.VerifyLimit,
+			VerifyQueued: snap.VerifyQueued,
+			WaitingSlot:  snap.WaitingSlot,
+			WaitingModel: snap.WaitingModel,
+		}
+	}
+
 	writeJSON(w, httpCode, HealthResponse{
 		OK:           overallOK,
 		Status:       statusText,
@@ -479,6 +514,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		SQLite:       sqlHealth,
 		Plugins:      pluginHealth,
 		SandboxImage: s.currentSandboxImageStatus(ctx),
+		Capacity:     capSummary,
 	})
 }
 
