@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -37,7 +38,17 @@ type stampTemplateData struct {
 	CoreMemoryLimit string
 }
 
+type renderedStampFile struct {
+	rel      string
+	destPath string
+	content  []byte
+}
+
 func runStamp(args []string, stdout, stderr io.Writer) error {
+	return runStampWithIO(args, os.Stdin, stdout, stderr, nil)
+}
+
+func runStampWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, prober HarnessProber) error {
 	fsFlags := flag.NewFlagSet("stamp", flag.ContinueOnError)
 	fsFlags.SetOutput(stderr)
 
@@ -55,9 +66,16 @@ func runStamp(args []string, stdout, stderr io.Writer) error {
 	dashboardPortFlag := fsFlags.Int("dashboard-port", 0, "explicit host port for dashboard (0 = auto-assign free port from 8081)")
 	allowPortConflict := fsFlags.Bool("allow-port-conflict", false, "keep explicit ports even when another factory already uses them")
 	force := fsFlags.Bool("force", false, "overwrite existing files in --out")
+	var interactive bool
+	fsFlags.BoolVar(&interactive, "interactive", false, "run interactive crew setup wizard to configure harness and models per role")
+	fsFlags.BoolVar(&interactive, "i", false, "shorthand for --interactive")
+	nonInteractive := fsFlags.Bool("non-interactive", false, "disable interactive prompts (default)")
 
 	if err := fsFlags.Parse(args); err != nil {
 		return err
+	}
+	if interactive && *nonInteractive {
+		return errors.New("cannot specify both --interactive and --non-interactive")
 	}
 
 	selectedTemplate := strings.TrimSpace(*tmplName)
@@ -117,10 +135,6 @@ func runStamp(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	if err := os.MkdirAll(targetDir, 0o755); err != nil {
-		return fmt.Errorf("create output directory %s: %w", targetDir, err)
-	}
-
 	data := stampTemplateData{
 		ProjectName:    strings.TrimSpace(*projectName),
 		Repo:           strings.TrimSpace(*repo),
@@ -130,7 +144,8 @@ func runStamp(args []string, stdout, stderr io.Writer) error {
 		CorePort:       corePort,
 	}
 
-	var written []string
+	var files []renderedStampFile
+	factoryYAMLIdx := -1
 	err = fs.WalkDir(stamps.FS, selectedTemplate, func(srcPath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -160,18 +175,14 @@ func runStamp(args []string, stdout, stderr io.Writer) error {
 		}
 
 		destPath := filepath.Join(targetDir, filepath.FromSlash(rel))
-		if !*force {
-			if _, statErr := os.Stat(destPath); statErr == nil {
-				return fmt.Errorf("refusing to overwrite existing %s (pass --force to overwrite)", destPath)
-			}
+		if rel == "factory.yaml" {
+			factoryYAMLIdx = len(files)
 		}
-		if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
-			return fmt.Errorf("create directory for %s: %w", destPath, err)
-		}
-		if err := os.WriteFile(destPath, rendered.Bytes(), 0o644); err != nil {
-			return fmt.Errorf("write %s: %w", destPath, err)
-		}
-		written = append(written, destPath)
+		files = append(files, renderedStampFile{
+			rel:      rel,
+			destPath: destPath,
+			content:  rendered.Bytes(),
+		})
 		return nil
 	})
 	if err != nil {
@@ -179,12 +190,71 @@ func runStamp(args []string, stdout, stderr io.Writer) error {
 	}
 
 	envPath := filepath.Join(targetDir, ".env")
+	envContent := renderStampDotEnv(data.ProjectName, host, corePort, dashPort)
+
+	var existing []string
 	if !*force {
+		for _, f := range files {
+			if _, statErr := os.Stat(f.destPath); statErr == nil {
+				existing = append(existing, f.destPath)
+			}
+		}
 		if _, statErr := os.Stat(envPath); statErr == nil {
-			return fmt.Errorf("refusing to overwrite existing %s (pass --force to overwrite)", envPath)
+			existing = append(existing, envPath)
 		}
 	}
-	envContent := renderStampDotEnv(data.ProjectName, host, corePort, dashPort)
+
+	var reader *bufio.Reader
+	if interactive {
+		if stdin == nil {
+			stdin = strings.NewReader("")
+		}
+		reader = bufio.NewReader(stdin)
+	}
+
+	if len(existing) > 0 && !*force {
+		if !interactive {
+			return fmt.Errorf("refusing to overwrite existing %s (pass --force to overwrite)", existing[0])
+		}
+		overwrite, err := promptConfirmOverwrite(reader, stdout, targetDir, existing)
+		if err != nil {
+			return fmt.Errorf("read overwrite confirmation: %w", err)
+		}
+		if !overwrite {
+			_, _ = fmt.Fprintln(stdout, "aborted: existing files preserved")
+			return nil
+		}
+	}
+
+	if interactive {
+		if factoryYAMLIdx < 0 {
+			return errors.New("template is missing factory.yaml")
+		}
+		selections, err := runCrewWizard(reader, stdout, stderr, data.OAuthMountPath, files[factoryYAMLIdx].content, prober)
+		if err != nil {
+			return fmt.Errorf("crew setup wizard: %w", err)
+		}
+		updatedYAML, err := applyCrewSelectionsToYAML(files[factoryYAMLIdx].content, selections)
+		if err != nil {
+			return fmt.Errorf("apply crew selections to factory.yaml: %w", err)
+		}
+		files[factoryYAMLIdx].content = updatedYAML
+	}
+
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return fmt.Errorf("create output directory %s: %w", targetDir, err)
+	}
+
+	var written []string
+	for _, f := range files {
+		if err := os.MkdirAll(filepath.Dir(f.destPath), 0o755); err != nil {
+			return fmt.Errorf("create directory for %s: %w", f.destPath, err)
+		}
+		if err := os.WriteFile(f.destPath, f.content, 0o644); err != nil {
+			return fmt.Errorf("write %s: %w", f.destPath, err)
+		}
+		written = append(written, f.destPath)
+	}
 	if err := os.WriteFile(envPath, []byte(envContent), 0o600); err != nil {
 		return fmt.Errorf("write %s: %w", envPath, err)
 	}
