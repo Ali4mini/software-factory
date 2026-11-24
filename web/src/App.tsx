@@ -62,7 +62,7 @@ const NAV_ITEMS: NavItem[] = [
   {
     id: "crew-config",
     label: "Crew & Config",
-    subtitle: "Read-only factory.yaml",
+    subtitle: "Edit factory.yaml",
     icon: Bot,
   },
   {
@@ -231,6 +231,7 @@ export function App() {
         ev.event_type === "queue_paused" ||
         ev.event_type === "queue_resumed" ||
         ev.event_type === "knob_updated" ||
+        ev.event_type === "config_updated" ||
         ev.event_type.startsWith("run_") ||
         ev.event_type.startsWith("step_") ||
         ev.event_type === "human_answered"
@@ -371,7 +372,7 @@ export function App() {
             <span>Per-project isolated console</span>
           </div>
           <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
-            Active config is read-only. Changes flow through git PRs.
+            factory.yaml is live-editable in Crew &amp; Config, except risk_policy (host-only).
           </p>
         </div>
       </aside>
@@ -506,7 +507,9 @@ export function App() {
                 />
               ))}
 
-            {activeSection === "crew-config" && <CrewConfigPage />}
+            {activeSection === "crew-config" && (
+              <CrewConfigPage principal={principal} />
+            )}
 
             {activeSection === "plugins" && <PluginsPage />}
 

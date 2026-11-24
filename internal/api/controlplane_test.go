@@ -629,16 +629,34 @@ func TestControlPlane_ConfigAndPluginsAreStrictlyReadOnly(t *testing.T) {
 		}
 	}
 
-	// 3. All mutating HTTP methods on /api/v1/config and /api/v1/plugins MUST return 405 Method Not Allowed.
-	for _, path := range []string{"/api/v1/config", "/api/v1/plugins"} {
-		for _, method := range []string{http.MethodPut, http.MethodPost, http.MethodPatch, http.MethodDelete} {
-			req := httptest.NewRequest(method, path, bytes.NewBufferString(`{}`))
-			req.Header.Set("Authorization", "Bearer tok-alireza")
-			rec := httptest.NewRecorder()
-			srv.Handler().ServeHTTP(rec, req)
-			if rec.Code != http.StatusMethodNotAllowed {
-				t.Fatalf("%s %s: expected 405 Method Not Allowed, got %d: %s", method, path, rec.Code, rec.Body.String())
-			}
+	// 3. All mutating HTTP methods on /api/v1/plugins MUST return 405 Method Not Allowed.
+	for _, method := range []string{http.MethodPut, http.MethodPost, http.MethodPatch, http.MethodDelete} {
+		req := httptest.NewRequest(method, "/api/v1/plugins", bytes.NewBufferString(`{}`))
+		req.Header.Set("Authorization", "Bearer tok-alireza")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s /api/v1/plugins: expected 405 Method Not Allowed, got %d: %s", method, rec.Code, rec.Body.String())
+		}
+	}
+	// POST/PATCH/DELETE on /api/v1/config MUST return 405 Method Not Allowed.
+	for _, method := range []string{http.MethodPost, http.MethodPatch, http.MethodDelete} {
+		req := httptest.NewRequest(method, "/api/v1/config", bytes.NewBufferString(`{}`))
+		req.Header.Set("Authorization", "Bearer tok-alireza")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s /api/v1/config: expected 405 Method Not Allowed, got %d: %s", method, rec.Code, rec.Body.String())
+		}
+	}
+	// PUT /api/v1/config without ConfigPath configured MUST refuse writes with 503.
+	{
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/config", bytes.NewBufferString(`{}`))
+		req.Header.Set("Authorization", "Bearer tok-alireza")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("PUT /api/v1/config without ConfigPath: expected 503, got %d: %s", rec.Code, rec.Body.String())
 		}
 	}
 }

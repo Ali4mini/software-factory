@@ -363,23 +363,6 @@ func runServe(args []string, stderr io.Writer) error {
 		return fmt.Errorf("initialize retro scheduler: %w", err)
 	}
 
-	apiSrv := api.NewServer(api.ServerDeps{
-		Config:             cfg,
-		Lockfile:           lockfile,
-		ArtifactsDir:       artifactsDir,
-		Store:              st,
-		Scheduler:          scheduler,
-		Preemption:         preemptMonitor,
-		Plugins:            host,
-		RetroRunner:        retroExec,
-		GitHubPlugin:       "github",
-		OperatorsJSON:      rawOperatorsJSON,
-		DefaultConcurrency: *concurrency,
-		Ports:              api.ResolveRuntimePorts(os.Getenv, *bindAddr),
-		Version:            Version,
-		Logger:             logger,
-	})
-
 	poller := &githubPoller{
 		cfg:          cfg,
 		store:        st,
@@ -391,6 +374,31 @@ func runServe(args []string, stderr io.Writer) error {
 		interval:     resolvePollInterval(cfg),
 		logger:       logger,
 	}
+
+	apiSrv := api.NewServer(api.ServerDeps{
+		Config:             cfg,
+		ConfigPath:         *configPath,
+		Lockfile:           lockfile,
+		ArtifactsDir:       artifactsDir,
+		Store:              st,
+		Scheduler:          scheduler,
+		Preemption:         preemptMonitor,
+		Plugins:            host,
+		RetroRunner:        retroExec,
+		GitHubPlugin:       "github",
+		OperatorsJSON:      rawOperatorsJSON,
+		DefaultConcurrency: *concurrency,
+		Ports:              api.ResolveRuntimePorts(os.Getenv, *bindAddr),
+		OnConfigUpdated: func(updated *config.Config) {
+			engine.SetConfig(updated)
+			sbRunner.SetConfig(updated.Sandbox)
+			preemptMonitor.SetConfig(updated.Preemption)
+			retroExec.SetConfig(updated)
+			poller.SetConfig(updated)
+		},
+		Version: Version,
+		Logger:  logger,
+	})
 
 	httpSrv := &http.Server{
 		Addr:              *bindAddr,
@@ -797,6 +805,7 @@ type githubPollResult struct {
 }
 
 type githubPoller struct {
+	cfgMu        sync.RWMutex
 	cfg          *config.Config
 	store        *store.Store
 	plugins      pollCaller
@@ -806,6 +815,22 @@ type githubPoller struct {
 	botLogin     string
 	interval     time.Duration
 	logger       *slog.Logger
+}
+
+func (p *githubPoller) SetConfig(cfg *config.Config) {
+	if p == nil || cfg == nil {
+		return
+	}
+	p.cfgMu.Lock()
+	p.cfg = cfg
+	p.cfgMu.Unlock()
+}
+
+func (p *githubPoller) currentConfig() *config.Config {
+	p.cfgMu.RLock()
+	cfg := p.cfg
+	p.cfgMu.RUnlock()
+	return cfg
 }
 
 func (p *githubPoller) Run(ctx context.Context) {
@@ -838,7 +863,8 @@ func (p *githubPoller) Run(ctx context.Context) {
 }
 
 func (p *githubPoller) pollOnce(ctx context.Context) error {
-	if p.cfg == nil || p.store == nil || p.plugins == nil {
+	cfg := p.currentConfig()
+	if cfg == nil || p.store == nil || p.plugins == nil {
 		return errors.New("poller dependencies not initialized")
 	}
 	logger := p.logger
@@ -873,9 +899,9 @@ func (p *githubPoller) pollOnce(ctx context.Context) error {
 		ETag:   etag,
 		Cursor: cursor,
 		Config: githubPollConfig{
-			Repo:          p.cfg.Project.Repo,
-			TriggerLabel:  p.cfg.Project.TriggerLabel,
-			WaitingLabel:  p.cfg.Project.WaitingLabel,
+			Repo:          cfg.Project.Repo,
+			TriggerLabel:  cfg.Project.TriggerLabel,
+			WaitingLabel:  cfg.Project.WaitingLabel,
 			WaitingIssues: waitingIssues,
 			BotLogin:      p.botLogin,
 		},
@@ -886,7 +912,7 @@ func (p *githubPoller) pollOnce(ctx context.Context) error {
 		return fmt.Errorf("github source.poll: %w", err)
 	}
 
-	branchPrefix := strings.TrimSpace(p.cfg.Project.BranchPrefix)
+	branchPrefix := strings.TrimSpace(cfg.Project.BranchPrefix)
 	if branchPrefix == "" {
 		branchPrefix = "factory/"
 	}

@@ -1061,3 +1061,140 @@ git:
 		}
 	})
 }
+
+func TestWriteConfig_RoundTripAndModePreservation(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "factory.yaml")
+	if err := os.WriteFile(cfgPath, []byte("placeholder"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := defaultConfig()
+	cfg.APIVersion = "v1"
+	cfg.Project.Name = "demo-app"
+	cfg.Project.Repo = "acme/demo-app"
+	cfg.Verify.Test = "go test ./..."
+	cfg.Verify.Lint = "golangci-lint run"
+	cfg.Crew.Planner.Tiers = []ModelTier{{Model: "claude-sonnet-4-6"}}
+	cfg.Crew.Coder.Tiers = []ModelTier{{Model: "claude-sonnet-4-6"}, {Model: "claude-opus-4-6", Harness: "claude-code"}}
+	cfg.Crew.Reviewer.Tiers = []ModelTier{{Model: "claude-sonnet-4-6"}}
+	cfg.RiskPolicy.Paths = []string{"internal/auth/**"}
+	cfg.Plugins = []PluginDecl{{Name: "github", Source: "builtin://github", Config: map[string]any{"retries": 3}}}
+
+	if err := Write(cfgPath, &cfg); err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+
+	info, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected file mode 0600 preserved, got %o", info.Mode().Perm())
+	}
+
+	reloaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() after Write() error = %v", err)
+	}
+	if reloaded.Project.Name != "demo-app" || reloaded.Crew.Coder.Tiers[1].Model != "claude-opus-4-6" {
+		t.Fatalf("unexpected reloaded config: %+v", reloaded)
+	}
+
+	// Invalid config must be rejected without modifying the file.
+	origBytes, _ := os.ReadFile(cfgPath)
+	bad := reloaded.Clone()
+	bad.Crew.Coder.Harness = "invalid-harness"
+	if err := Write(cfgPath, bad); err == nil {
+		t.Fatal("expected Write() to fail for invalid config")
+	}
+	afterBytes, _ := os.ReadFile(cfgPath)
+	if string(origBytes) != string(afterBytes) {
+		t.Fatal("factory.yaml was modified despite validation error")
+	}
+}
+
+func TestConfigClone_DeepCopy(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.APIVersion = "v1"
+	cfg.RiskPolicy.Paths = []string{"auth/**"}
+	cfg.Crew.Coder.Tiers = []ModelTier{{Model: "m1"}}
+	cfg.Plugins = []PluginDecl{{
+		Name:   "custom",
+		Source: "https://example.com/custom",
+		Config: map[string]any{"nested": map[string]any{"k": "v"}},
+	}}
+
+	cloned := cfg.Clone()
+	cloned.RiskPolicy.Paths[0] = "changed/**"
+	cloned.Crew.Coder.Tiers[0].Model = "m2"
+	cloned.Plugins[0].Config["nested"].(map[string]any)["k"] = "mutated"
+
+	if cfg.RiskPolicy.Paths[0] != "auth/**" {
+		t.Fatal("Clone() aliased RiskPolicy.Paths")
+	}
+	if cfg.Crew.Coder.Tiers[0].Model != "m1" {
+		t.Fatal("Clone() aliased Crew.Coder.Tiers")
+	}
+	if cfg.Plugins[0].Config["nested"].(map[string]any)["k"] != "v" {
+		t.Fatal("Clone() aliased Plugins.Config nested map")
+	}
+}
+
+func TestValidate_CronResourceLimitsAndDuplicatePlugins(t *testing.T) {
+	base := func() Config {
+		cfg := defaultConfig()
+		cfg.APIVersion = "v1"
+		cfg.Project.Name = "demo"
+		cfg.Project.Repo = "acme/demo"
+		cfg.Verify.Test = "go test ./..."
+		cfg.Verify.Lint = "golangci-lint run"
+		cfg.Crew.Planner.Tiers = []ModelTier{{Model: "claude-sonnet-4-6"}}
+		cfg.Crew.Coder.Tiers = []ModelTier{{Model: "claude-sonnet-4-6"}}
+		cfg.Crew.Reviewer.Tiers = []ModelTier{{Model: "claude-sonnet-4-6"}}
+		return cfg
+	}
+
+	valid := base()
+	valid.Sandbox.CPULimit = "2.5"
+	valid.Sandbox.MemoryLimit = "4GiB"
+	valid.Retro.ScanCron = "*/15 2 * * 1-5"
+	valid.Retro.PRCron = "0 3 * * 7"
+	valid.Plugins = []PluginDecl{
+		{Name: "github", Source: "builtin://github"},
+		{Name: "metrics", Source: "https://example.com/metrics"},
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("expected valid config to pass, got: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{"bad cpu_limit text", func(c *Config) { c.Sandbox.CPULimit = "two" }},
+		{"negative cpu_limit", func(c *Config) { c.Sandbox.CPULimit = "-1.5" }},
+		{"zero cpu_limit", func(c *Config) { c.Sandbox.CPULimit = "0" }},
+		{"bad memory_limit unit", func(c *Config) { c.Sandbox.MemoryLimit = "4xb" }},
+		{"negative memory_limit", func(c *Config) { c.Sandbox.MemoryLimit = "-512m" }},
+		{"zero memory_limit", func(c *Config) { c.Sandbox.MemoryLimit = "0g" }},
+		{"bad scan_cron fields", func(c *Config) { c.Retro.ScanCron = "0 2 * *" }},
+		{"out of bounds scan_cron", func(c *Config) { c.Retro.ScanCron = "61 2 * * *" }},
+		{"bad pr_cron step", func(c *Config) { c.Retro.PRCron = "*/0 3 * * 1" }},
+		{"duplicate plugin name", func(c *Config) {
+			c.Plugins = []PluginDecl{
+				{Name: "github", Source: "builtin://github"},
+				{Name: "github", Source: "https://example.com/gh"},
+			}
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base()
+			tc.mutate(&cfg)
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("expected Validate() error for %s, got nil", tc.name)
+			}
+		})
+	}
+}

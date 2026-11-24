@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Ali4mini/software-factory/internal/config"
@@ -193,7 +194,7 @@ type EngineDeps struct {
 // Engine executes runs through the checkpointed state machine:
 // spec -> build -> verify -> review -> release.
 type Engine struct {
-	cfg            *config.Config
+	cfgPtr         atomic.Pointer[config.Config]
 	store          *store.Store
 	sandbox        SandboxRunner
 	plugins        PluginCaller
@@ -230,8 +231,7 @@ func NewEngine(deps EngineDeps) *Engine {
 		repoHTTPS = "https://github.com/" + strings.TrimSpace(deps.Config.Project.Repo) + ".git"
 	}
 
-	return &Engine{
-		cfg:            deps.Config,
+	eng := &Engine{
 		store:          deps.Store,
 		sandbox:        deps.Sandbox,
 		plugins:        deps.Plugins,
@@ -247,6 +247,25 @@ func NewEngine(deps EngineDeps) *Engine {
 		llmProxyBudget: deps.LLMProxyBudget,
 		logger:         logger,
 	}
+	if deps.Config != nil {
+		eng.cfgPtr.Store(deps.Config)
+	}
+	return eng
+}
+
+// SetConfig atomically updates the configuration applied to newly started runs.
+func (e *Engine) SetConfig(cfg *config.Config) {
+	if e == nil || cfg == nil {
+		return
+	}
+	e.cfgPtr.Store(cfg)
+}
+
+func (e *Engine) currentConfig() *config.Config {
+	if e == nil {
+		return nil
+	}
+	return e.cfgPtr.Load()
 }
 
 type agentRuntimeOptions struct {
@@ -371,7 +390,8 @@ func (e *Engine) ResumeWaitingHuman(ctx context.Context, runID, answer, actorID 
 // spec -> build -> verify -> review -> release, guaranteeing sandbox cleanup on
 // every terminal, paused, preempted, or cancelled exit path.
 func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
-	if e.cfg == nil || e.store == nil || e.sandbox == nil || e.plugins == nil {
+	cfg := e.currentConfig()
+	if cfg == nil || e.store == nil || e.sandbox == nil || e.plugins == nil {
 		return errors.New("statemachine: engine dependencies (Config, Store, Sandbox, Plugins) are required")
 	}
 
@@ -448,7 +468,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 	}
 
 	if strings.TrimSpace(run.Branch) == "" {
-		run.Branch = fmt.Sprintf("%sissue-%d", e.cfg.Project.BranchPrefix, run.IssueNumber)
+		run.Branch = fmt.Sprintf("%sissue-%d", cfg.Project.BranchPrefix, run.IssueNumber)
 	}
 	run.AttemptCount++
 	run.Status = "running"
@@ -464,7 +484,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		ctx,
 		run.ID,
 		e.repoHTTPS,
-		e.cfg.Project.DefaultBranch,
+		cfg.Project.DefaultBranch,
 		run.Branch,
 		e.githubToken,
 	)
@@ -528,8 +548,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			return err
 		}
 
-		plannerPlugin := resolvePluginName(e.cfg.Crew.Planner.Plugin, "planner")
-		plannerHarness, plannerModel, plannerEffort := resolveRoleTier(e.cfg.Crew.Planner, 0)
+		plannerPlugin := resolvePluginName(cfg.Crew.Planner.Plugin, "planner")
+		plannerHarness, plannerModel, plannerEffort := resolveRoleTier(cfg.Crew.Planner, 0)
 		specStep := store.Step{
 			ID:        newID("step"),
 			RunID:     run.ID,
@@ -559,7 +579,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			Harness:      plannerHarness,
 			Model:        plannerModel,
 			Round:        1,
-		}, plannerEffort, harnessArgsForSelection(e.cfg.Crew.Planner, plannerHarness), agentRT)
+		}, plannerEffort, harnessArgsForSelection(cfg.Crew.Planner, plannerHarness), agentRT)
 		if err != nil {
 			if ctx.Err() != nil {
 				return e.handleInterrupted(ctx, run, activeStep, cleanup)
@@ -583,7 +603,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			if err := e.postComment(ctx, run.IssueNumber, commentBody); err != nil {
 				e.logger.Warn("failed to post waiting_human questions comment", "run_id", run.ID, "error", err)
 			}
-			if waitLabel := strings.TrimSpace(e.cfg.Project.WaitingLabel); waitLabel != "" {
+			if waitLabel := strings.TrimSpace(cfg.Project.WaitingLabel); waitLabel != "" {
 				if err := e.addLabels(ctx, run.IssueNumber, []string{waitLabel}); err != nil {
 					e.logger.Warn("failed to add waiting label", "run_id", run.ID, "error", err)
 				}
@@ -623,10 +643,10 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			createdNums := make([]int, 0, len(planRes.ChildIssues))
 			createdURLs := make([]string, 0, len(planRes.ChildIssues))
 			for _, ci := range planRes.ChildIssues {
-				labels := ensureLabel(ci.Labels, e.cfg.Project.TriggerLabel)
+				labels := ensureLabel(ci.Labels, cfg.Project.TriggerLabel)
 				var created CreateIssueResult
 				if err := e.plugins.Call(ctx, e.githubPlugin, pluginhost.MethodSourceCreateIssue, CreateIssueParams{
-					Repo:        e.cfg.Project.Repo,
+					Repo:        cfg.Project.Repo,
 					Title:       ci.Title,
 					Body:        ci.Body,
 					Labels:      labels,
@@ -756,17 +776,17 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			"skipped_step": "review",
 		})
 	} else {
-		tiers := e.cfg.Crew.Coder.Tiers
+		tiers := cfg.Crew.Coder.Tiers
 		if len(tiers) == 0 {
 			return e.failRun(ctx, run, nil, cleanupOnce, "no coder model tiers configured")
 		}
-		maxRounds := e.cfg.Crew.MaxRoundsPerTier
+		maxRounds := cfg.Crew.MaxRoundsPerTier
 		if maxRounds < 1 {
 			maxRounds = 1
 		}
 
-		coderPlugin := resolvePluginName(e.cfg.Crew.Coder.Plugin, "coder")
-		reviewerPlugin := resolvePluginName(e.cfg.Crew.Reviewer.Plugin, "reviewer")
+		coderPlugin := resolvePluginName(cfg.Crew.Coder.Plugin, "coder")
+		reviewerPlugin := resolvePluginName(cfg.Crew.Reviewer.Plugin, "reviewer")
 
 		startTier := run.CurrentTier
 		if startTier < 0 {
@@ -776,8 +796,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		priorFailure := ""
 		var lastRawRef rawOutputRef
 		for tierIndex := startTier; tierIndex < len(tiers); tierIndex++ {
-			coderHarness, coderModel, coderEffort := resolveRoleTier(e.cfg.Crew.Coder, tierIndex)
-			revHarness, revModel, revEffort := resolveRoleTier(e.cfg.Crew.Reviewer, tierIndex)
+			coderHarness, coderModel, coderEffort := resolveRoleTier(cfg.Crew.Coder, tierIndex)
+			revHarness, revModel, revEffort := resolveRoleTier(cfg.Crew.Reviewer, tierIndex)
 
 			if tierIndex != run.CurrentTier {
 				run.CurrentTier = tierIndex
@@ -862,7 +882,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						Harness:      coderHarness,
 						Model:        coderModel,
 						Round:        round,
-					}, coderEffort, harnessArgsForSelection(e.cfg.Crew.Coder, coderHarness), agentRT)
+					}, coderEffort, harnessArgsForSelection(cfg.Crew.Coder, coderHarness), agentRT)
 					if err != nil {
 						if ctx.Err() != nil {
 							return e.handleInterrupted(ctx, run, activeStep, cleanup)
@@ -989,7 +1009,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						return err
 					}
 
-					verifyReport, verifyErr := e.sandbox.RunVerify(ctx, run.ID, workspaceDir, e.cfg.Verify)
+					verifyReport, verifyErr := e.sandbox.RunVerify(ctx, run.ID, workspaceDir, cfg.Verify)
 					if ctx.Err() != nil {
 						return e.handleInterrupted(ctx, run, activeStep, cleanup)
 					}
@@ -1066,7 +1086,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 				if ctx.Err() != nil {
 					return e.handleInterrupted(ctx, run, activeStep, cleanup)
 				}
-				changedFiles, linesChanged, diffPatch, err = e.sandbox.DiffStats(ctx, workspaceDir, e.cfg.Project.DefaultBranch)
+				changedFiles, linesChanged, diffPatch, err = e.sandbox.DiffStats(ctx, workspaceDir, cfg.Project.DefaultBranch)
 				if err != nil {
 					if ctx.Err() != nil {
 						return e.handleInterrupted(ctx, run, activeStep, cleanup)
@@ -1117,7 +1137,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 					Harness:       revHarness,
 					Model:         revModel,
 					Round:         round,
-				}, revEffort, harnessArgsForSelection(e.cfg.Crew.Reviewer, revHarness), agentRT)
+				}, revEffort, harnessArgsForSelection(cfg.Crew.Reviewer, revHarness), agentRT)
 				if err != nil {
 					if ctx.Err() != nil {
 						return e.handleInterrupted(ctx, run, activeStep, cleanup)
@@ -1256,7 +1276,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 	}
 
 	if len(changedFiles) == 0 && diffPatch == "" {
-		changedFiles, linesChanged, diffPatch, err = e.sandbox.DiffStats(ctx, workspaceDir, e.cfg.Project.DefaultBranch)
+		changedFiles, linesChanged, diffPatch, err = e.sandbox.DiffStats(ctx, workspaceDir, cfg.Project.DefaultBranch)
 		if err != nil {
 			if ctx.Err() != nil {
 				return e.handleInterrupted(ctx, run, activeStep, cleanup)
@@ -1268,7 +1288,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 	agentRiskFlag := plannerRiskFlag || coderRiskFlag || reviewerRiskFlag
 	agentRiskReason := combineReasons(plannerRiskReason, coderRiskReason, reviewerRiskReason)
 
-	riskResult := risk.Evaluate(e.cfg.RiskPolicy, risk.EvalInput{
+	riskResult := risk.Evaluate(cfg.RiskPolicy, risk.EvalInput{
 		ChangedFiles:    changedFiles,
 		IssueLabels:     rctx.issueLabels,
 		LinesChanged:    linesChanged,
@@ -1276,7 +1296,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		AgentRiskReason: agentRiskReason,
 	})
 
-	releasePlugin := resolvePluginName(e.cfg.Crew.Release.Plugin, "release")
+	releasePlugin := resolvePluginName(cfg.Crew.Release.Plugin, "release")
 	releaseStep := store.Step{
 		ID:        newID("step"),
 		RunID:     run.ID,
@@ -1308,9 +1328,9 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		LinesChanged:    linesChanged,
 		AgentRiskFlag:   agentRiskFlag,
 		AgentRiskReason: agentRiskReason,
-		RiskPolicy:      &e.cfg.RiskPolicy,
-		AutoMerge:       e.cfg.Crew.Release.AutoMerge,
-		MergeMethod:     e.cfg.Crew.Release.MergeMethod,
+		RiskPolicy:      &cfg.RiskPolicy,
+		AutoMerge:       cfg.Crew.Release.AutoMerge,
+		MergeMethod:     cfg.Crew.Release.MergeMethod,
 	}, &releaseRes); err != nil {
 		if ctx.Err() != nil {
 			return e.handleInterrupted(ctx, run, activeStep, cleanup)
@@ -1349,7 +1369,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 	if releaseRes.RiskFlag {
 		agentRiskFlag = true
 		agentRiskReason = combineReasons(agentRiskReason, releaseRes.RiskReason)
-		riskResult = risk.Evaluate(e.cfg.RiskPolicy, risk.EvalInput{
+		riskResult = risk.Evaluate(cfg.RiskPolicy, risk.EvalInput{
 			ChangedFiles:    changedFiles,
 			IssueLabels:     rctx.issueLabels,
 			LinesChanged:    linesChanged,
@@ -1399,11 +1419,11 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 
 	var prRes OpenPRResult
 	if err := e.plugins.Call(ctx, e.githubPlugin, MethodGitHubOpenPR, OpenPRParams{
-		Repo:  e.cfg.Project.Repo,
+		Repo:  cfg.Project.Repo,
 		Title: prTitle,
 		Body:  prBody,
 		Head:  run.Branch,
-		Base:  e.cfg.Project.DefaultBranch,
+		Base:  cfg.Project.DefaultBranch,
 		Draft: false,
 	}, &prRes); err != nil {
 		if ctx.Err() != nil {
@@ -1432,12 +1452,12 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 	})
 
 	finishedAt := time.Now().UTC()
-	if riskResult.Level == "low" && e.cfg.Crew.Release.AutoMerge {
+	if riskResult.Level == "low" && cfg.Crew.Release.AutoMerge {
 		var mergeRes MergePRResult
 		if err := e.plugins.Call(ctx, e.githubPlugin, MethodGitHubMergePR, MergePRParams{
-			Repo:        e.cfg.Project.Repo,
+			Repo:        cfg.Project.Repo,
 			PRNumber:    prRes.PRNumber,
-			MergeMethod: e.cfg.Crew.Release.MergeMethod,
+			MergeMethod: cfg.Crew.Release.MergeMethod,
 			CommitTitle: prTitle,
 		}, &mergeRes); err != nil {
 			if ctx.Err() != nil {
@@ -1449,7 +1469,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			run.Status = "merged"
 			run.FinishedAt = &finishedAt
 		} else {
-			if riskyLabel := strings.TrimSpace(e.cfg.Project.RiskyLabel); riskyLabel != "" {
+			if riskyLabel := strings.TrimSpace(cfg.Project.RiskyLabel); riskyLabel != "" {
 				if err := e.addLabels(ctx, prRes.PRNumber, []string{riskyLabel}); err != nil {
 					e.logger.Warn("failed to add risky label after unmerged PR", "run_id", run.ID, "pr_number", prRes.PRNumber, "error", err)
 				}
@@ -1466,12 +1486,12 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			run.FinishedAt = &finishedAt
 		}
 	} else {
-		if riskyLabel := strings.TrimSpace(e.cfg.Project.RiskyLabel); riskyLabel != "" {
+		if riskyLabel := strings.TrimSpace(cfg.Project.RiskyLabel); riskyLabel != "" {
 			if err := e.addLabels(ctx, prRes.PRNumber, []string{riskyLabel}); err != nil {
 				e.logger.Warn("failed to add risky label to PR", "run_id", run.ID, "pr_number", prRes.PRNumber, "error", err)
 			}
 		}
-		commentBody := formatRiskHoldComment(riskResult, e.cfg.Crew.Release.AutoMerge)
+		commentBody := formatRiskHoldComment(riskResult, cfg.Crew.Release.AutoMerge)
 		if err := e.postComment(ctx, prRes.PRNumber, commentBody); err != nil {
 			e.logger.Warn("failed to post risk hold comment", "run_id", run.ID, "pr_number", prRes.PRNumber, "error", err)
 		}
@@ -1550,7 +1570,8 @@ func (e *Engine) runAgentStep(
 		return pluginhost.AgentRunResult{}, rawOutputRef{}, fmt.Errorf("resolve harness %q: %w", params.Harness, err)
 	}
 
-	containerWorkDir := strings.TrimSpace(e.cfg.Sandbox.WorkDir)
+	cfg := e.currentConfig()
+	containerWorkDir := strings.TrimSpace(cfg.Sandbox.WorkDir)
 	if containerWorkDir == "" {
 		containerWorkDir = "/workspace"
 	}
@@ -1602,7 +1623,7 @@ func (e *Engine) runAgentStep(
 
 	execRes, err := e.sandbox.RunInSandbox(ctx, sandbox.ExecRequest{
 		RunID:            run.ID,
-		Project:          e.cfg.Project.Name,
+		Project:          cfg.Project.Name,
 		WorkspaceDir:     workspaceDir,
 		Command:          cmd,
 		WorkDir:          containerWorkDir,
@@ -2004,9 +2025,10 @@ func (e *Engine) postComment(ctx context.Context, issueOrPR int, body string) er
 	if issueOrPR <= 0 || strings.TrimSpace(body) == "" {
 		return nil
 	}
+	cfg := e.currentConfig()
 	var res PostCommentResult
 	return e.plugins.Call(ctx, e.githubPlugin, pluginhost.MethodSinkPostComment, PostCommentParams{
-		Repo:      e.cfg.Project.Repo,
+		Repo:      cfg.Project.Repo,
 		IssueOrPR: issueOrPR,
 		Body:      body,
 	}, &res)
@@ -2016,9 +2038,10 @@ func (e *Engine) addLabels(ctx context.Context, issueOrPR int, labels []string) 
 	if issueOrPR <= 0 || len(labels) == 0 {
 		return nil
 	}
+	cfg := e.currentConfig()
 	var res AddLabelResult
 	return e.plugins.Call(ctx, e.githubPlugin, MethodGitHubAddLabel, AddLabelParams{
-		Repo:      e.cfg.Project.Repo,
+		Repo:      cfg.Project.Repo,
 		IssueOrPR: issueOrPR,
 		Labels:    labels,
 	}, &res)

@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -110,7 +112,7 @@ type RoleConfig struct {
 	Harness     string      `yaml:"harness,omitempty" json:"harness,omitempty"`
 	HarnessArgs []string    `yaml:"harness_args,omitempty" json:"harness_args,omitempty"`
 	Tiers       []ModelTier `yaml:"tiers,omitempty" json:"tiers,omitempty"`
-	AutoMerge   bool        `yaml:"auto_merge,omitempty" json:"auto_merge,omitempty"`
+	AutoMerge   bool        `yaml:"auto_merge" json:"auto_merge,omitempty"`
 	MergeMethod string      `yaml:"merge_method,omitempty" json:"merge_method,omitempty"`
 }
 
@@ -284,6 +286,128 @@ func Load(path string) (*Config, error) {
 	return &cfg, nil
 }
 
+// Clone returns a deep copy of Config so callers can safely inspect or mutate
+// a candidate configuration without aliasing slices or maps.
+func (c *Config) Clone() *Config {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.Verify.Custom = slices.Clone(c.Verify.Custom)
+	cp.Crew.Planner.Tiers = slices.Clone(c.Crew.Planner.Tiers)
+	cp.Crew.Coder.Tiers = slices.Clone(c.Crew.Coder.Tiers)
+	cp.Crew.Reviewer.Tiers = slices.Clone(c.Crew.Reviewer.Tiers)
+	cp.Crew.Release.Tiers = slices.Clone(c.Crew.Release.Tiers)
+	cp.RiskPolicy.Paths = slices.Clone(c.RiskPolicy.Paths)
+	cp.RiskPolicy.Labels = slices.Clone(c.RiskPolicy.Labels)
+	cp.Preemption.CIProcessPatterns = slices.Clone(c.Preemption.CIProcessPatterns)
+	cp.Preemption.CILockFiles = slices.Clone(c.Preemption.CILockFiles)
+	if c.Plugins != nil {
+		cp.Plugins = make([]PluginDecl, len(c.Plugins))
+		for i, pl := range c.Plugins {
+			plCopy := pl
+			plCopy.Config = cloneAnyMap(pl.Config)
+			cp.Plugins[i] = plCopy
+		}
+	}
+	return &cp
+}
+
+func cloneAnyMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = cloneAnyValue(v)
+	}
+	return out
+}
+
+func cloneAnyValue(v any) any {
+	switch typed := v.(type) {
+	case map[string]any:
+		return cloneAnyMap(typed)
+	case []any:
+		out := make([]any, len(typed))
+		for i, elem := range typed {
+			out[i] = cloneAnyValue(elem)
+		}
+		return out
+	case []string:
+		return slices.Clone(typed)
+	default:
+		return typed
+	}
+}
+
+// Write validates and writes a v1 factory.yaml file atomically, preserving
+// existing file permissions when the target already exists.
+func Write(path string, cfg *Config) error {
+	if cfg == nil {
+		return errors.New("config must not be nil")
+	}
+	cleanPath := strings.TrimSpace(path)
+	if cleanPath == "" {
+		return errors.New("config path is required")
+	}
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("validate config %s: %w", cleanPath, err)
+	}
+
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(cfg); err != nil {
+		return fmt.Errorf("encode config %s: %w", cleanPath, err)
+	}
+	if err := enc.Close(); err != nil {
+		return fmt.Errorf("close config encoder %s: %w", cleanPath, err)
+	}
+
+	mode := os.FileMode(0o644)
+	if info, err := os.Stat(cleanPath); err == nil {
+		mode = info.Mode().Perm()
+	}
+
+	dir := filepath.Dir(cleanPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create config directory %s: %w", dir, err)
+	}
+
+	tmpFile, err := os.CreateTemp(dir, ".factory.yaml.*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp config in %s: %w", dir, err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}
+
+	if _, err := tmpFile.Write(buf.Bytes()); err != nil {
+		cleanup()
+		return fmt.Errorf("write temp config %s: %w", tmpPath, err)
+	}
+	if err := tmpFile.Chmod(mode); err != nil {
+		cleanup()
+		return fmt.Errorf("chmod temp config %s: %w", tmpPath, err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("sync temp config %s: %w", tmpPath, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("close temp config %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, cleanPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("rename temp config to %s: %w", cleanPath, err)
+	}
+	return nil
+}
+
 // Validate checks all required fields, durations, bounds, and enums in Config.
 func (c *Config) Validate() error {
 	if c.APIVersion != "v1" {
@@ -308,6 +432,12 @@ func (c *Config) Validate() error {
 	}
 	if strings.TrimSpace(c.Sandbox.WorkDir) == "" {
 		return errors.New("sandbox.work_dir is required")
+	}
+	if err := validateCPULimit(c.Sandbox.CPULimit); err != nil {
+		return fmt.Errorf("sandbox.cpu_limit: %w", err)
+	}
+	if err := validateMemoryLimit(c.Sandbox.MemoryLimit); err != nil {
+		return fmt.Errorf("sandbox.memory_limit: %w", err)
 	}
 	if c.Sandbox.IOWeight < 10 || c.Sandbox.IOWeight > 1000 {
 		return fmt.Errorf("sandbox.io_weight must be between 10 and 1000, got %d", c.Sandbox.IOWeight)
@@ -409,6 +539,16 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("retro.min_occurrences must be >= 1, got %d", c.Retro.MinOccurrences)
 		}
 	}
+	if raw := strings.TrimSpace(c.Retro.ScanCron); raw != "" {
+		if err := validateCronExpr(raw); err != nil {
+			return fmt.Errorf("retro.scan_cron: %w", err)
+		}
+	}
+	if raw := strings.TrimSpace(c.Retro.PRCron); raw != "" {
+		if err := validateCronExpr(raw); err != nil {
+			return fmt.Errorf("retro.pr_cron: %w", err)
+		}
+	}
 
 	if c.Preemption.Enabled {
 		if c.Preemption.PollInterval <= 0 {
@@ -422,10 +562,16 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	seenPlugins := make(map[string]struct{}, len(c.Plugins))
 	for i, p := range c.Plugins {
-		if strings.TrimSpace(p.Name) == "" {
+		name := strings.TrimSpace(p.Name)
+		if name == "" {
 			return fmt.Errorf("plugins[%d].name is required", i)
 		}
+		if _, dup := seenPlugins[name]; dup {
+			return fmt.Errorf("plugins[%d].name %q is duplicated", i, name)
+		}
+		seenPlugins[name] = struct{}{}
 		if strings.TrimSpace(p.Source) == "" {
 			return fmt.Errorf("plugins[%d].source is required", i)
 		}
@@ -696,4 +842,116 @@ func isValidEnvVarName(name string) bool {
 		}
 	}
 	return true
+}
+
+func validateCPULimit(raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return fmt.Errorf("invalid cpu_limit %q (expected positive number)", raw)
+	}
+	return nil
+}
+
+func validateMemoryLimit(raw string) error {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return nil
+	}
+	suffixes := []string{
+		"tib", "gib", "mib", "kib",
+		"tb", "gb", "mb", "kb",
+		"ti", "gi", "mi", "ki",
+		"t", "g", "m", "k", "b",
+	}
+	numPart := s
+	for _, suf := range suffixes {
+		if strings.HasSuffix(s, suf) {
+			numPart = strings.TrimSpace(strings.TrimSuffix(s, suf))
+			break
+		}
+	}
+	v, err := strconv.ParseFloat(numPart, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return fmt.Errorf("invalid memory_limit %q (expected size like 512m or 4g)", raw)
+	}
+	return nil
+}
+
+func validateCronExpr(expr string) error {
+	fields := strings.Fields(strings.TrimSpace(expr))
+	if len(fields) != 5 {
+		return fmt.Errorf("cron expression %q must have exactly 5 fields, got %d", expr, len(fields))
+	}
+	bounds := [5]struct {
+		name string
+		min  int
+		max  int
+	}{
+		{"minute", 0, 59},
+		{"hour", 0, 23},
+		{"day-of-month", 1, 31},
+		{"month", 1, 12},
+		{"day-of-week", 0, 7},
+	}
+	for i, b := range bounds {
+		if err := validateCronField(fields[i], b.min, b.max); err != nil {
+			return fmt.Errorf("cron %s field %q: %w", b.name, fields[i], err)
+		}
+	}
+	return nil
+}
+
+func validateCronField(field string, minVal, maxVal int) error {
+	if field == "" {
+		return errors.New("empty field")
+	}
+	for _, part := range strings.Split(field, ",") {
+		if part == "" {
+			return fmt.Errorf("empty list element in %q", field)
+		}
+		base := part
+		if slashIdx := strings.IndexByte(part, '/'); slashIdx >= 0 {
+			base = part[:slashIdx]
+			stepStr := part[slashIdx+1:]
+			if base == "" || stepStr == "" || strings.ContainsRune(stepStr, '/') {
+				return fmt.Errorf("malformed step expression %q", part)
+			}
+			parsedStep, err := strconv.Atoi(stepStr)
+			if err != nil || parsedStep <= 0 {
+				return fmt.Errorf("invalid step %q in %q", stepStr, part)
+			}
+		}
+		switch {
+		case base == "*":
+		case strings.ContainsRune(base, '-'):
+			dashParts := strings.Split(base, "-")
+			if len(dashParts) != 2 || dashParts[0] == "" || dashParts[1] == "" {
+				return fmt.Errorf("malformed range %q", base)
+			}
+			a, err := strconv.Atoi(dashParts[0])
+			if err != nil {
+				return fmt.Errorf("invalid range start %q", dashParts[0])
+			}
+			b, err := strconv.Atoi(dashParts[1])
+			if err != nil {
+				return fmt.Errorf("invalid range end %q", dashParts[1])
+			}
+			if a < minVal || b > maxVal || a > b {
+				return fmt.Errorf("range %d-%d out of bounds [%d,%d]", a, b, minVal, maxVal)
+			}
+		default:
+			v, err := strconv.Atoi(base)
+			if err != nil {
+				return fmt.Errorf("invalid value %q", base)
+			}
+			if v < minVal || v > maxVal {
+				return fmt.Errorf("value %d out of bounds [%d,%d]", v, minVal, maxVal)
+			}
+		}
+	}
+	return nil
 }

@@ -77,8 +77,8 @@ func (s *Server) resolveRetroConfig() config.RetroConfig {
 	if s.retroConfig != nil {
 		return *s.retroConfig
 	}
-	if s.cfg != nil {
-		return s.cfg.Retro
+	if cfg := s.currentConfig(); cfg != nil {
+		return cfg.Retro
 	}
 	return config.RetroConfig{}
 }

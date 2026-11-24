@@ -78,9 +78,23 @@ func (m *Monitor) WithHealthyStreak(n int) *Monitor {
 	return m
 }
 
+// SetConfig updates the preemption thresholds and CI detection patterns applied on subsequent polls.
+func (m *Monitor) SetConfig(cfg config.PreemptionConfig) {
+	m.mu.Lock()
+	m.cfg = cfg
+	m.mu.Unlock()
+}
+
+func (m *Monitor) currentConfig() config.PreemptionConfig {
+	m.mu.Lock()
+	cfg := m.cfg
+	m.mu.Unlock()
+	return cfg
+}
+
 // Status returns the most recent atomic CapacityStatus snapshot.
 func (m *Monitor) Status() CapacityStatus {
-	if !m.cfg.Enabled {
+	if !m.currentConfig().Enabled {
 		st := *m.status.Load()
 		st.Admitting = true
 		st.Preempted = false
@@ -93,7 +107,7 @@ func (m *Monitor) Status() CapacityStatus {
 // ShouldAdmit reports whether the host currently permits admitting new runs,
 // returning a human-readable reason when admission is blocked.
 func (m *Monitor) ShouldAdmit() (bool, string) {
-	if !m.cfg.Enabled {
+	if !m.currentConfig().Enabled {
 		return true, ""
 	}
 	st := m.status.Load()
@@ -106,7 +120,7 @@ func (m *Monitor) Watch(ctx context.Context, onPreempt func(reason string)) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if !m.cfg.Enabled {
+	if !m.currentConfig().Enabled {
 		st := CapacityStatus{
 			Admitting: true,
 			CheckedAt: time.Now().UTC(),
@@ -135,8 +149,17 @@ func (m *Monitor) Watch(ctx context.Context, onPreempt func(reason string)) {
 }
 
 func (m *Monitor) poll(onPreempt func(reason string)) {
-	lockFile, lockActive := m.probe.AnyLockFileExists(m.cfg.CILockFiles)
-	ciProc, ciActive := m.probe.ActiveCIProcess(m.cfg.CIProcessPatterns)
+	cfg := m.currentConfig()
+	if !cfg.Enabled {
+		st := CapacityStatus{
+			Admitting: true,
+			CheckedAt: time.Now().UTC(),
+		}
+		m.status.Store(&st)
+		return
+	}
+	lockFile, lockActive := m.probe.AnyLockFileExists(cfg.CILockFiles)
+	ciProc, ciActive := m.probe.ActiveCIProcess(cfg.CIProcessPatterns)
 	loadRatio, loadErr := m.probe.LoadAvgRatio()
 	freeMemMB, memErr := m.probe.FreeMemMB()
 
@@ -147,18 +170,18 @@ func (m *Monitor) poll(onPreempt func(reason string)) {
 	if ciActive {
 		reasons = append(reasons, fmt.Sprintf("ci process active: %s", ciProc))
 	}
-	if m.cfg.MaxLoadAvgRatio > 0 {
+	if cfg.MaxLoadAvgRatio > 0 {
 		if loadErr != nil {
 			reasons = append(reasons, fmt.Sprintf("loadavg probe error: %v", loadErr))
-		} else if loadRatio > m.cfg.MaxLoadAvgRatio {
-			reasons = append(reasons, fmt.Sprintf("host load ratio %.2f exceeds max %.2f", loadRatio, m.cfg.MaxLoadAvgRatio))
+		} else if loadRatio > cfg.MaxLoadAvgRatio {
+			reasons = append(reasons, fmt.Sprintf("host load ratio %.2f exceeds max %.2f", loadRatio, cfg.MaxLoadAvgRatio))
 		}
 	}
-	if m.cfg.MinFreeMemMB > 0 {
+	if cfg.MinFreeMemMB > 0 {
 		if memErr != nil {
 			reasons = append(reasons, fmt.Sprintf("memory probe error: %v", memErr))
-		} else if freeMemMB < int64(m.cfg.MinFreeMemMB) {
-			reasons = append(reasons, fmt.Sprintf("free memory %d MB below minimum %d MB", freeMemMB, m.cfg.MinFreeMemMB))
+		} else if freeMemMB < int64(cfg.MinFreeMemMB) {
+			reasons = append(reasons, fmt.Sprintf("free memory %d MB below minimum %d MB", freeMemMB, cfg.MinFreeMemMB))
 		}
 	}
 

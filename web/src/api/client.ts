@@ -333,11 +333,16 @@ export interface RuntimePorts {
 
 export interface ConfigResponse {
   read_only: boolean;
+  editable?: boolean;
   config: FactoryConfig | null;
   lock: FactoryLockfile | null;
   ports?: RuntimePorts;
   git_signing?: GitSigningStatus | null;
+  changed_sections?: string[];
+  restart_required?: string[];
 }
+
+export type ConfigUpdatePayload = Partial<Omit<FactoryConfig, "risk_policy">>;
 
 export interface PluginCapability {
   kind: string;
@@ -731,6 +736,13 @@ export class FactoryAPIClient {
     return this.request<ConfigResponse>("/api/v1/config");
   }
 
+  updateConfig(payload: ConfigUpdatePayload): Promise<ConfigResponse> {
+    return this.request<ConfigResponse>("/api/v1/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  }
+
   fetchPlugins(): Promise<PluginsResponse> {
     return this.request<PluginsResponse>("/api/v1/plugins");
   }
@@ -825,6 +837,8 @@ export const fetchKnobs = () => defaultAPIClient.fetchKnobs();
 export const updateKnob = (key: string, value: number) =>
   defaultAPIClient.updateKnob(key, value);
 export const fetchConfig = () => defaultAPIClient.fetchConfig();
+export const updateConfig = (payload: ConfigUpdatePayload) =>
+  defaultAPIClient.updateConfig(payload);
 export const fetchPlugins = () => defaultAPIClient.fetchPlugins();
 export const fetchWidgets = (range?: string) =>
   defaultAPIClient.fetchWidgets(range);
