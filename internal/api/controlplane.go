@@ -19,6 +19,7 @@ import (
 
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
+	"github.com/Ali4mini/software-factory/internal/ports"
 	"github.com/Ali4mini/software-factory/internal/queue"
 	"github.com/Ali4mini/software-factory/internal/statemachine"
 	"github.com/Ali4mini/software-factory/internal/store"
@@ -52,10 +53,10 @@ type WidgetCapabilityFinder interface {
 }
 
 var (
-	_ RunCanceller             = (*queue.Scheduler)(nil)
-	_ QueuePauser              = (*queue.Scheduler)(nil)
-	_ PluginLister             = (*pluginhost.Host)(nil)
-	_ WidgetCapabilityFinder   = (*pluginhost.Host)(nil)
+	_ RunCanceller           = (*queue.Scheduler)(nil)
+	_ QueuePauser            = (*queue.Scheduler)(nil)
+	_ PluginLister           = (*pluginhost.Host)(nil)
+	_ WidgetCapabilityFinder = (*pluginhost.Host)(nil)
 )
 
 // RerunRequest is the optional JSON body accepted by POST /api/v1/runs/{id}/rerun.
@@ -68,11 +69,74 @@ type AnswerRequest struct {
 	Answer string `json:"answer"`
 }
 
+// RuntimePorts describes the non-secret host API and dashboard port configuration
+// of this factory instance so operators running multiple stacks can tell them apart.
+type RuntimePorts struct {
+	BindAddr      string `json:"bind_addr,omitempty"`
+	CorePort      int    `json:"core_port,omitempty"`
+	DashboardAddr string `json:"dashboard_addr,omitempty"`
+	DashboardPort int    `json:"dashboard_port,omitempty"`
+}
+
+// ResolveRuntimePorts derives non-secret host core API and dashboard addresses/ports
+// from environment variables and the server's configured bind address.
+func ResolveRuntimePorts(getenv func(string) string, bindAddr string) *RuntimePorts {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+
+	rawCoreBind := strings.TrimSpace(getenv("FACTORY_HOST_BIND_ADDR"))
+	if rawCoreBind == "" {
+		rawCoreBind = strings.TrimSpace(bindAddr)
+	}
+	if rawCoreBind == "" {
+		rawCoreBind = strings.TrimSpace(getenv("FACTORY_BIND_ADDR"))
+	}
+
+	coreHost := ports.DefaultHost
+	corePort := ports.DefaultCorePort
+	if rawCoreBind != "" {
+		if h, p, err := ports.ParseHostPort(rawCoreBind, ports.DefaultHost, ports.DefaultCorePort); err == nil {
+			coreHost = h
+			corePort = p
+		}
+	}
+	// FACTORY_CORE_PORT is the published host port. It wins over the port embedded
+	// in FACTORY_HOST_BIND_ADDR so an edit to .env moves the address the dashboard
+	// shows together with the Compose publish line, which uses the same variable.
+	// The process inside the container still listens on 8080.
+	if rawCorePort := strings.TrimSpace(getenv("FACTORY_CORE_PORT")); rawCorePort != "" {
+		if p, err := strconv.Atoi(rawCorePort); err == nil && p >= 1 && p <= ports.MaxPort {
+			corePort = p
+		}
+	}
+
+	dashHost := strings.TrimSpace(getenv("FACTORY_VPN_BIND_ADDR"))
+	if dashHost == "" {
+		dashHost = ports.DefaultHost
+	}
+	dashPort := ports.DefaultDashboardPort
+	if rawDashPort := strings.TrimSpace(getenv("FACTORY_DASHBOARD_PORT")); rawDashPort != "" {
+		if h, p, err := ports.ParseHostPort(rawDashPort, dashHost, ports.DefaultDashboardPort); err == nil {
+			dashHost = h
+			dashPort = p
+		}
+	}
+
+	return &RuntimePorts{
+		BindAddr:      ports.FormatHostPort(coreHost, corePort),
+		CorePort:      corePort,
+		DashboardAddr: ports.FormatHostPort(dashHost, dashPort),
+		DashboardPort: dashPort,
+	}
+}
+
 // ConfigResponse is returned by GET /api/v1/config.
 type ConfigResponse struct {
 	ReadOnly bool             `json:"read_only"`
 	Config   *config.Config   `json:"config"`
 	Lock     *config.Lockfile `json:"lock"`
+	Ports    *RuntimePorts    `json:"ports,omitempty"`
 }
 
 // PluginInfoResponse describes a single plugin entry returned by GET /api/v1/plugins.
@@ -516,10 +580,17 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var rp *RuntimePorts
+	if s.ports != nil {
+		cp := *s.ports
+		rp = &cp
+	}
+
 	writeJSON(w, http.StatusOK, ConfigResponse{
 		ReadOnly: true,
 		Config:   sanitizeConfig(s.cfg),
 		Lock:     sanitizeLockfile(s.lockfile),
+		Ports:    rp,
 	})
 }
 

@@ -22,12 +22,12 @@ import (
 )
 
 type fakeControlPlaneScheduler struct {
-	mu          sync.Mutex
-	enqueued    []string
-	paused      bool
-	cancelled   []struct{ runID, actorID string }
-	enqueueErr  error
-	cancelErr   error
+	mu         sync.Mutex
+	enqueued   []string
+	paused     bool
+	cancelled  []struct{ runID, actorID string }
+	enqueueErr error
+	cancelErr  error
 }
 
 func (f *fakeControlPlaneScheduler) Enqueue(_ context.Context, runID string) error {
@@ -997,5 +997,92 @@ func TestControlPlane_WidgetsDiscoveryAndErrorIsolation(t *testing.T) {
 		if m == pluginhost.MethodWidgetQuery {
 			t.Fatalf("non-widget plugin should not receive widget.query")
 		}
+	}
+}
+
+func TestControlPlane_ConfigExposesRuntimePorts(t *testing.T) {
+	resolved := ResolveRuntimePorts(func(key string) string {
+		switch key {
+		case "FACTORY_HOST_BIND_ADDR":
+			return "127.0.0.1:8082"
+		case "FACTORY_CORE_PORT":
+			return "8082"
+		case "FACTORY_VPN_BIND_ADDR":
+			return "10.0.0.5"
+		case "FACTORY_DASHBOARD_PORT":
+			return "8083"
+		default:
+			return ""
+		}
+	}, ":8080")
+
+	if resolved.BindAddr != "127.0.0.1:8082" || resolved.CorePort != 8082 ||
+		resolved.DashboardAddr != "10.0.0.5:8083" || resolved.DashboardPort != 8083 {
+		t.Fatalf("unexpected ResolveRuntimePorts output: %+v", resolved)
+	}
+
+	// FACTORY_CORE_PORT is the published host port. The host IP still comes from
+	// FACTORY_HOST_BIND_ADDR, but a later edit of FACTORY_CORE_PORT moves the port.
+	corePortWins := ResolveRuntimePorts(func(key string) string {
+		switch key {
+		case "FACTORY_HOST_BIND_ADDR":
+			return "127.0.0.1:8084"
+		case "FACTORY_CORE_PORT":
+			return "9090"
+		default:
+			return ""
+		}
+	}, ":8080")
+	if corePortWins.BindAddr != "127.0.0.1:9090" || corePortWins.CorePort != 9090 {
+		t.Fatalf("expected FACTORY_CORE_PORT 9090 on the HOST_BIND host, got %+v", corePortWins)
+	}
+	hostBindOnly := ResolveRuntimePorts(func(key string) string {
+		if key == "FACTORY_HOST_BIND_ADDR" {
+			return "127.0.0.1:8084"
+		}
+		return ""
+	}, ":8080")
+	if hostBindOnly.BindAddr != "127.0.0.1:8084" || hostBindOnly.CorePort != 8084 {
+		t.Fatalf("expected FACTORY_HOST_BIND_ADDR alone to supply 8084, got %+v", hostBindOnly)
+	}
+
+	// When no bind address is provided, FACTORY_CORE_PORT acts as fallback.
+	fallbackCore := ResolveRuntimePorts(func(key string) string {
+		if key == "FACTORY_CORE_PORT" {
+			return "8090"
+		}
+		return ""
+	}, "")
+	if fallbackCore.BindAddr != "127.0.0.1:8090" || fallbackCore.CorePort != 8090 {
+		t.Fatalf("expected FACTORY_CORE_PORT fallback 8090, got %+v", fallbackCore)
+	}
+
+	srv := NewServer(ServerDeps{
+		Config: testControlPlaneConfig(),
+		Ports:  resolved,
+		OperatorsJSON: `{
+			"tok-alireza": {"actor_id": "alireza", "role": "operator"}
+		}`,
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/config", nil)
+	req.Header.Set("Authorization", "Bearer tok-alireza")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/config: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var resp ConfigResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode ConfigResponse: %v", err)
+	}
+	if resp.Ports == nil {
+		t.Fatalf("expected non-nil Ports in ConfigResponse")
+	}
+	if resp.Ports.BindAddr != "127.0.0.1:8082" || resp.Ports.CorePort != 8082 ||
+		resp.Ports.DashboardAddr != "10.0.0.5:8083" || resp.Ports.DashboardPort != 8083 {
+		t.Fatalf("unexpected Ports in ConfigResponse: %+v", resp.Ports)
 	}
 }

@@ -95,6 +95,7 @@ export function CrewConfigPage() {
 
   const cfg = data?.config ?? null;
   const lock = data?.lock ?? null;
+  const ports = data?.ports ?? null;
 
   return (
     <div className="space-y-6">
@@ -110,6 +111,48 @@ export function CrewConfigPage() {
           </span>
         </div>
       </div>
+
+      {ports && (
+        <section className="rounded-xl border border-slate-800/90 bg-slate-900/50 p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-slate-100">
+              Factory Host Ports
+            </h3>
+            <span className="text-xs text-slate-400">
+              Non-secret host bindings for this factory stack
+            </span>
+          </div>
+          <dl className="mt-3 grid gap-3 sm:grid-cols-2 text-xs">
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+              <dt className="text-slate-400">Core API</dt>
+              <dd className="mt-1 flex items-baseline justify-between gap-2 font-mono">
+                <span className="font-semibold text-cyan-300">
+                  {ports.bind_addr || (ports.core_port ? `127.0.0.1:${ports.core_port}` : "—")}
+                </span>
+                {ports.core_port !== undefined && (
+                  <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-200">
+                    port {ports.core_port}
+                  </span>
+                )}
+              </dd>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+              <dt className="text-slate-400">Dashboard</dt>
+              <dd className="mt-1 flex items-baseline justify-between gap-2 font-mono">
+                <span className="font-semibold text-emerald-300">
+                  {ports.dashboard_addr ||
+                    (ports.dashboard_port ? `127.0.0.1:${ports.dashboard_port}` : "—")}
+                </span>
+                {ports.dashboard_port !== undefined && (
+                  <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-200">
+                    port {ports.dashboard_port}
+                  </span>
+                )}
+              </dd>
+            </div>
+          </dl>
+        </section>
+      )}
 
       {cfg ? (
         <>

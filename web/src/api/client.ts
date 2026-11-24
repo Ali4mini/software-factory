@@ -280,10 +280,18 @@ export interface FactoryLockfile {
   plugins: LockedPlugin[];
 }
 
+export interface RuntimePorts {
+  bind_addr?: string;
+  core_port?: number;
+  dashboard_addr?: string;
+  dashboard_port?: number;
+}
+
 export interface ConfigResponse {
   read_only: boolean;
   config: FactoryConfig | null;
   lock: FactoryLockfile | null;
+  ports?: RuntimePorts;
 }
 
 export interface PluginCapability {

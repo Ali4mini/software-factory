@@ -31,6 +31,7 @@ import (
 	"github.com/Ali4mini/software-factory/internal/llmproxy"
 	"github.com/Ali4mini/software-factory/internal/mcpbridge"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
+	"github.com/Ali4mini/software-factory/internal/ports"
 	"github.com/Ali4mini/software-factory/internal/preemption"
 	"github.com/Ali4mini/software-factory/internal/queue"
 	"github.com/Ali4mini/software-factory/internal/retro"
@@ -152,6 +153,13 @@ func runServe(args []string, stderr io.Writer) error {
 		if chk := hermes.CheckAntigravityAuth(cfg.Sandbox.OAuthMountPath); !chk.Passed {
 			logger.Warn("antigravity preflight check failed", "check", chk.Name, "detail", chk.Detail)
 		}
+	}
+
+	preflightCtx, preflightCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	preflightErr := preflightServePort(preflightCtx, servePortProber(), *bindAddr, os.Getenv("FACTORY_HOST_BIND_ADDR"), cfg.Project.Name)
+	preflightCancel()
+	if preflightErr != nil {
+		return preflightErr
 	}
 
 	lockPath := filepath.Join(filepath.Dir(*configPath), "factory.lock")
@@ -351,6 +359,7 @@ func runServe(args []string, stderr io.Writer) error {
 		GitHubPlugin:       "github",
 		OperatorsJSON:      rawOperatorsJSON,
 		DefaultConcurrency: *concurrency,
+		Ports:              api.ResolveRuntimePorts(os.Getenv, *bindAddr),
 		Version:            Version,
 		Logger:             logger,
 	})
@@ -391,6 +400,68 @@ func runServe(args []string, stderr io.Writer) error {
 	}
 
 	return serveLifecycleAll(sigCtx, httpSrv, scheduler.Start, backgroundLoops, logger)
+}
+
+// servePortProber creates the port prober used by `factory serve` startup preflight. Overridable in tests.
+var servePortProber = func() *ports.Prober {
+	return ports.DefaultProber()
+}
+
+func preflightServePort(ctx context.Context, prober *ports.Prober, bindAddr, hostBindAddr, projectName string) error {
+	if prober == nil {
+		prober = ports.DefaultProber()
+	}
+
+	if hostBind := strings.TrimSpace(hostBindAddr); hostBind != "" {
+		host, port, err := ports.ParseHostPort(hostBind, ports.DefaultHost, ports.DefaultCorePort)
+		if err != nil {
+			return fmt.Errorf("invalid FACTORY_HOST_BIND_ADDR %q: %w", hostBind, err)
+		}
+		// In container mode, inspect Docker published ports only; never fall back to
+		// container-namespace net.Listen against a host/VPN IP when Docker is unavailable.
+		res := prober.CheckDockerPortAvailable(ctx, host, port, projectName)
+		if !res.Available {
+			return fmt.Errorf("%w: %s", ports.ErrPortConflict, res.Detail)
+		}
+		// Inside a container, bindAddr is container-local (e.g. :8080); only verify local bindability.
+		if isEphemeralBindAddr(bindAddr) {
+			return nil
+		}
+		localHost, localPort, err := ports.ParseHostPort(bindAddr, ports.DefaultHost, ports.DefaultCorePort)
+		if err != nil {
+			return fmt.Errorf("invalid --bind address %q: %w", bindAddr, err)
+		}
+		localProber := &ports.Prober{ListenCheck: prober.ListenCheck}
+		localRes := localProber.CheckPortAvailable(ctx, localHost, localPort, projectName)
+		if !localRes.Available {
+			return fmt.Errorf("%w: %s", ports.ErrPortConflict, localRes.Detail)
+		}
+		return nil
+	}
+
+	if isEphemeralBindAddr(bindAddr) {
+		return nil
+	}
+	host, port, err := ports.ParseHostPort(bindAddr, ports.DefaultHost, ports.DefaultCorePort)
+	if err != nil {
+		return fmt.Errorf("invalid --bind address %q: %w", bindAddr, err)
+	}
+	res := prober.CheckPortAvailable(ctx, host, port, projectName)
+	if !res.Available {
+		return fmt.Errorf("%w: %s", ports.ErrPortConflict, res.Detail)
+	}
+	return nil
+}
+
+func isEphemeralBindAddr(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if _, portStr, err := net.SplitHostPort(trimmed); err == nil {
+		return strings.TrimSpace(portStr) == "0"
+	}
+	return trimmed == "0"
 }
 
 func registerLockedPlugins(

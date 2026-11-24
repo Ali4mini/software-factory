@@ -141,7 +141,7 @@ func assertComposeCorePortWiring(t *testing.T, path string, raw []byte, wantDefa
 	}
 
 	wantPortExpr := fmt.Sprintf("${FACTORY_CORE_PORT:-%s}", wantDefaultPort)
-	wantPortMapping := fmt.Sprintf("${FACTORY_BIND_ADDR:-127.0.0.1:%s}:8080", wantPortExpr)
+	wantPortMapping := fmt.Sprintf("${FACTORY_VPN_BIND_ADDR:-127.0.0.1}:%s:8080", wantPortExpr)
 	if len(core.Ports) == 0 || core.Ports[0] != wantPortMapping {
 		t.Fatalf("%s core.ports = %v, want [%q]", path, core.Ports, wantPortMapping)
 	}

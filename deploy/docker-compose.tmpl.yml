@@ -18,7 +18,7 @@ services:
     # Host port moves (FACTORY_BIND_ADDR, or FACTORY_CORE_PORT when that is unset).
     # The process inside the container always listens on 8080.
     ports:
-      - "${FACTORY_BIND_ADDR:-127.0.0.1:${FACTORY_CORE_PORT:-{{$corePort}}}}:8080"
+      - "${FACTORY_VPN_BIND_ADDR:-127.0.0.1}:${FACTORY_CORE_PORT:-{{$corePort}}}:8080"
     volumes:
       - ./factory.yaml:/etc/factory/factory.yaml:ro
       - ./state:/data
@@ -31,6 +31,10 @@ services:
       FACTORY_GITHUB_TOKEN: "${FACTORY_GITHUB_TOKEN:?FACTORY_GITHUB_TOKEN is required}"
       FACTORY_OPERATORS_JSON: "${FACTORY_OPERATORS_JSON:-{}}"
       FACTORY_BIND_ADDR: ":8080"
+      FACTORY_HOST_BIND_ADDR: "${FACTORY_VPN_BIND_ADDR:-127.0.0.1}:${FACTORY_CORE_PORT:-8080}"
+      FACTORY_CORE_PORT: "${FACTORY_CORE_PORT:-8080}"
+      FACTORY_VPN_BIND_ADDR: "${FACTORY_VPN_BIND_ADDR:-127.0.0.1}"
+      FACTORY_DASHBOARD_PORT: "${FACTORY_DASHBOARD_PORT:-8081}"
       FACTORY_GITHUB_BOT_LOGIN: "${FACTORY_GITHUB_BOT_LOGIN:-}"
       FACTORY_HOST_STATE_DIR: "${FACTORY_HOST_STATE_DIR:-}"
     deploy:
