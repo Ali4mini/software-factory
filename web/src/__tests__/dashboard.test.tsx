@@ -1,17 +1,25 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import App from "../App";
 import { RunsPage } from "../pages/RunsPage";
 import { RunDetailPage } from "../pages/RunDetailPage";
 import { CrewConfigPage } from "../pages/CrewConfigPage";
 import { PluginsPage } from "../pages/PluginsPage";
 import { RetroPage } from "../pages/RetroPage";
 import { CapacityPage } from "../pages/CapacityPage";
+import { AreaChart } from "../components/AreaChart";
 import { Principal, setOperatorToken } from "../api/client";
 
 const OPERATOR_PRINCIPAL: Principal = {
   actor_type: "human",
   actor_id: "alireza",
   role: "operator",
+};
+
+const ADMIN_PRINCIPAL: Principal = {
+  actor_type: "human",
+  actor_id: "admin-user",
+  role: "admin",
 };
 
 const HERMES_PRINCIPAL: Principal = {
@@ -1295,5 +1303,872 @@ describe("Phase 4 Control-Plane Dashboard Pages", () => {
       const capacityCallsAfter = fetchSpy.mock.calls.filter(([u]) => u === "/api/v1/capacity").length;
       expect(capacityCallsAfter).toBeGreaterThan(capacityCallsBefore);
     });
+  });
+});
+
+describe("Dashboard Redesign (Issue #6)", () => {
+  beforeEach(() => {
+    setOperatorToken("op-alireza-token");
+    window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function buildSampleConfig() {
+    return {
+      api_version: "v1",
+      project: {
+        name: "acme-factory",
+        repo: "acme/software-factory",
+        default_branch: "main",
+        branch_prefix: "factory/",
+        trigger_label: "factory",
+        waiting_label: "waiting-human",
+        risky_label: "risky",
+      },
+      sandbox: {
+        devcontainer_dir: ".devcontainer",
+        cpu_limit: "2.0",
+        memory_limit: "4g",
+        io_weight: 100,
+        work_dir: "/workspace",
+        step_timeout: "15m",
+      },
+      verify: {
+        build: "go build ./...",
+        test: "go test ./...",
+        lint: "golangci-lint run",
+        custom: [],
+      },
+      crew: {
+        max_rounds_per_tier: 2,
+        planner: {
+          plugin: "builtin/planner",
+          harness: "claude-code",
+          tiers: [{ model: "claude-sonnet-4-6" }],
+        },
+        coder: {
+          plugin: "builtin/coder",
+          harness: "codex",
+          tiers: [{ model: "gpt-5.3-codex" }],
+        },
+        reviewer: {
+          plugin: "builtin/reviewer",
+          harness: "claude-code",
+          tiers: [{ model: "claude-sonnet-4-6" }],
+        },
+        release: {
+          plugin: "builtin/release",
+          auto_merge: true,
+          merge_method: "squash",
+        },
+      },
+      risk_policy: {
+        paths: ["internal/auth/**"],
+        labels: ["security"],
+        max_files_changed: 15,
+        max_lines_changed: 500,
+        honor_agent_risk_flag: true,
+      },
+      retro: {
+        enabled: true,
+        plugin: "builtin/retro",
+        harness: "claude-code",
+        model: "claude-sonnet-4-6",
+        scan_cron: "0 2 * * *",
+        pr_cron: "0 3 * * 1",
+        max_prs_per_week: 3,
+        min_occurrences: 2,
+        core_repo: "Ali4mini/software-factory",
+      },
+      preemption: {
+        enabled: true,
+        poll_interval: "10s",
+        max_load_avg_ratio: 0.8,
+        min_free_mem_mb: 1024,
+        ci_process_patterns: [],
+        ci_lock_files: [],
+      },
+      plugins: [{ name: "github", source: "builtin://github" }],
+    };
+  }
+
+  it("renders persistent Needs your attention strip across screens and quick-jumps to waiting_human run", async () => {
+    const waitingRun = {
+      id: "run-attn-42",
+      issue_number: 42,
+      issue_title: "Clarify OAuth callback domain",
+      issue_url: "https://github.com/acme/demo/issues/42",
+      branch: "factory/issue-42",
+      status: "waiting_human",
+      current_step: "spec",
+      current_tier: 0,
+      attempt_count: 1,
+      risk_level: "low",
+      risk_reasons: [],
+      tokens_in: 1200,
+      tokens_out: 450,
+      estimated_cost_usd: 0.42,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    const doneRun = {
+      id: "run-ok-41",
+      issue_number: 41,
+      issue_title: "Add readiness check",
+      issue_url: "https://github.com/acme/demo/issues/41",
+      branch: "factory/issue-41",
+      status: "merged",
+      current_step: "release",
+      current_tier: 0,
+      attempt_count: 1,
+      risk_level: "low",
+      risk_reasons: [],
+      tokens_in: 3000,
+      tokens_out: 800,
+      estimated_cost_usd: 1.15,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      finished_at: new Date().toISOString(),
+    };
+
+    const sampleConfig = buildSampleConfig();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/me") {
+        return Promise.resolve(okJSON(OPERATOR_PRINCIPAL));
+      }
+      if (url === "/api/v1/health") {
+        return Promise.resolve(
+          okJSON({ ok: true, status: "ok", version: "0.5.0", sqlite: { ok: true }, plugins: {} })
+        );
+      }
+      if (url === "/api/v1/capacity") {
+        return Promise.resolve(
+          okJSON({
+            project: "acme-factory",
+            tenant_caps: { cpu_limit: "2.0", memory_limit: "4g", io_weight: 100 },
+            active_runs: 1,
+            active_run_ids: ["run-attn-42"],
+            queue_paused: false,
+            preemption: {
+              admitting: true,
+              preempted: false,
+              load_avg_ratio: 0.3,
+              free_mem_mb: 3200,
+              healthy_streak: 3,
+              checked_at: "2026-11-24T12:00:00Z",
+            },
+          })
+        );
+      }
+      if (url.startsWith("/api/v1/runs/run-attn-42/events")) {
+        return Promise.resolve(
+          okJSON({
+            run_id: "run-attn-42",
+            events: [
+              {
+                id: 1,
+                run_id: "run-attn-42",
+                event_type: "planner_waiting_human",
+                actor_type: "agent",
+                actor_id: "planner",
+                payload_json: '{"question":"Use wildcard callback URL or exact match?"}',
+                created_at: "2026-11-24T12:00:00Z",
+              },
+            ],
+          })
+        );
+      }
+      if (url === "/api/v1/runs/run-attn-42") {
+        return Promise.resolve(
+          okJSON({ run: waitingRun, steps: [], artifacts: [] })
+        );
+      }
+      if (url.startsWith("/api/v1/runs")) {
+        return Promise.resolve(okJSON({ runs: [waitingRun, doneRun] }));
+      }
+      if (url === "/api/v1/config") {
+        return Promise.resolve(
+          okJSON({ read_only: false, editable: true, config: sampleConfig, lock: null })
+        );
+      }
+      if (url === "/api/v1/knobs") {
+        return Promise.resolve(okJSON({ knobs: [] }));
+      }
+      if (url === "/api/v1/plugins") {
+        return Promise.resolve(okJSON({ plugins: [] }));
+      }
+      if (url === "/api/v1/widgets") {
+        return Promise.resolve(okJSON({ widgets: [] }));
+      }
+      if (url.startsWith("/api/v1/events/stream")) {
+        return Promise.resolve(
+          new Response(makeSSEStream([": keepalive\n\n"], true), {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          })
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(<App />);
+
+    // Top-level layout & attention strip visible
+    const strip = await screen.findByTestId("attention-strip");
+    expect(within(strip).getByTestId("attention-strip-count")).toHaveTextContent("1");
+    expect(within(strip).getByText("Needs your attention")).toBeInTheDocument();
+    expect(screen.getByText("acme/software-factory")).toBeInTheDocument();
+    expect(screen.getByTestId("factory-health-indicator")).toHaveTextContent("Factory healthy");
+    expect(screen.getByTestId("weekly-spend-pill")).toHaveTextContent("$1.57");
+
+    // Navigate to Plugins and verify attention strip remains persistent above content
+    fireEvent.click(screen.getByRole("button", { name: /^Plugins$/i }));
+    expect(await screen.findByText(/No plugins registered/i)).toBeInTheDocument();
+    expect(screen.getByTestId("attention-strip")).toBeInTheDocument();
+
+    // Mobile drawer opens navigation without breaking active attention state
+    fireEvent.click(screen.getByRole("button", { name: /Open navigation menu/i }));
+    expect(screen.getByRole("button", { name: /Close navigation menu/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Close navigation menu/i }));
+
+    // Quick-jump from attention strip directly opens RunDetailPage with decision card
+    fireEvent.click(within(screen.getByTestId("attention-strip")).getByRole("button", { name: /Review #42/i }));
+    const decisionCard = await screen.findByTestId("human-decision-card");
+    expect(
+      within(decisionCard).getByText(/Use wildcard callback URL or exact match\?/i)
+    ).toBeInTheDocument();
+  });
+
+  it("Cmd+K opens CommandPalette, toggles queue, navigates to Settings, and submits new tasks", async () => {
+    let queuePaused = false;
+    const sampleConfig = buildSampleConfig();
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/me") {
+        return Promise.resolve(okJSON(OPERATOR_PRINCIPAL));
+      }
+      if (url === "/api/v1/health") {
+        return Promise.resolve(
+          okJSON({ ok: true, status: "ok", sqlite: { ok: true }, plugins: {} })
+        );
+      }
+      if (url === "/api/v1/capacity") {
+        return Promise.resolve(
+          okJSON({
+            project: "acme-factory",
+            tenant_caps: { cpu_limit: "2.0", memory_limit: "4g", io_weight: 100 },
+            active_runs: 0,
+            active_run_ids: [],
+            queue_paused: queuePaused,
+            preemption: {
+              admitting: !queuePaused,
+              preempted: false,
+              load_avg_ratio: 0.2,
+              free_mem_mb: 4096,
+              healthy_streak: 3,
+              checked_at: "2026-11-24T12:00:00Z",
+            },
+          })
+        );
+      }
+      if (url === "/api/v1/queue/pause" && init?.method === "POST") {
+        queuePaused = true;
+        return Promise.resolve(okJSON({ paused: true }));
+      }
+      if (url === "/api/v1/submit" && init?.method === "POST") {
+        return Promise.resolve(
+          okJSON({
+            run_id: "run-new-99",
+            issue_number: 99,
+            issue_url: "https://github.com/acme/demo/issues/99",
+          })
+        );
+      }
+      if (url === "/api/v1/runs/run-new-99") {
+        return Promise.resolve(
+          okJSON({
+            run: {
+              id: "run-new-99",
+              issue_number: 99,
+              issue_title: "Queued via Cmd+K",
+              issue_url: "https://github.com/acme/demo/issues/99",
+              branch: "factory/issue-99",
+              status: "queued",
+              current_step: "spec",
+              current_tier: 0,
+              attempt_count: 0,
+              risk_level: "low",
+              risk_reasons: [],
+              created_at: "2026-11-24T12:00:00Z",
+              updated_at: "2026-11-24T12:00:00Z",
+            },
+            steps: [],
+            artifacts: [],
+          })
+        );
+      }
+      if (url.startsWith("/api/v1/runs/run-new-99/events")) {
+        return Promise.resolve(okJSON({ run_id: "run-new-99", events: [] }));
+      }
+      if (url.startsWith("/api/v1/runs")) {
+        return Promise.resolve(okJSON({ runs: [] }));
+      }
+      if (url === "/api/v1/config") {
+        return Promise.resolve(
+          okJSON({ read_only: false, editable: true, config: sampleConfig, lock: null })
+        );
+      }
+      if (url === "/api/v1/knobs") {
+        return Promise.resolve(okJSON({ knobs: [] }));
+      }
+      if (url === "/api/v1/widgets") {
+        return Promise.resolve(okJSON({ widgets: [] }));
+      }
+      if (url.startsWith("/api/v1/events/stream")) {
+        return Promise.resolve(
+          new Response(makeSSEStream([": keepalive\n\n"], true), {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          })
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(<App />);
+
+    // 1. Runs empty state is shown cleanly when there are no runs
+    expect(
+      await screen.findByText(/Label a GitHub issue with/i)
+    ).toBeInTheDocument();
+
+    // 2. Open Cmd+K Command Palette via Meta+K
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const palette = await screen.findByTestId("command-palette");
+    const searchInput = within(palette).getByLabelText("Command palette search");
+
+    // 3. Filter and trigger Pause Queue from CommandPalette
+    fireEvent.change(searchInput, { target: { value: "Pause Queue" } });
+    fireEvent.click(within(palette).getByRole("button", { name: /Pause Queue/i }));
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(
+        "/api/v1/queue/pause",
+        expect.objectContaining({ method: "POST" })
+      );
+    });
+
+    // 4. Open again via Ctrl+K and navigate to Settings
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const palette2 = await screen.findByTestId("command-palette");
+    fireEvent.change(within(palette2).getByLabelText("Command palette search"), {
+      target: { value: "Settings" },
+    });
+    fireEvent.click(within(palette2).getByRole("button", { name: /Go to Settings/i }));
+    expect(await screen.findByTestId("risk-policy-section")).toBeInTheDocument();
+
+    // 5. Open Command Palette, select Submit New Task, and create a new run
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const palette3 = await screen.findByTestId("command-palette");
+    fireEvent.click(within(palette3).getByRole("button", { name: /Submit New Task/i }));
+
+    const dialog = await screen.findByRole("dialog", { name: /Submit New Task/i });
+    fireEvent.change(within(dialog).getByLabelText(/^Title$/i), {
+      target: { value: "Queued via Cmd+K" },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/Specification/i), {
+      target: { value: "Ensure keyboard palette submits cleanly" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: /^Submit Task$/i }));
+
+    await waitFor(() => {
+      const submitCall = fetchSpy.mock.calls.find(
+        ([u, i]) => u === "/api/v1/submit" && i?.method === "POST"
+      );
+      expect(submitCall).toBeDefined();
+      expect(JSON.parse(String(submitCall?.[1]?.body))).toMatchObject({
+        title: "Queued via Cmd+K",
+        body: "Ensure keyboard palette submits cleanly",
+      });
+    });
+
+    expect(await screen.findByText(/#99 Queued via Cmd\+K/i)).toBeInTheDocument();
+  });
+
+  it("renders centered single-card sign-in screen when auth is required (401)", async () => {
+    setOperatorToken(null);
+    let authed = false;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/me") {
+        if (!authed) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: "unauthorized" }), {
+              status: 401,
+              headers: { "Content-Type": "application/json" },
+            })
+          );
+        }
+        return Promise.resolve(okJSON(OPERATOR_PRINCIPAL));
+      }
+      if (url === "/api/v1/capacity") {
+        if (!authed) {
+          return Promise.resolve(new Response("{}", { status: 401 }));
+        }
+        return Promise.resolve(
+          okJSON({
+            project: "acme-secure",
+            tenant_caps: { cpu_limit: "2.0", memory_limit: "4g", io_weight: 100 },
+            active_runs: 0,
+            active_run_ids: [],
+            queue_paused: false,
+            preemption: {
+              admitting: true,
+              preempted: false,
+              load_avg_ratio: 0.1,
+              free_mem_mb: 4096,
+              healthy_streak: 3,
+              checked_at: "2026-11-24T12:00:00Z",
+            },
+          })
+        );
+      }
+      if (url.startsWith("/api/v1/runs")) {
+        return Promise.resolve(okJSON({ runs: [] }));
+      }
+      if (url === "/api/v1/widgets") {
+        return Promise.resolve(okJSON({ widgets: [] }));
+      }
+      if (url.startsWith("/api/v1/events/stream")) {
+        return Promise.resolve(
+          new Response(makeSSEStream([], true), {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          })
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(<App />);
+
+    const signInScreen = await screen.findByTestId("sign-in-screen");
+    expect(within(signInScreen).getByLabelText(/Operator Bearer Token/i)).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: /Control plane sections/i })).not.toBeInTheDocument();
+
+    authed = true;
+    fireEvent.change(within(signInScreen).getByLabelText(/Operator Bearer Token/i), {
+      target: { value: "fresh-operator-token" },
+    });
+    fireEvent.click(within(signInScreen).getByRole("button", { name: /Sign in with Token/i }));
+
+    expect(await screen.findByText("acme-secure")).toBeInTheDocument();
+    expect(screen.queryByTestId("sign-in-screen")).not.toBeInTheDocument();
+  });
+
+  it("CrewConfigPage view='crew' shows all 5 role cards + Runtime Knobs, and RetroPage/CapacityPage render SVG charts and empty states", async () => {
+    const sampleConfig = buildSampleConfig();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/config") {
+        return Promise.resolve(
+          okJSON({ read_only: false, editable: true, config: sampleConfig, lock: null })
+        );
+      }
+      if (url === "/api/v1/knobs") {
+        return Promise.resolve(
+          okJSON({
+            knobs: [
+              {
+                key: "concurrency",
+                value: 2,
+                default: 1,
+                min: 1,
+                max: 4,
+                description: "Max concurrent run sandboxes",
+              },
+              {
+                key: "retro_max_prs_per_week",
+                value: 3,
+                default: 2,
+                min: 0,
+                max: 10,
+                description: "Weekly retro PR cap",
+              },
+            ],
+          })
+        );
+      }
+      if (url === "/api/v1/capacity") {
+        return Promise.resolve(
+          okJSON({
+            project: "acme-factory",
+            tenant_caps: { cpu_limit: "2.0", memory_limit: "4g", io_weight: 100 },
+            active_runs: 1,
+            active_run_ids: ["run-1"],
+            queue_paused: false,
+            preemption: {
+              admitting: true,
+              preempted: false,
+              load_avg_ratio: 0.35,
+              free_mem_mb: 3000,
+              healthy_streak: 4,
+              checked_at: "2026-11-24T12:00:00Z",
+            },
+          })
+        );
+      }
+      if (url === "/api/v1/retro") {
+        return Promise.resolve(
+          okJSON({
+            enabled: true,
+            scan_cron: "0 2 * * *",
+            pr_cron: "0 3 * * 1",
+            core_repo: "Ali4mini/software-factory",
+            max_prs_per_week: 3,
+            prs_used_last_7d: 0,
+            cap_remaining: 3,
+            actions: [],
+            running: false,
+          })
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    const { unmount: unmountCrew } = render(
+      <CrewConfigPage principal={OPERATOR_PRINCIPAL} view="crew" />
+    );
+
+    expect(await screen.findByTestId("crew-role-card-planner")).toBeInTheDocument();
+    expect(screen.getByTestId("crew-role-card-coder")).toBeInTheDocument();
+    expect(screen.getByTestId("crew-role-card-reviewer")).toBeInTheDocument();
+    expect(screen.getByTestId("crew-role-card-release")).toBeInTheDocument();
+    expect(screen.getByTestId("crew-role-card-retro")).toBeInTheDocument();
+    expect(await screen.findByTestId("crew-runtime-knobs")).toBeInTheDocument();
+    expect(screen.queryByTestId("risk-policy-section")).not.toBeInTheDocument();
+    unmountCrew();
+
+    const { unmount: unmountRetro } = render(
+      <RetroPage principal={OPERATOR_PRINCIPAL} />
+    );
+    expect(await screen.findByText(/No findings yet/i)).toBeInTheDocument();
+    unmountRetro();
+
+    const sampleRuns = [
+      {
+        id: "run-chart-1",
+        issue_number: 12,
+        issue_title: "Daily telemetry run",
+        issue_url: "https://github.com/acme/demo/issues/12",
+        branch: "factory/issue-12",
+        status: "merged",
+        current_step: "release",
+        current_tier: 0,
+        attempt_count: 1,
+        risk_level: "low",
+        risk_reasons: [],
+        estimated_cost_usd: 2.5,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ];
+
+    render(<CapacityPage principal={OPERATOR_PRINCIPAL} runs={sampleRuns} />);
+    expect(
+      await screen.findByRole("img", { name: /Host load gauge 35%/i })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("img", { name: /Runs per Day 30-day area chart/i })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("img", { name: /Spend per Day 30-day area chart/i })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByLabelText(/1 of 2 sandbox slots in use/i)
+    ).toBeInTheDocument();
+  });
+
+  it("RunDetailPage exposes Approve & Reject buttons on waiting_human gate", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/runs/run-gate-9") {
+        return Promise.resolve(
+          okJSON({
+            run: {
+              id: "run-gate-9",
+              issue_number: 9,
+              issue_title: "Approve migration",
+              issue_url: "https://github.com/acme/demo/issues/9",
+              branch: "factory/issue-9",
+              status: "waiting_human",
+              current_step: "spec",
+              current_tier: 0,
+              attempt_count: 1,
+              risk_level: "high",
+              risk_reasons: ["migration script"],
+              created_at: "2026-11-24T10:00:00Z",
+              updated_at: "2026-11-24T10:01:00Z",
+            },
+            steps: [],
+            artifacts: [],
+          })
+        );
+      }
+      if (url === "/api/v1/runs/run-gate-9/events") {
+        return Promise.resolve(okJSON({ run_id: "run-gate-9", events: [] }));
+      }
+      if (url === "/api/v1/runs/run-gate-9/answer" && init?.method === "POST") {
+        return Promise.resolve(okJSON({ id: "run-gate-9", status: "queued" }));
+      }
+      if (url.startsWith("/api/v1/events/stream")) {
+        return Promise.resolve(
+          new Response(makeSSEStream([], true), {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          })
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    const { unmount: unmountRunDetail } = render(
+      <RunDetailPage
+        runId="run-gate-9"
+        principal={OPERATOR_PRINCIPAL}
+        onBack={vi.fn()}
+      />
+    );
+
+    const card = await screen.findByTestId("human-decision-card");
+    expect(within(card).getByRole("button", { name: /^Approve$/i })).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: /^Reject$/i })).toBeInTheDocument();
+
+    fireEvent.click(within(card).getByRole("button", { name: /^Approve$/i }));
+    await waitFor(() => {
+      const answerCall = fetchSpy.mock.calls.find(
+        ([u, i]) => u === "/api/v1/runs/run-gate-9/answer" && i?.method === "POST"
+      );
+      expect(answerCall).toBeDefined();
+      expect(JSON.parse(String(answerCall?.[1]?.body))).toEqual({
+        answer: "Approved — proceed.",
+      });
+    });
+
+    unmountRunDetail();
+
+    // Also check RetroPage trend sparkline renders in findings list
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/retro") {
+        return Promise.resolve(
+          okJSON({
+            enabled: true,
+            scan_cron: "0 2 * * *",
+            pr_cron: "0 3 * * 1",
+            core_repo: "Ali4mini/software-factory",
+            max_prs_per_week: 3,
+            prs_used_last_7d: 1,
+            cap_remaining: 2,
+            running: false,
+            actions: [
+              {
+                id: "act-spark-1",
+                pattern_hash: "sha256:spark99",
+                occurrences: 5,
+                action_type: "project_pr",
+                target_url: "https://github.com/acme/demo/pull/77",
+                created_at: "2026-11-24T03:00:00Z",
+              },
+            ],
+          })
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(<RetroPage principal={OPERATOR_PRINCIPAL} />);
+    expect(
+      await screen.findByRole("img", { name: /Occurrence trend for sha256:spark99/i })
+    ).toBeInTheDocument();
+    expect(screen.getByText("Findings This Month")).toBeInTheDocument();
+    expect(screen.getByText("Fix PRs Opened")).toBeInTheDocument();
+    expect(screen.getByText("Weekly Cap Remaining")).toBeInTheDocument();
+  });
+
+  it("AreaChart displays sub-dollar and zero peaks accurately instead of clamping to $1.00", () => {
+    const { rerender } = render(
+      <AreaChart
+        title="Spend per Day"
+        summaryValue="$0.00"
+        series={[
+          { date: "2026-11-23", label: "Nov 23", value: 0 },
+          { date: "2026-11-24", label: "Nov 24", value: 0 },
+        ]}
+        valueFormatter={(v) => `$${v.toFixed(2)}`}
+      />
+    );
+
+    expect(screen.getByText("peak $0.00")).toBeInTheDocument();
+    expect(screen.queryByText("peak $1.00")).not.toBeInTheDocument();
+
+    rerender(
+      <AreaChart
+        title="Spend per Day"
+        summaryValue="$0.45"
+        series={[
+          { date: "2026-11-23", label: "Nov 23", value: 0.1 },
+          { date: "2026-11-24", label: "Nov 24", value: 0.35 },
+        ]}
+        valueFormatter={(v) => `$${v.toFixed(2)}`}
+      />
+    );
+
+    expect(screen.getByText("peak $0.35")).toBeInTheDocument();
+    expect(screen.queryByText("peak $1.00")).not.toBeInTheDocument();
+  });
+
+  it("treats admin role consistently with operator across RunDetailPage, RetroPage, and CapacityPage while preserving null/viewer read-only", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/runs/run-admin-1") {
+        return Promise.resolve(
+          okJSON({
+            run: {
+              id: "run-admin-1",
+              issue_number: 77,
+              issue_title: "Admin operator parity check",
+              issue_url: "https://github.com/acme/demo/issues/77",
+              branch: "factory/issue-77",
+              status: "waiting_human",
+              current_step: "spec",
+              current_tier: 0,
+              attempt_count: 1,
+              risk_level: "low",
+              risk_reasons: [],
+              created_at: "2026-11-24T10:00:00Z",
+              updated_at: "2026-11-24T10:01:00Z",
+            },
+            steps: [],
+            artifacts: [],
+          })
+        );
+      }
+      if (url === "/api/v1/runs/run-admin-1/events") {
+        return Promise.resolve(okJSON({ run_id: "run-admin-1", events: [] }));
+      }
+      if (url.startsWith("/api/v1/events/stream")) {
+        return Promise.resolve(
+          new Response(makeSSEStream([], true), {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          })
+        );
+      }
+      if (url === "/api/v1/retro") {
+        return Promise.resolve(
+          okJSON({
+            enabled: true,
+            scan_cron: "0 2 * * *",
+            pr_cron: "0 3 * * 1",
+            core_repo: "Ali4mini/software-factory",
+            max_prs_per_week: 3,
+            prs_used_last_7d: 0,
+            cap_remaining: 3,
+            running: false,
+            actions: [],
+          })
+        );
+      }
+      if (url === "/api/v1/capacity") {
+        return Promise.resolve(
+          okJSON({
+            project: "acme-factory",
+            tenant_caps: { cpu_limit: "2.0", memory_limit: "4g", io_weight: 100 },
+            active_runs: 0,
+            active_run_ids: [],
+            queue_paused: false,
+            preemption: {
+              admitting: true,
+              preempted: false,
+              load_avg_ratio: 0.25,
+              free_mem_mb: 4096,
+              healthy_streak: 3,
+              checked_at: "2026-11-24T12:00:00Z",
+            },
+          })
+        );
+      }
+      if (url === "/api/v1/knobs") {
+        return Promise.resolve(
+          okJSON({
+            knobs: [
+              {
+                key: "concurrency",
+                value: 2,
+                default: 1,
+                min: 1,
+                max: 4,
+                description: "Max concurrent run sandboxes",
+              },
+            ],
+          })
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    const { rerender: rerenderDetail, unmount: unmountDetail } = render(
+      <RunDetailPage
+        runId="run-admin-1"
+        principal={ADMIN_PRINCIPAL}
+        onBack={vi.fn()}
+      />
+    );
+    expect(
+      await screen.findByRole("button", { name: /Cancel Run/i })
+    ).toBeEnabled();
+    expect(screen.getByRole("button", { name: /^Approve$/i })).toBeEnabled();
+
+    rerenderDetail(
+      <RunDetailPage runId="run-admin-1" principal={null} onBack={vi.fn()} />
+    );
+    expect(
+      await screen.findByRole("button", { name: /Cancel Run/i })
+    ).toBeDisabled();
+    unmountDetail();
+
+    const { rerender: rerenderRetro, unmount: unmountRetro } = render(
+      <RetroPage principal={ADMIN_PRINCIPAL} />
+    );
+    expect(
+      await screen.findByRole("button", { name: /Trigger Retro \(Apply\)/i })
+    ).toBeEnabled();
+
+    rerenderRetro(<RetroPage principal={HERMES_PRINCIPAL} />);
+    expect(
+      await screen.findByRole("button", { name: /Trigger Retro \(Apply\)/i })
+    ).toBeDisabled();
+    unmountRetro();
+
+    const { rerender: rerenderCap } = render(
+      <CapacityPage principal={ADMIN_PRINCIPAL} runs={[]} />
+    );
+    expect(
+      await screen.findByRole("button", { name: /Pause Queue/i })
+    ).toBeEnabled();
+
+    rerenderCap(<CapacityPage principal={null} runs={[]} />);
+    expect(
+      await screen.findByRole("button", { name: /Pause Queue/i })
+    ).toBeDisabled();
   });
 });

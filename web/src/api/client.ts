@@ -155,6 +155,18 @@ export interface RunEventsResponse {
   events: FactoryEvent[];
 }
 
+export interface SubmitRequest {
+  title: string;
+  body: string;
+  labels?: string[];
+}
+
+export interface SubmitResponse {
+  run_id: string;
+  issue_number: number;
+  issue_url: string;
+}
+
 export interface QueuePauseResponse {
   paused: boolean;
 }
@@ -746,6 +758,13 @@ export class FactoryAPIClient {
     );
   }
 
+  submitTask(payload: SubmitRequest): Promise<SubmitResponse> {
+    return this.request<SubmitResponse>("/api/v1/submit", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
   pauseQueue(): Promise<QueuePauseResponse> {
     return this.request<QueuePauseResponse>("/api/v1/queue/pause", {
       method: "POST",
@@ -884,6 +903,8 @@ export const rerunRun = (runId: string, startTier?: number) =>
   defaultAPIClient.rerunRun(runId, startTier);
 export const answerGate = (runId: string, answer: string) =>
   defaultAPIClient.answerGate(runId, answer);
+export const submitTask = (payload: SubmitRequest) =>
+  defaultAPIClient.submitTask(payload);
 export const pauseQueue = () => defaultAPIClient.pauseQueue();
 export const resumeQueue = () => defaultAPIClient.resumeQueue();
 export const fetchCapacity = () => defaultAPIClient.fetchCapacity();
