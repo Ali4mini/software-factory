@@ -14,6 +14,7 @@ import (
 	"github.com/Ali4mini/software-factory/deploy/stamps"
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/ports"
+	"github.com/Ali4mini/software-factory/internal/toolchain"
 )
 
 type stampTemplateData struct {
@@ -21,6 +22,12 @@ type stampTemplateData struct {
 	Repo            string
 	DefaultBranch   string
 	Image           string
+	SandboxImage    string
+	Toolchains      []string
+	ExtraPackages   []string
+	VerifyBuild     string
+	VerifyTest      string
+	VerifyLint      string
 	OAuthMountPath  string
 	CorePort        int
 	CoreCPULimit    string
@@ -98,11 +105,16 @@ func StampProjectIdempotent(ctx context.Context, cfg StampConfig) (StampResult, 
 		image = "software-factory:latest"
 	}
 
+	cleanProject := strings.TrimSpace(cfg.ProjectName)
 	data := stampTemplateData{
-		ProjectName:    strings.TrimSpace(cfg.ProjectName),
+		ProjectName:    cleanProject,
 		Repo:           strings.TrimSpace(cfg.Repo),
 		DefaultBranch:  strings.TrimSpace(cfg.DefaultBranch),
 		Image:          image,
+		SandboxImage:   toolchain.DefaultSandboxImage(cleanProject),
+		VerifyBuild:    "npm run build",
+		VerifyTest:     "npm test",
+		VerifyLint:     "npm run lint",
 		OAuthMountPath: strings.TrimSpace(cfg.OAuthMount),
 		CorePort:       corePort,
 	}
