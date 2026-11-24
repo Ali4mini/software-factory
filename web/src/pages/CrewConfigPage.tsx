@@ -589,7 +589,8 @@ export function CrewConfigPage({
   const isOperator =
     principal === undefined ||
     principal === null ||
-    principal.role === "operator";
+    principal.role === "operator" ||
+    principal.role === "admin";
 
   const showCrew = view === "all" || view === "crew";
   const showSettings = view === "all" || view === "settings";

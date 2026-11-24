@@ -7,12 +7,19 @@ import { CrewConfigPage } from "../pages/CrewConfigPage";
 import { PluginsPage } from "../pages/PluginsPage";
 import { RetroPage } from "../pages/RetroPage";
 import { CapacityPage } from "../pages/CapacityPage";
+import { AreaChart } from "../components/AreaChart";
 import { Principal, setOperatorToken } from "../api/client";
 
 const OPERATOR_PRINCIPAL: Principal = {
   actor_type: "human",
   actor_id: "alireza",
   role: "operator",
+};
+
+const ADMIN_PRINCIPAL: Principal = {
+  actor_type: "human",
+  actor_id: "admin-user",
+  role: "admin",
 };
 
 const HERMES_PRINCIPAL: Principal = {
@@ -1995,5 +2002,173 @@ describe("Dashboard Redesign (Issue #6)", () => {
     expect(screen.getByText("Findings This Month")).toBeInTheDocument();
     expect(screen.getByText("Fix PRs Opened")).toBeInTheDocument();
     expect(screen.getByText("Weekly Cap Remaining")).toBeInTheDocument();
+  });
+
+  it("AreaChart displays sub-dollar and zero peaks accurately instead of clamping to $1.00", () => {
+    const { rerender } = render(
+      <AreaChart
+        title="Spend per Day"
+        summaryValue="$0.00"
+        series={[
+          { date: "2026-11-23", label: "Nov 23", value: 0 },
+          { date: "2026-11-24", label: "Nov 24", value: 0 },
+        ]}
+        valueFormatter={(v) => `$${v.toFixed(2)}`}
+      />
+    );
+
+    expect(screen.getByText("peak $0.00")).toBeInTheDocument();
+    expect(screen.queryByText("peak $1.00")).not.toBeInTheDocument();
+
+    rerender(
+      <AreaChart
+        title="Spend per Day"
+        summaryValue="$0.45"
+        series={[
+          { date: "2026-11-23", label: "Nov 23", value: 0.1 },
+          { date: "2026-11-24", label: "Nov 24", value: 0.35 },
+        ]}
+        valueFormatter={(v) => `$${v.toFixed(2)}`}
+      />
+    );
+
+    expect(screen.getByText("peak $0.35")).toBeInTheDocument();
+    expect(screen.queryByText("peak $1.00")).not.toBeInTheDocument();
+  });
+
+  it("treats admin role consistently with operator across RunDetailPage, RetroPage, and CapacityPage while preserving null/viewer read-only", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/runs/run-admin-1") {
+        return Promise.resolve(
+          okJSON({
+            run: {
+              id: "run-admin-1",
+              issue_number: 77,
+              issue_title: "Admin operator parity check",
+              issue_url: "https://github.com/acme/demo/issues/77",
+              branch: "factory/issue-77",
+              status: "waiting_human",
+              current_step: "spec",
+              current_tier: 0,
+              attempt_count: 1,
+              risk_level: "low",
+              risk_reasons: [],
+              created_at: "2026-11-24T10:00:00Z",
+              updated_at: "2026-11-24T10:01:00Z",
+            },
+            steps: [],
+            artifacts: [],
+          })
+        );
+      }
+      if (url === "/api/v1/runs/run-admin-1/events") {
+        return Promise.resolve(okJSON({ run_id: "run-admin-1", events: [] }));
+      }
+      if (url.startsWith("/api/v1/events/stream")) {
+        return Promise.resolve(
+          new Response(makeSSEStream([], true), {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          })
+        );
+      }
+      if (url === "/api/v1/retro") {
+        return Promise.resolve(
+          okJSON({
+            enabled: true,
+            scan_cron: "0 2 * * *",
+            pr_cron: "0 3 * * 1",
+            core_repo: "Ali4mini/software-factory",
+            max_prs_per_week: 3,
+            prs_used_last_7d: 0,
+            cap_remaining: 3,
+            running: false,
+            actions: [],
+          })
+        );
+      }
+      if (url === "/api/v1/capacity") {
+        return Promise.resolve(
+          okJSON({
+            project: "acme-factory",
+            tenant_caps: { cpu_limit: "2.0", memory_limit: "4g", io_weight: 100 },
+            active_runs: 0,
+            active_run_ids: [],
+            queue_paused: false,
+            preemption: {
+              admitting: true,
+              preempted: false,
+              load_avg_ratio: 0.25,
+              free_mem_mb: 4096,
+              healthy_streak: 3,
+              checked_at: "2026-11-24T12:00:00Z",
+            },
+          })
+        );
+      }
+      if (url === "/api/v1/knobs") {
+        return Promise.resolve(
+          okJSON({
+            knobs: [
+              {
+                key: "concurrency",
+                value: 2,
+                default: 1,
+                min: 1,
+                max: 4,
+                description: "Max concurrent run sandboxes",
+              },
+            ],
+          })
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    const { rerender: rerenderDetail, unmount: unmountDetail } = render(
+      <RunDetailPage
+        runId="run-admin-1"
+        principal={ADMIN_PRINCIPAL}
+        onBack={vi.fn()}
+      />
+    );
+    expect(
+      await screen.findByRole("button", { name: /Cancel Run/i })
+    ).toBeEnabled();
+    expect(screen.getByRole("button", { name: /^Approve$/i })).toBeEnabled();
+
+    rerenderDetail(
+      <RunDetailPage runId="run-admin-1" principal={null} onBack={vi.fn()} />
+    );
+    expect(
+      await screen.findByRole("button", { name: /Cancel Run/i })
+    ).toBeDisabled();
+    unmountDetail();
+
+    const { rerender: rerenderRetro, unmount: unmountRetro } = render(
+      <RetroPage principal={ADMIN_PRINCIPAL} />
+    );
+    expect(
+      await screen.findByRole("button", { name: /Trigger Retro \(Apply\)/i })
+    ).toBeEnabled();
+
+    rerenderRetro(<RetroPage principal={HERMES_PRINCIPAL} />);
+    expect(
+      await screen.findByRole("button", { name: /Trigger Retro \(Apply\)/i })
+    ).toBeDisabled();
+    unmountRetro();
+
+    const { rerender: rerenderCap } = render(
+      <CapacityPage principal={ADMIN_PRINCIPAL} runs={[]} />
+    );
+    expect(
+      await screen.findByRole("button", { name: /Pause Queue/i })
+    ).toBeEnabled();
+
+    rerenderCap(<CapacityPage principal={null} runs={[]} />);
+    expect(
+      await screen.findByRole("button", { name: /Pause Queue/i })
+    ).toBeDisabled();
   });
 });

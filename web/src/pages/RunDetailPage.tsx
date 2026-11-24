@@ -451,7 +451,9 @@ export function RunDetailPage({
     [artifacts, loadRawOutputArtifact]
   );
 
-  const isOperator = resolvedPrincipal?.role === "operator";
+  const isOperator =
+    resolvedPrincipal?.role === "operator" ||
+    resolvedPrincipal?.role === "admin";
 
   const submitAnswerText = async (text: string) => {
     if (!isOperator || !text.trim()) {

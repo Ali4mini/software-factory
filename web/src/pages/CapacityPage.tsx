@@ -217,7 +217,9 @@ export function CapacityPage({
     };
   }, [pollIntervalMs, loadState]);
 
-  const isOperator = resolvedPrincipal?.role === "operator";
+  const isOperator =
+    resolvedPrincipal?.role === "operator" ||
+    resolvedPrincipal?.role === "admin";
 
   const handleQueueToggle = async (pause: boolean) => {
     if (!isOperator) {

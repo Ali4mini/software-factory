@@ -35,17 +35,19 @@ export function AreaChart({
       ? series
       : [{ date: "", label: "No data", value: 0 }];
 
-  const maxValue = Math.max(
-    1,
+  const actualMax = Math.max(
+    0,
     ...safeSeries.map((pt) => (Number.isFinite(pt.value) ? pt.value : 0))
   );
+  const scaleMax = actualMax > 0 ? actualMax : 1;
 
   const coords = safeSeries.map((pt, idx) => {
     const x =
       safeSeries.length === 1
         ? padLeft + plotW / 2
         : padLeft + (idx / (safeSeries.length - 1)) * plotW;
-    const ratio = Math.max(0, Math.min(1, pt.value / maxValue));
+    const val = Number.isFinite(pt.value) ? pt.value : 0;
+    const ratio = Math.max(0, Math.min(1, val / scaleMax));
     const y = padTop + (1 - ratio) * plotH;
     return { x, y, pt };
   });
@@ -78,7 +80,7 @@ export function AreaChart({
             {summaryValue}
           </div>
           <div className="font-mono text-[11px] tabular-nums text-[#71717A]">
-            peak {valueFormatter(maxValue)}
+            peak {valueFormatter(actualMax)}
           </div>
         </div>
       </div>

@@ -405,7 +405,9 @@ export function RetroPage({ principal: propPrincipal }: RetroPageProps) {
     []
   );
 
-  const isOperator = resolvedPrincipal?.role === "operator";
+  const isOperator =
+    resolvedPrincipal?.role === "operator" ||
+    resolvedPrincipal?.role === "admin";
 
   const handleTrigger = async (mode: "apply" | "scan") => {
     if (!isOperator) {
