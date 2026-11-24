@@ -27,6 +27,10 @@ const (
 	CategoryHumanRejection = "human_rejection"
 	// CategoryStepFailure identifies recurring agent/runtime step or run failures.
 	CategoryStepFailure = "step_failure"
+	// CategoryToolError identifies recurring MCP/plugin tool invocation errors.
+	CategoryToolError = "tool_error"
+	// CategoryLLMError identifies recurring LLM proxy errors, rate limits, or budget exhaustion.
+	CategoryLLMError = "llm_error"
 )
 
 const (
@@ -79,6 +83,11 @@ type signalPayload struct {
 	Comment          string                     `json:"comment"`
 	Rule             string                     `json:"rule"`
 	Violation        string                     `json:"violation"`
+	Plugin           string                     `json:"plugin"`
+	Tool             string                     `json:"tool"`
+	Provider         string                     `json:"provider"`
+	Model            string                     `json:"model"`
+	StatusCode       int                        `json:"status_code"`
 }
 
 var (
@@ -569,6 +578,50 @@ func extractStandaloneEventObservations(ev store.RetroSignal, runHasStepSignals 
 			Category:  CategoryStepFailure,
 			Signature: "step(release): auto_merge_incomplete",
 			SampleLog: ev.PayloadJSON,
+		}}
+
+	case "tool_called":
+		if !strings.EqualFold(payload.Status, "error") && !strings.EqualFold(payload.Status, "failed") && strings.TrimSpace(payload.Error) == "" {
+			return nil
+		}
+		target := strings.TrimSpace(payload.Plugin)
+		if t := strings.TrimSpace(payload.Tool); t != "" {
+			if target != "" {
+				target += "/" + t
+			} else {
+				target = t
+			}
+		}
+		if target == "" {
+			target = "unknown"
+		}
+		raw := firstNonEmpty(payload.Error, payload.Message, payload.Reason, "tool call failed")
+		return []observation{{
+			Category:  CategoryToolError,
+			Signature: fmt.Sprintf("tool(%s): %s", strings.ToLower(target), NormalizeSignature(raw)),
+			SampleLog: raw,
+		}}
+
+	case "llm_request_error", "llm_rate_limited", "llm_budget_exceeded":
+		target := strings.TrimSpace(payload.Provider)
+		if m := strings.TrimSpace(payload.Model); m != "" {
+			if target != "" {
+				target += "/" + m
+			} else {
+				target = m
+			}
+		}
+		if target == "" {
+			target = "unknown"
+		}
+		raw := firstNonEmpty(payload.Error, payload.Message, payload.Reason, et)
+		if payload.StatusCode > 0 {
+			raw = fmt.Sprintf("HTTP %d: %s", payload.StatusCode, raw)
+		}
+		return []observation{{
+			Category:  CategoryLLMError,
+			Signature: fmt.Sprintf("llm(%s): %s", strings.ToLower(target), NormalizeSignature(raw)),
+			SampleLog: raw,
 		}}
 
 	default:

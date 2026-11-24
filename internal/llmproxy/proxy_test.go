@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -495,5 +496,92 @@ func TestProxy_ParsesResponseUsageIntoRunStats(t *testing.T) {
 	// Verify UsageStats serializes cleanly to JSON
 	if _, err := json.Marshal(stats); err != nil {
 		t.Fatalf("json.Marshal(stats): %v", err)
+	}
+}
+
+func TestProxyCacheHitsAndRequestLogger(t *testing.T) {
+	anthropicUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/messages":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"model": "claude-sonnet-4-6",
+				"usage": {
+					"input_tokens": 1000,
+					"output_tokens": 200,
+					"cache_read_input_tokens": 750,
+					"cache_creation_input_tokens": 250
+				}
+			}`))
+		case "/v1/fail":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded"}}`))
+		}
+	}))
+	defer anthropicUpstream.Close()
+
+	var (
+		mu   sync.Mutex
+		logs []RequestLog
+	)
+	proxy := NewProxy(map[string]ProviderConfig{
+		"anthropic": {
+			BaseURL:         anthropicUpstream.URL,
+			APIKey:          "sk-ant",
+			InputCostPer1M:  3.0,
+			OutputCostPer1M: 15.0,
+		},
+	}).WithRequestLogger(func(entry RequestLog) {
+		mu.Lock()
+		logs = append(logs, entry)
+		mu.Unlock()
+	})
+
+	srv := httptest.NewServer(proxy.Handler())
+	defer srv.Close()
+
+	tok, revoke := proxy.IssueRunToken("run-cache", Budget{})
+	defer revoke()
+
+	// 1. Cache-hit request.
+	req1, _ := http.NewRequest(http.MethodPost, srv.URL+"/anthropic/v1/messages", strings.NewReader(`{}`))
+	req1.Header.Set("x-api-key", tok)
+	resp1, err := srv.Client().Do(req1)
+	if err != nil {
+		t.Fatalf("req1 error: %v", err)
+	}
+	_, _ = io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+
+	// 2. Upstream 429 error request.
+	req2, _ := http.NewRequest(http.MethodPost, srv.URL+"/anthropic/v1/fail", strings.NewReader(`{}`))
+	req2.Header.Set("x-api-key", tok)
+	resp2, err := srv.Client().Do(req2)
+	if err != nil {
+		t.Fatalf("req2 error: %v", err)
+	}
+	_, _ = io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+
+	stats := proxy.Usage("run-cache")
+	if stats.CacheReadTokens != 750 || stats.CacheCreationTokens != 250 || stats.CacheHitCount != 1 {
+		t.Fatalf("cache stats = (read=%d, create=%d, hits=%d), want (750, 250, 1)",
+			stats.CacheReadTokens, stats.CacheCreationTokens, stats.CacheHitCount)
+	}
+	if stats.ErrorCount != 1 {
+		t.Fatalf("ErrorCount = %d, want 1", stats.ErrorCount)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(logs) != 2 {
+		t.Fatalf("len(logs) = %d, want 2", len(logs))
+	}
+	if !logs[0].CacheHit || logs[0].Model != "claude-sonnet-4-6" || logs[0].CacheReadTokens != 750 {
+		t.Fatalf("logs[0] = %+v, want cache hit for claude-sonnet-4-6", logs[0])
+	}
+	if logs[1].StatusCode != http.StatusTooManyRequests || logs[1].Error != "rate limit exceeded" || logs[1].CacheHit {
+		t.Fatalf("logs[1] = %+v, want 429 rate limit error", logs[1])
 	}
 }

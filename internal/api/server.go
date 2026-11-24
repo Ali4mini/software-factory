@@ -143,6 +143,10 @@ type Server struct {
 	retroRunning         atomic.Bool
 	sandboxChecker       SandboxStatusChecker
 	sandboxBuilder       SandboxImageBuilder
+	usageMu              sync.Mutex
+	usageCache           SubscriptionUsageResponse
+	usageCacheUntil      time.Time
+	usageCacheValid      bool
 	sandboxBuilding      atomic.Bool
 	sandboxBuildMu       sync.Mutex
 	sandboxBuildErr      string
@@ -209,9 +213,23 @@ type ListRunsResponse struct {
 
 // RunDetailResponse is returned by GET /api/v1/runs/{id}.
 type RunDetailResponse struct {
-	Run       store.Run        `json:"run"`
-	Steps     []store.Step     `json:"steps"`
-	Artifacts []store.Artifact `json:"artifacts"`
+	Run         store.Run          `json:"run"`
+	Steps       []store.Step       `json:"steps"`
+	Artifacts   []store.Artifact   `json:"artifacts"`
+	ToolCalls   []store.ToolCall   `json:"tool_calls"`
+	LLMRequests []store.LLMRequest `json:"llm_requests"`
+}
+
+// RunToolCallsResponse is returned by GET /api/v1/runs/{id}/tool-calls.
+type RunToolCallsResponse struct {
+	RunID     string           `json:"run_id"`
+	ToolCalls []store.ToolCall `json:"tool_calls"`
+}
+
+// RunLLMRequestsResponse is returned by GET /api/v1/runs/{id}/llm-requests.
+type RunLLMRequestsResponse struct {
+	RunID       string             `json:"run_id"`
+	LLMRequests []store.LLMRequest `json:"llm_requests"`
 }
 
 // RunEventsResponse is returned by GET /api/v1/runs/{id}/events.
@@ -393,6 +411,8 @@ func (s *Server) registerPhase0Routes() {
 	s.mux.Handle("GET /api/v1/runs", s.RequireAuth(http.HandlerFunc(s.handleListRuns)))
 	s.mux.Handle("GET /api/v1/runs/{id}", s.RequireAuth(http.HandlerFunc(s.handleGetRun)))
 	s.mux.Handle("GET /api/v1/runs/{id}/events", s.RequireAuth(http.HandlerFunc(s.handleListRunEvents)))
+	s.mux.Handle("GET /api/v1/runs/{id}/tool-calls", s.RequireAuth(http.HandlerFunc(s.handleListRunToolCalls)))
+	s.mux.Handle("GET /api/v1/runs/{id}/llm-requests", s.RequireAuth(http.HandlerFunc(s.handleListRunLLMRequests)))
 }
 
 func (s *Server) registerPhase1Routes() {
@@ -409,6 +429,8 @@ func (s *Server) registerPhase4Routes() {
 	s.mux.Handle("GET /api/v1/me", s.RequireAuth(http.HandlerFunc(s.handleMe)))
 	s.mux.Handle("GET /api/v1/knobs", s.RequireAuth(http.HandlerFunc(s.handleListKnobs)))
 	s.mux.Handle("PATCH /api/v1/knobs/{key}", s.RequireAuth(RequireRole(RoleOperator)(http.HandlerFunc(s.handlePatchKnob))))
+	s.mux.Handle("GET /api/v1/capabilities", s.RequireAuth(http.HandlerFunc(s.handleCapabilities)))
+	s.mux.Handle("GET /api/v1/subscription-usage", s.RequireAuth(http.HandlerFunc(s.handleSubscriptionUsage)))
 	s.registerControlPlaneRoutes()
 	if s.auth != nil && s.auth.githubOAuthEnabled() {
 		s.mux.HandleFunc("GET /api/v1/auth/github/login", s.handleGitHubLogin)
@@ -754,10 +776,100 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		artifacts = []store.Artifact{}
 	}
 
+	toolCalls, err := s.store.ListToolCalls(r.Context(), runID, 0)
+	if err != nil {
+		s.logger.Error("list tool calls failed", "run_id", runID, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to load run tool calls")
+		return
+	}
+	if toolCalls == nil {
+		toolCalls = []store.ToolCall{}
+	}
+
+	llmReqs, err := s.store.ListLLMRequests(r.Context(), runID, 0)
+	if err != nil {
+		s.logger.Error("list llm requests failed", "run_id", runID, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to load run llm requests")
+		return
+	}
+	if llmReqs == nil {
+		llmReqs = []store.LLMRequest{}
+	}
+
 	writeJSON(w, http.StatusOK, RunDetailResponse{
-		Run:       *run,
-		Steps:     steps,
-		Artifacts: artifacts,
+		Run:         *run,
+		Steps:       steps,
+		Artifacts:   artifacts,
+		ToolCalls:   toolCalls,
+		LLMRequests: llmReqs,
+	})
+}
+
+func (s *Server) handleListRunToolCalls(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "store not initialized")
+		return
+	}
+	runID := strings.TrimSpace(r.PathValue("id"))
+	if runID == "" {
+		writeError(w, http.StatusBadRequest, "run id is required")
+		return
+	}
+	if _, err := s.store.GetRun(r.Context(), runID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "run not found")
+			return
+		}
+		s.logger.Error("get run failed", "run_id", runID, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to load run")
+		return
+	}
+	calls, err := s.store.ListToolCalls(r.Context(), runID, 0)
+	if err != nil {
+		s.logger.Error("list tool calls failed", "run_id", runID, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to list tool calls")
+		return
+	}
+	if calls == nil {
+		calls = []store.ToolCall{}
+	}
+	writeJSON(w, http.StatusOK, RunToolCallsResponse{
+		RunID:     runID,
+		ToolCalls: calls,
+	})
+}
+
+func (s *Server) handleListRunLLMRequests(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "store not initialized")
+		return
+	}
+	runID := strings.TrimSpace(r.PathValue("id"))
+	if runID == "" {
+		writeError(w, http.StatusBadRequest, "run id is required")
+		return
+	}
+	if _, err := s.store.GetRun(r.Context(), runID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "run not found")
+			return
+		}
+		s.logger.Error("get run failed", "run_id", runID, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to load run")
+		return
+	}
+	reqs, err := s.store.ListLLMRequests(r.Context(), runID, 0)
+	if err != nil {
+		s.logger.Error("list llm requests failed", "run_id", runID, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to list llm requests")
+		return
+	}
+	if reqs == nil {
+		reqs = []store.LLMRequest{}
+	}
+	writeJSON(w, http.StatusOK, RunLLMRequestsResponse{
+		RunID:       runID,
+		LLMRequests: reqs,
 	})
 }
 

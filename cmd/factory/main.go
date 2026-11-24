@@ -323,7 +323,36 @@ func runServe(args []string, stderr io.Writer) error {
 	}
 	verifyGate := statemachine.NewVerifyGate(cfg.Concurrency.VerifySlots)
 
-	bridge := mcpbridge.NewBridge(host).WithBaseDir(bridgesDir)
+	bridge := mcpbridge.NewBridge(host).WithBaseDir(bridgesDir).WithEventLogger(func(eventType string, payload any) {
+		ev, ok := payload.(mcpbridge.ToolCalledEvent)
+		if !ok {
+			return
+		}
+		if _, recErr := st.RecordToolCall(context.Background(), store.ToolCall{
+			RunID:         ev.RunID,
+			Plugin:        ev.Plugin,
+			Tool:          ev.Tool,
+			Status:        ev.Status,
+			Error:         ev.Error,
+			ArgumentsJSON: ev.ArgumentsJSON,
+			ResultPreview: ev.ResultPreview,
+			DurationMS:    ev.DurationMS,
+			CreatedAt:     time.Now().UTC(),
+		}); recErr != nil && logger != nil {
+			logger.Warn("failed to record tool call", "run_id", ev.RunID, "plugin", ev.Plugin, "tool", ev.Tool, "error", recErr)
+		}
+		rawPayload, _ := json.Marshal(ev)
+		if _, appErr := st.AppendEvent(context.Background(), store.Event{
+			RunID:       ev.RunID,
+			EventType:   eventType,
+			ActorType:   "plugin",
+			ActorID:     ev.Plugin,
+			PayloadJSON: string(rawPayload),
+			CreatedAt:   time.Now().UTC(),
+		}); appErr != nil && logger != nil {
+			logger.Warn("failed to append tool_called event", "run_id", ev.RunID, "plugin", ev.Plugin, "tool", ev.Tool, "error", appErr)
+		}
+	})
 	toolBinaryPath := resolveToolBinaryPath(*pluginsDir, os.Getenv("FACTORY_TOOL_BINARY"))
 	if sandboxBackend == "host" {
 		bridge.WithHostMode(toolBinaryPath)
@@ -332,6 +361,49 @@ func runServe(args []string, stderr io.Writer) error {
 	llmProxy, llmProxyURL, llmProxyLoop, err := setupLLMProxy(os.Getenv, logger)
 	if err != nil {
 		return fmt.Errorf("initialize llm proxy: %w", err)
+	}
+	if llmProxy != nil {
+		llmProxy.WithRequestLogger(func(entry llmproxy.RequestLog) {
+			if _, recErr := st.RecordLLMRequest(context.Background(), store.LLMRequest{
+				RunID:               entry.RunID,
+				Provider:            entry.Provider,
+				Model:               entry.Model,
+				Path:                entry.Path,
+				StatusCode:          entry.StatusCode,
+				TokensIn:            entry.TokensIn,
+				TokensOut:           entry.TokensOut,
+				CacheReadTokens:     entry.CacheReadTokens,
+				CacheCreationTokens: entry.CacheCreationTokens,
+				CacheHit:            entry.CacheHit,
+				EstimatedCostUSD:    entry.EstimatedCostUSD,
+				DurationMS:          entry.DurationMS,
+				Error:               entry.Error,
+				CreatedAt:           entry.CreatedAt,
+			}); recErr != nil && logger != nil {
+				logger.Warn("failed to record llm request", "run_id", entry.RunID, "provider", entry.Provider, "error", recErr)
+			}
+			if entry.StatusCode >= 400 || entry.Error != "" {
+				eventType := "llm_request_error"
+				if entry.StatusCode == http.StatusTooManyRequests {
+					if entry.Error == "budget exceeded" {
+						eventType = "llm_budget_exceeded"
+					} else {
+						eventType = "llm_rate_limited"
+					}
+				}
+				rawPayload, _ := json.Marshal(entry)
+				if _, appErr := st.AppendEvent(context.Background(), store.Event{
+					RunID:       entry.RunID,
+					EventType:   eventType,
+					ActorType:   "system",
+					ActorID:     "llmproxy",
+					PayloadJSON: string(rawPayload),
+					CreatedAt:   entry.CreatedAt,
+				}); appErr != nil && logger != nil {
+					logger.Warn("failed to append llm error event", "run_id", entry.RunID, "event_type", eventType, "error", appErr)
+				}
+			}
+		})
 	}
 	if llmProxyLoop != nil {
 		// Ensure listener is closed if initialization fails before serveLifecycleAll starts background loops.

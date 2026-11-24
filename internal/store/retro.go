@@ -473,7 +473,10 @@ func isRetroRelevantEvent(eventType, payloadJSON string) bool {
 		"pr_reverted",
 		"run_reverted",
 		"run_rejected",
-		"auto_merge_incomplete":
+		"auto_merge_incomplete",
+		"llm_request_error",
+		"llm_rate_limited",
+		"llm_budget_exceeded":
 		return true
 	}
 
@@ -486,10 +489,14 @@ func isRetroRelevantEvent(eventType, payloadJSON string) bool {
 		BlockingFindings []any    `json:"blocking_findings"`
 		Findings         []any    `json:"findings"`
 		Reason           string   `json:"reason"`
+		Error            string   `json:"error"`
 	}
 	_ = json.Unmarshal([]byte(payloadJSON), &payload)
 
 	status := strings.ToLower(strings.TrimSpace(payload.Status))
+	if et == "tool_called" {
+		return status == "error" || status == "failed" || strings.TrimSpace(payload.Error) != ""
+	}
 	hasFailurePayload := status == "failed" ||
 		status == "rejected" ||
 		(payload.Passed != nil && !*payload.Passed) ||

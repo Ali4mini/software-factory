@@ -221,6 +221,14 @@ func (a *CursorAdapter) ParseOutput(stdout, stderr []byte) (Result, error) {
 	}
 	if resultUsage != nil {
 		res.TokensIn, res.TokensOut = resultUsage.inOut()
+		cached := resultUsage.CacheReadTokens
+		if cached == 0 {
+			cached = resultUsage.CacheReadTokensCamel
+		}
+		res.CacheReadTokens = cached
+		if cached > 0 {
+			res.CacheHits = 1
+		}
 	}
 	return res, nil
 }

@@ -57,8 +57,10 @@ func (a *ClaudeCodeAdapter) BuildCommand(inv Invocation) ([]string, error) {
 }
 
 type claudeUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
+	InputTokens              int `json:"input_tokens"`
+	OutputTokens             int `json:"output_tokens"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 }
 
 type claudeContentPart struct {
@@ -138,6 +140,11 @@ func reduceClaudeEvents(events []claudeOutputPayload) (Result, bool) {
 		if ev.Usage != nil {
 			res.TokensIn = evRes.TokensIn
 			res.TokensOut = evRes.TokensOut
+			res.CacheReadTokens = evRes.CacheReadTokens
+			res.CacheCreationTokens = evRes.CacheCreationTokens
+			if evRes.CacheHits > 0 {
+				res.CacheHits = evRes.CacheHits
+			}
 		}
 		if ev.TotalCostUSD != nil || ev.CostUSD != nil {
 			res.CostUSD = evRes.CostUSD
@@ -154,6 +161,11 @@ func payloadToClaudeResult(p claudeOutputPayload) Result {
 	if p.Usage != nil {
 		res.TokensIn = p.Usage.InputTokens
 		res.TokensOut = p.Usage.OutputTokens
+		res.CacheReadTokens = p.Usage.CacheReadInputTokens
+		res.CacheCreationTokens = p.Usage.CacheCreationInputTokens
+		if p.Usage.CacheReadInputTokens > 0 {
+			res.CacheHits = 1
+		}
 	}
 	if p.TotalCostUSD != nil {
 		res.CostUSD = *p.TotalCostUSD
