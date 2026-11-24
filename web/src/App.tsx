@@ -372,7 +372,7 @@ export function App() {
             <span>Per-project isolated console</span>
           </div>
           <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
-            Active config is read-only. Changes flow through git PRs.
+            factory.yaml is live-editable in Crew &amp; Config, except risk_policy (host-only).
           </p>
         </div>
       </aside>

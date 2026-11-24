@@ -118,6 +118,7 @@ type ServerDeps struct {
 // Server serves the /api/v1 HTTP endpoints and provides clean route/middleware
 // hooks for Phase 1–4 extensions (SSE, capacity, retro, full control plane).
 type Server struct {
+	cfgUpdateMu          sync.Mutex
 	cfgMu                sync.RWMutex
 	cfg                  *config.Config
 	configPath           string

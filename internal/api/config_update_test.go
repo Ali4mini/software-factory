@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -524,5 +525,203 @@ func TestPutConfig_PreservesRedactedPluginSecretsOnRoundTrip(t *testing.T) {
 	}
 	if !strings.Contains(reloaded.Plugins[1].Source, "topsecretpass") {
 		t.Fatalf("expected original plugin source credentials preserved on disk, got %q", reloaded.Plugins[1].Source)
+	}
+}
+
+func TestPutConfig_PreservesNestedURLCredentialsAndRejectsUnresolvedRedacted(t *testing.T) {
+	srv, cfgPath, _ := setupEditableConfigServer(t, nil)
+
+	// Seed a plugin with a credentialed webhook URL and a string slice containing a credentialed URL.
+	srv.cfgMu.Lock()
+	srv.cfg.Plugins[0].Config["webhook_url"] = "https://bot:hookSecret42@hooks.internal/notify"
+	srv.cfg.Plugins[0].Config["mirror_urls"] = []string{"https://u:p@mirror.internal/a"}
+	srv.cfg.Plugins[0].Config["retries"] = 3
+	if err := config.Write(cfgPath, srv.cfg); err != nil {
+		srv.cfgMu.Unlock()
+		t.Fatal(err)
+	}
+	srv.cfgMu.Unlock()
+
+	// GET sanitized config.
+	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/config", nil)
+	getReq.Header.Set("Authorization", "Bearer tok-op")
+	getRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET: expected 200, got %d", getRec.Code)
+	}
+	if strings.Contains(getRec.Body.String(), "hookSecret42") {
+		t.Fatalf("GET leaked webhook URL credential: %s", getRec.Body.String())
+	}
+	var got ConfigResponse
+	if err := json.Unmarshal(getRec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode GET: %v", err)
+	}
+
+	// Round-trip sanitized plugins while editing only verify.test.
+	payload := map[string]any{
+		"verify": map[string]any{
+			"test":   "go test -count=1 ./...",
+			"lint":   "golangci-lint run",
+			"custom": []any{}, // empty slice vs nil in original
+		},
+		"plugins": got.Config.Plugins,
+	}
+	raw, _ := json.Marshal(payload)
+	putReq := httptest.NewRequest(http.MethodPut, "/api/v1/config", bytes.NewReader(raw))
+	putReq.Header.Set("Authorization", "Bearer tok-op")
+	putRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT round-trip: expected 200, got %d: %s", putRec.Code, putRec.Body.String())
+	}
+
+	var putResp ConfigResponse
+	if err := json.Unmarshal(putRec.Body.Bytes(), &putResp); err != nil {
+		t.Fatalf("decode PUT: %v", err)
+	}
+	// No spurious plugins diff (int 3 vs float64 3, nil vs []) and no spurious restart_required.
+	if !slices.Equal(putResp.ChangedSections, []string{"verify"}) {
+		t.Fatalf("expected only [verify] changed, got %v", putResp.ChangedSections)
+	}
+	if len(putResp.RestartRequired) != 0 {
+		t.Fatalf("expected empty restart_required, got %v", putResp.RestartRequired)
+	}
+
+	reloaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load after round-trip: %v", err)
+	}
+	if reloaded.Plugins[0].Config["webhook_url"] != "https://bot:hookSecret42@hooks.internal/notify" {
+		t.Fatalf("expected credentialed webhook_url preserved, got %v", reloaded.Plugins[0].Config["webhook_url"])
+	}
+	mirrors, ok := reloaded.Plugins[0].Config["mirror_urls"].([]any)
+	if !ok || len(mirrors) != 1 || mirrors[0] != "https://u:p@mirror.internal/a" {
+		t.Fatalf("expected credentialed mirror_urls preserved, got %#v", reloaded.Plugins[0].Config["mirror_urls"])
+	}
+
+	// Renamed/new plugin with unresolved [REDACTED] or %5BREDACTED%5D must be rejected with 400.
+	origBytes, _ := os.ReadFile(cfgPath)
+	for _, badBody := range []string{
+		`{"plugins": [{"name": "renamed-plugin", "source": "https://%5BREDACTED%5D@github.com/acme/p.git"}]}`,
+		`{"plugins": [{"name": "new-plugin", "source": "https://github.com/acme/p.git", "config": {"api_key": "[REDACTED]"}}]}`,
+	} {
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/config", bytes.NewBufferString(badBody))
+		req.Header.Set("Authorization", "Bearer tok-op")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for unresolved redacted placeholder, got %d: %s", rec.Code, rec.Body.String())
+		}
+		afterBytes, _ := os.ReadFile(cfgPath)
+		if string(origBytes) != string(afterBytes) {
+			t.Fatal("factory.yaml modified despite rejected redacted placeholder")
+		}
+	}
+}
+
+func TestPutConfig_ReportsAllRestartRequiredFields(t *testing.T) {
+	srv, _, _ := setupEditableConfigServer(t, nil)
+
+	body := `{
+		"project": {
+			"name": "renamed-app",
+			"repo": "acme/demo-app",
+			"default_branch": "main",
+			"branch_prefix": "factory/",
+			"trigger_label": "factory",
+			"waiting_label": "factory:waiting-human",
+			"risky_label": "factory:needs-human"
+		},
+		"retro": {
+			"enabled": false,
+			"plugin": "custom/retro",
+			"harness": "claude-code",
+			"model": "claude-sonnet-4-6",
+			"scan_cron": "0 2 * * *",
+			"pr_cron": "0 3 * * 1",
+			"max_prs_per_week": 3,
+			"min_occurrences": 3,
+			"core_repo": "Ali4mini/software-factory"
+		},
+		"preemption": {
+			"enabled": false,
+			"poll_interval": "10s",
+			"max_load_avg_ratio": 0.85,
+			"min_free_mem_mb": 1024,
+			"ci_process_patterns": ["Runner.Worker"],
+			"ci_lock_files": ["/var/run/ci-active.lock"]
+		}
+	}`
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/config", bytes.NewBufferString(body))
+	req.Header.Set("Authorization", "Bearer tok-op")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp ConfigResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode PUT: %v", err)
+	}
+	for _, want := range []string{"project.name", "retro.enabled", "retro.plugin", "preemption.enabled"} {
+		if !slices.Contains(resp.RestartRequired, want) {
+			t.Errorf("expected %q in RestartRequired, got %v", want, resp.RestartRequired)
+		}
+	}
+}
+
+func TestPutConfig_SerializesConcurrentUpdatesEndToEnd(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		callbackOrders []string
+	)
+	srv, cfgPath, _ := setupEditableConfigServer(t, func(updated *config.Config) {
+		time.Sleep(5 * time.Millisecond)
+		mu.Lock()
+		callbackOrders = append(callbackOrders, updated.Verify.Test)
+		mu.Unlock()
+	})
+
+	const workers = 6
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		testCmd := "go test -run TestCase" + string(rune('A'+i))
+		go func(cmd string) {
+			defer wg.Done()
+			raw, _ := json.Marshal(map[string]any{
+				"verify": map[string]any{
+					"test": cmd,
+					"lint": "golangci-lint run",
+				},
+			})
+			req := httptest.NewRequest(http.MethodPut, "/api/v1/config", bytes.NewReader(raw))
+			req.Header.Set("Authorization", "Bearer tok-op")
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("concurrent PUT failed: %d %s", rec.Code, rec.Body.String())
+			}
+		}(testCmd)
+	}
+	wg.Wait()
+
+	reloaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load after concurrent PUTs: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(callbackOrders) != workers {
+		t.Fatalf("expected %d callbacks, got %d", workers, len(callbackOrders))
+	}
+	lastCallback := callbackOrders[len(callbackOrders)-1]
+	if lastCallback != reloaded.Verify.Test {
+		t.Fatalf("callback order out of sync with disk: lastCallback=%q, disk=%q", lastCallback, reloaded.Verify.Test)
+	}
+	if srv.currentConfig().Verify.Test != reloaded.Verify.Test {
+		t.Fatalf("in-memory config out of sync with disk: mem=%q, disk=%q", srv.currentConfig().Verify.Test, reloaded.Verify.Test)
 	}
 }

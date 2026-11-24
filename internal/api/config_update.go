@@ -153,24 +153,26 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.cfgMu.Lock()
-	if s.cfg == nil {
-		s.cfgMu.Unlock()
+	// Serialize the full read -> validate -> write -> swap -> callback -> audit sequence
+	// so concurrent PUTs cannot deliver out-of-order callbacks or audit logs relative to disk.
+	s.cfgUpdateMu.Lock()
+	defer s.cfgUpdateMu.Unlock()
+
+	cur := s.currentConfig()
+	if cur == nil {
 		writeError(w, http.StatusServiceUnavailable, "active configuration not initialized")
 		return
 	}
 	if s.configPath == "" {
-		s.cfgMu.Unlock()
 		writeError(w, http.StatusServiceUnavailable, "config file path not configured; configuration is read-only")
 		return
 	}
 
-	oldCfg := s.cfg.Clone()
+	oldCfg := cur.Clone()
 
 	// HARD EXCEPTION: risk_policy is strictly immutable via the control-plane API.
 	if len(bytes.TrimSpace(req.RiskPolicy)) > 0 {
 		if err := validateUnchangedRiskPolicy(req.RiskPolicy, oldCfg.RiskPolicy); err != nil {
-			s.cfgMu.Unlock()
 			writeError(w, http.StatusForbidden, riskPolicyImmutableMsg)
 			return
 		}
@@ -208,11 +210,15 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		candidate.Preemption = req.Preemption.toConfig()
 	}
 	if req.Plugins != nil {
-		candidate.Plugins = mergePluginDecls(oldCfg.Plugins, *req.Plugins)
+		mergedPlugins, mergeErr := mergePluginDecls(oldCfg.Plugins, *req.Plugins)
+		if mergeErr != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid plugins config: %v", mergeErr))
+			return
+		}
+		candidate.Plugins = mergedPlugins
 	}
 
 	if err := candidate.Validate(); err != nil {
-		s.cfgMu.Unlock()
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid config: %v", err))
 		return
 	}
@@ -221,19 +227,17 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	restartRequired := computeRestartRequired(oldCfg, candidate)
 
 	if err := config.Write(s.configPath, candidate); err != nil {
-		s.cfgMu.Unlock()
 		s.logger.Error("persist factory.yaml failed", "path", s.configPath, "actor_id", p.ActorID, "error", err)
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("persist config: %v", err))
 		return
 	}
 
+	s.cfgMu.Lock()
 	s.cfg = candidate
-	callback := s.onConfigUpdated
-	callbackCfg := candidate.Clone()
 	s.cfgMu.Unlock()
 
-	if callback != nil {
-		callback(callbackCfg)
+	if s.onConfigUpdated != nil {
+		s.onConfigUpdated(candidate.Clone())
 	}
 
 	if s.store != nil {
@@ -300,9 +304,14 @@ func stringSlicesEqual(a, b []string) bool {
 	return true
 }
 
+func containsRedactedPlaceholder(s string) bool {
+	return strings.Contains(s, redactedPlaceholder) || strings.Contains(strings.ToUpper(s), "%5BREDACTED%5D")
+}
+
 // mergePluginDecls preserves original secrets/credentials on disk when the UI
-// round-trips sanitized "[REDACTED]" placeholders from GET /api/v1/config.
-func mergePluginDecls(existing, incoming []config.PluginDecl) []config.PluginDecl {
+// round-trips sanitized "[REDACTED]" placeholders from GET /api/v1/config, and
+// rejects unresolved placeholders on new or renamed plugins.
+func mergePluginDecls(existing, incoming []config.PluginDecl) ([]config.PluginDecl, error) {
 	existingByName := make(map[string]config.PluginDecl, len(existing))
 	for _, pl := range existing {
 		existingByName[pl.Name] = pl
@@ -316,22 +325,28 @@ func mergePluginDecls(existing, incoming []config.PluginDecl) []config.PluginDec
 		orig, hasOrig := existingByName[pl.Name]
 		if hasOrig && orig.Source != pl.Source && redactURLCredentials(orig.Source) == pl.Source {
 			merged.Source = orig.Source
+		} else if containsRedactedPlaceholder(pl.Source) {
+			return nil, fmt.Errorf("plugins[%d] (%q).source contains redacted placeholder with no matching original entry; please re-enter the credential", i, pl.Name)
 		}
 		if pl.Config != nil {
 			var origCfg map[string]any
 			if hasOrig {
 				origCfg = orig.Config
 			}
-			merged.Config = restoreRedactedMap(origCfg, pl.Config)
+			restored, err := restoreRedactedMap(origCfg, pl.Config, fmt.Sprintf("plugins[%d] (%q).config", i, pl.Name))
+			if err != nil {
+				return nil, err
+			}
+			merged.Config = restored
 		}
 		out[i] = merged
 	}
-	return out
+	return out, nil
 }
 
-func restoreRedactedMap(orig, incoming map[string]any) map[string]any {
+func restoreRedactedMap(orig, incoming map[string]any, path string) (map[string]any, error) {
 	if incoming == nil {
-		return nil
+		return nil, nil
 	}
 	out := make(map[string]any, len(incoming))
 	for k, v := range incoming {
@@ -340,23 +355,52 @@ func restoreRedactedMap(orig, incoming map[string]any) map[string]any {
 		if orig != nil {
 			origVal, hasOrig = orig[k]
 		}
-		out[k] = restoreRedactedValue(origVal, hasOrig, v)
+		restored, err := restoreRedactedValue(origVal, hasOrig, v, path+"."+k)
+		if err != nil {
+			return nil, err
+		}
+		out[k] = restored
 	}
-	return out
+	return out, nil
 }
 
-func restoreRedactedValue(orig any, hasOrig bool, incoming any) any {
+func restoreRedactedValue(orig any, hasOrig bool, incoming any, path string) (any, error) {
 	switch v := incoming.(type) {
 	case string:
-		if v == redactedPlaceholder && hasOrig {
-			return orig
+		if v == redactedPlaceholder {
+			if hasOrig {
+				return orig, nil
+			}
+			return nil, fmt.Errorf("%s contains redacted placeholder with no matching original value; please re-enter the secret", path)
 		}
-		return v
+		if origStr, ok := orig.(string); hasOrig && ok && origStr != v && redactURLCredentials(origStr) == v {
+			return origStr, nil
+		}
+		if containsRedactedPlaceholder(v) {
+			return nil, fmt.Errorf("%s contains redacted placeholder with no matching original value; please re-enter the secret", path)
+		}
+		return v, nil
 	case map[string]any:
 		origMap, _ := orig.(map[string]any)
-		return restoreRedactedMap(origMap, v)
+		return restoreRedactedMap(origMap, v, path)
+	case map[string]string:
+		origMap := toAnyMap(orig)
+		out := make(map[string]string, len(v))
+		for k, elem := range v {
+			origVal, ok := origMap[k]
+			restored, err := restoreRedactedValue(origVal, ok, elem, path+"."+k)
+			if err != nil {
+				return nil, err
+			}
+			if s, ok := restored.(string); ok {
+				out[k] = s
+			} else {
+				out[k] = elem
+			}
+		}
+		return out, nil
 	case []any:
-		origSlice, _ := orig.([]any)
+		origSlice := toAnySlice(orig)
 		out := make([]any, len(v))
 		for i, elem := range v {
 			var oe any
@@ -364,11 +408,115 @@ func restoreRedactedValue(orig any, hasOrig bool, incoming any) any {
 			if hasOE {
 				oe = origSlice[i]
 			}
-			out[i] = restoreRedactedValue(oe, hasOE, elem)
+			restored, err := restoreRedactedValue(oe, hasOE, elem, fmt.Sprintf("%s[%d]", path, i))
+			if err != nil {
+				return nil, err
+			}
+			out[i] = restored
+		}
+		return out, nil
+	case []string:
+		origSlice := toAnySlice(orig)
+		out := make([]string, len(v))
+		for i, elem := range v {
+			var oe any
+			hasOE := i < len(origSlice)
+			if hasOE {
+				oe = origSlice[i]
+			}
+			restored, err := restoreRedactedValue(oe, hasOE, elem, fmt.Sprintf("%s[%d]", path, i))
+			if err != nil {
+				return nil, err
+			}
+			if s, ok := restored.(string); ok {
+				out[i] = s
+			} else {
+				out[i] = elem
+			}
+		}
+		return out, nil
+	default:
+		return incoming, nil
+	}
+}
+
+func toAnyMap(v any) map[string]any {
+	switch m := v.(type) {
+	case map[string]any:
+		return m
+	case map[string]string:
+		out := make(map[string]any, len(m))
+		for k, val := range m {
+			out[k] = val
 		}
 		return out
 	default:
-		return incoming
+		return nil
+	}
+}
+
+func toAnySlice(v any) []any {
+	switch s := v.(type) {
+	case []any:
+		return s
+	case []string:
+		out := make([]any, len(s))
+		for i, elem := range s {
+			out[i] = elem
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// canonicalEqual compares two values after JSON canonicalization so equivalent
+// numeric representations (e.g. int vs float64) and empty collections (nil vs [])
+// never produce spurious diffs.
+func canonicalEqual(a, b any) bool {
+	return reflect.DeepEqual(canonicalizeForDiff(a), canonicalizeForDiff(b))
+}
+
+func canonicalizeForDiff(v any) any {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return v
+	}
+	var decoded any
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		return v
+	}
+	return normalizeCanonicalValue(decoded)
+}
+
+func normalizeCanonicalValue(v any) any {
+	switch typed := v.(type) {
+	case []any:
+		if len(typed) == 0 {
+			return nil
+		}
+		out := make([]any, len(typed))
+		for i, elem := range typed {
+			out[i] = normalizeCanonicalValue(elem)
+		}
+		return out
+	case map[string]any:
+		if len(typed) == 0 {
+			return nil
+		}
+		out := make(map[string]any, len(typed))
+		for k, val := range typed {
+			norm := normalizeCanonicalValue(val)
+			if norm != nil {
+				out[k] = norm
+			}
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	default:
+		return typed
 	}
 }
 
@@ -380,7 +528,7 @@ func diffSanitizedConfigs(oldCfg, newCfg *config.Config) ([]string, map[string]m
 	changes := map[string]map[string]any{}
 
 	check := func(section string, oldVal, newVal any) {
-		if !reflect.DeepEqual(oldVal, newVal) {
+		if !canonicalEqual(oldVal, newVal) {
 			changed = append(changed, section)
 			changes[section] = map[string]any{
 				"old": oldVal,
@@ -402,11 +550,17 @@ func diffSanitizedConfigs(oldCfg, newCfg *config.Config) ([]string, map[string]m
 
 func computeRestartRequired(oldCfg, newCfg *config.Config) []string {
 	var fields []string
+	if oldCfg.Project.Name != newCfg.Project.Name {
+		fields = append(fields, "project.name")
+	}
 	if oldCfg.Project.Repo != newCfg.Project.Repo {
 		fields = append(fields, "project.repo")
 	}
-	if !oldCfg.Retro.Enabled && newCfg.Retro.Enabled {
+	if oldCfg.Retro.Enabled != newCfg.Retro.Enabled {
 		fields = append(fields, "retro.enabled")
+	}
+	if oldCfg.Retro.Plugin != newCfg.Retro.Plugin {
+		fields = append(fields, "retro.plugin")
 	}
 	if oldCfg.Retro.ScanCron != newCfg.Retro.ScanCron {
 		fields = append(fields, "retro.scan_cron")
@@ -414,10 +568,13 @@ func computeRestartRequired(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.Retro.PRCron != newCfg.Retro.PRCron {
 		fields = append(fields, "retro.pr_cron")
 	}
+	if oldCfg.Preemption.Enabled != newCfg.Preemption.Enabled {
+		fields = append(fields, "preemption.enabled")
+	}
 	if oldCfg.Preemption.PollInterval != newCfg.Preemption.PollInterval {
 		fields = append(fields, "preemption.poll_interval")
 	}
-	if !reflect.DeepEqual(oldCfg.Plugins, newCfg.Plugins) {
+	if !canonicalEqual(oldCfg.Plugins, newCfg.Plugins) {
 		fields = append(fields, "plugins")
 	}
 	return fields

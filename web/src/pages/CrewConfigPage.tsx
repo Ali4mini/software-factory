@@ -522,8 +522,11 @@ export function CrewConfigPage({ principal }: CrewConfigPageProps) {
           <code className="font-mono">preemption</code> thresholds.{" "}
           <strong className="text-amber-300">Requires core restart:</strong>{" "}
           <code className="font-mono">plugins</code>,{" "}
+          <code className="font-mono">project.name</code> /{" "}
           <code className="font-mono">project.repo</code>,{" "}
-          <code className="font-mono">retro</code> cron schedules, and{" "}
+          <code className="font-mono">retro.enabled</code> /{" "}
+          <code className="font-mono">retro.plugin</code> / cron schedules, and{" "}
+          <code className="font-mono">preemption.enabled</code> /{" "}
           <code className="font-mono">preemption.poll_interval</code>.
         </p>
       </div>
@@ -650,7 +653,7 @@ export function CrewConfigPage({ principal }: CrewConfigPageProps) {
             <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               <div>
                 <label htmlFor="cfg-project-name" className={labelClasses}>
-                  Project Name
+                  Project Name <span className="text-amber-300">(restart required)</span>
                 </label>
                 <input
                   id="cfg-project-name"
@@ -1442,12 +1445,12 @@ export function CrewConfigPage({ principal }: CrewConfigPageProps) {
                     }
                     className="rounded border-slate-700 bg-slate-950 text-cyan-500"
                   />
-                  Enable Retro Agent
+                  Enable Retro Agent <span className="text-amber-300">(restart)</span>
                 </label>
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div>
                     <label htmlFor="cfg-retro-plugin" className={labelClasses}>
-                      Plugin
+                      Plugin <span className="text-amber-300">(restart)</span>
                     </label>
                     <input
                       id="cfg-retro-plugin"
@@ -1632,7 +1635,7 @@ export function CrewConfigPage({ principal }: CrewConfigPageProps) {
                     }
                     className="rounded border-slate-700 bg-slate-950 text-cyan-500"
                   />
-                  Enable Host Preemption
+                  Enable Host Preemption <span className="text-amber-300">(restart)</span>
                 </label>
                 <div className="grid gap-3 sm:grid-cols-3">
                   <div>

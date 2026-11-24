@@ -1139,3 +1139,62 @@ func TestConfigClone_DeepCopy(t *testing.T) {
 		t.Fatal("Clone() aliased Plugins.Config nested map")
 	}
 }
+
+func TestValidate_CronResourceLimitsAndDuplicatePlugins(t *testing.T) {
+	base := func() Config {
+		cfg := defaultConfig()
+		cfg.APIVersion = "v1"
+		cfg.Project.Name = "demo"
+		cfg.Project.Repo = "acme/demo"
+		cfg.Verify.Test = "go test ./..."
+		cfg.Verify.Lint = "golangci-lint run"
+		cfg.Crew.Planner.Tiers = []ModelTier{{Model: "claude-sonnet-4-6"}}
+		cfg.Crew.Coder.Tiers = []ModelTier{{Model: "claude-sonnet-4-6"}}
+		cfg.Crew.Reviewer.Tiers = []ModelTier{{Model: "claude-sonnet-4-6"}}
+		return cfg
+	}
+
+	valid := base()
+	valid.Sandbox.CPULimit = "2.5"
+	valid.Sandbox.MemoryLimit = "4GiB"
+	valid.Retro.ScanCron = "*/15 2 * * 1-5"
+	valid.Retro.PRCron = "0 3 * * 7"
+	valid.Plugins = []PluginDecl{
+		{Name: "github", Source: "builtin://github"},
+		{Name: "metrics", Source: "https://example.com/metrics"},
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("expected valid config to pass, got: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{"bad cpu_limit text", func(c *Config) { c.Sandbox.CPULimit = "two" }},
+		{"negative cpu_limit", func(c *Config) { c.Sandbox.CPULimit = "-1.5" }},
+		{"zero cpu_limit", func(c *Config) { c.Sandbox.CPULimit = "0" }},
+		{"bad memory_limit unit", func(c *Config) { c.Sandbox.MemoryLimit = "4xb" }},
+		{"negative memory_limit", func(c *Config) { c.Sandbox.MemoryLimit = "-512m" }},
+		{"zero memory_limit", func(c *Config) { c.Sandbox.MemoryLimit = "0g" }},
+		{"bad scan_cron fields", func(c *Config) { c.Retro.ScanCron = "0 2 * *" }},
+		{"out of bounds scan_cron", func(c *Config) { c.Retro.ScanCron = "61 2 * * *" }},
+		{"bad pr_cron step", func(c *Config) { c.Retro.PRCron = "*/0 3 * * 1" }},
+		{"duplicate plugin name", func(c *Config) {
+			c.Plugins = []PluginDecl{
+				{Name: "github", Source: "builtin://github"},
+				{Name: "github", Source: "https://example.com/gh"},
+			}
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base()
+			tc.mutate(&cfg)
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("expected Validate() error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
