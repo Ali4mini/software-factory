@@ -899,7 +899,7 @@ func (e *Executor) executeProjectPR(
 	}
 
 	title := fallbackTitle(prop.Title, fmt.Sprintf("Retro fix for pattern %s", shortHash(patternHash)))
-	if err := commitWorkspaceIfGitRepo(ctx, wsDir, "retro: "+title, e.cfg.Git.Signing); err != nil {
+	if err := commitWorkspaceIfGitRepo(ctx, wsDir, "retro: "+title, cfg.Git.Signing); err != nil {
 		outcome.Outcome = "error"
 		outcome.Error = fmt.Sprintf("commit changes: %v", err)
 		return outcome
@@ -1682,8 +1682,8 @@ func (c *pluginRetroClassifier) Classify(ctx context.Context, req ClassifyReques
 	inv := harness.Invocation{
 		PromptFile:      containerPromptPath,
 		Model:           model,
-		ReasoningEffort: strings.TrimSpace(c.cfg.Retro.ReasoningEffort),
-		HarnessArgs:     harness.CompactArgs(c.cfg.Retro.HarnessArgs),
+		ReasoningEffort: strings.TrimSpace(cfg.Retro.ReasoningEffort),
+		HarnessArgs:     harness.CompactArgs(cfg.Retro.HarnessArgs),
 		WorkDir:         containerWorkDir,
 		Env:             harness.WithProcessCursorAPIKey(nil),
 	}

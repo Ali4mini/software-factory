@@ -579,7 +579,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			Harness:      plannerHarness,
 			Model:        plannerModel,
 			Round:        1,
-		}, plannerEffort, harnessArgsForSelection(e.cfg.Crew.Planner, plannerHarness), agentRT)
+		}, plannerEffort, harnessArgsForSelection(cfg.Crew.Planner, plannerHarness), agentRT)
 		if err != nil {
 			if ctx.Err() != nil {
 				return e.handleInterrupted(ctx, run, activeStep, cleanup)
@@ -882,7 +882,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 						Harness:      coderHarness,
 						Model:        coderModel,
 						Round:        round,
-					}, coderEffort, harnessArgsForSelection(e.cfg.Crew.Coder, coderHarness), agentRT)
+					}, coderEffort, harnessArgsForSelection(cfg.Crew.Coder, coderHarness), agentRT)
 					if err != nil {
 						if ctx.Err() != nil {
 							return e.handleInterrupted(ctx, run, activeStep, cleanup)
@@ -1137,7 +1137,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 					Harness:       revHarness,
 					Model:         revModel,
 					Round:         round,
-				}, revEffort, harnessArgsForSelection(e.cfg.Crew.Reviewer, revHarness), agentRT)
+				}, revEffort, harnessArgsForSelection(cfg.Crew.Reviewer, revHarness), agentRT)
 				if err != nil {
 					if ctx.Err() != nil {
 						return e.handleInterrupted(ctx, run, activeStep, cleanup)
