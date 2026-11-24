@@ -142,14 +142,15 @@ type GitSigningStatus struct {
 
 // ConfigResponse is returned by GET /api/v1/config and PUT /api/v1/config.
 type ConfigResponse struct {
-	ReadOnly        bool              `json:"read_only"`
-	Editable        bool              `json:"editable"`
-	Config          *config.Config    `json:"config"`
-	Lock            *config.Lockfile  `json:"lock"`
-	Ports           *RuntimePorts     `json:"ports,omitempty"`
-	GitSigning      *GitSigningStatus `json:"git_signing,omitempty"`
-	ChangedSections []string          `json:"changed_sections,omitempty"`
-	RestartRequired []string          `json:"restart_required,omitempty"`
+	ReadOnly        bool                `json:"read_only"`
+	Editable        bool                `json:"editable"`
+	Config          *config.Config      `json:"config"`
+	Lock            *config.Lockfile    `json:"lock"`
+	Ports           *RuntimePorts       `json:"ports,omitempty"`
+	GitSigning      *GitSigningStatus   `json:"git_signing,omitempty"`
+	ChangedSections []string            `json:"changed_sections,omitempty"`
+	RestartRequired []string            `json:"restart_required,omitempty"`
+	SandboxImage    *SandboxImageStatus `json:"sandbox_image,omitempty"`
 }
 
 // PluginInfoResponse describes a single plugin entry returned by GET /api/v1/plugins.
@@ -209,6 +210,8 @@ func (s *Server) registerControlPlaneRoutes() {
 	s.mux.Handle("GET /api/v1/runs/{id}/artifacts/{artifactId}", s.RequireAuth(http.HandlerFunc(s.handleGetArtifact)))
 	s.mux.Handle("GET /api/v1/runs/{id}/steps/{stepId}/raw-output", s.RequireAuth(http.HandlerFunc(s.handleGetStepRawOutput)))
 	s.mux.Handle("GET /api/v1/widgets", s.RequireAuth(http.HandlerFunc(s.handleGetWidgets)))
+	s.mux.Handle("GET /api/v1/sandbox/status", s.RequireAuth(http.HandlerFunc(s.handleGetSandboxStatus)))
+	s.mux.Handle("POST /api/v1/sandbox/build", opOnly(s.handlePostSandboxBuild))
 }
 
 func (s *Server) handleReadOnlyMethodNotAllowed(w http.ResponseWriter, r *http.Request) {
@@ -600,6 +603,9 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx, cancel := context.WithTimeout(r.Context(), healthCheckTimeout)
+	defer cancel()
+
 	var rp *RuntimePorts
 	if s.ports != nil {
 		cp := *s.ports
@@ -609,12 +615,13 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	cfg := s.currentConfig()
 	editable := s.configPath != "" && cfg != nil
 	writeJSON(w, http.StatusOK, ConfigResponse{
-		ReadOnly:   !editable,
-		Editable:   editable,
-		Config:     sanitizeConfig(cfg),
-		Lock:       sanitizeLockfile(s.lockfile),
-		Ports:      rp,
-		GitSigning: buildGitSigningStatus(cfg, s.lookupEnv),
+		ReadOnly:     !editable,
+		Editable:     editable,
+		Config:       sanitizeConfig(cfg),
+		Lock:         sanitizeLockfile(s.lockfile),
+		Ports:        rp,
+		GitSigning:   buildGitSigningStatus(cfg, s.lookupEnv),
+		SandboxImage: s.currentSandboxImageStatus(ctx),
 	})
 }
 

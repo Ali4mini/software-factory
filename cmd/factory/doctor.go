@@ -18,6 +18,7 @@ import (
 	"github.com/Ali4mini/software-factory/internal/hermes"
 	"github.com/Ali4mini/software-factory/internal/ports"
 	"github.com/Ali4mini/software-factory/internal/sandbox"
+	"github.com/Ali4mini/software-factory/internal/toolchain"
 )
 
 // doctorPortProber creates the port prober used by `factory doctor`. Overridable in tests.
@@ -25,12 +26,16 @@ var doctorPortProber = func() *ports.Prober {
 	return ports.DefaultProber()
 }
 
+// doctorSandboxInspector is injectable for unit tests.
+var doctorSandboxInspector toolchain.ImageInspector = toolchain.DockerCLIInspector{}
+
 func runDoctor(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	configPath := fs.String("config", envOrDefault("FACTORY_CONFIG", ""), "optional path to factory.yaml (auto-populates repo, default-branch, git signing, and harness checks)")
-	repo := fs.String("repo", envOrDefault("FACTORY_GITHUB_REPO", ""), "target GitHub repository in owner/repo format (required unless set in --config or --ports-only)")
+	configPath := fs.String("config", envOrDefault("FACTORY_CONFIG", ""), "optional path to factory.yaml (auto-populates repo, default-branch, git signing, sandbox image, verify tools, and harness checks)")
+	sandboxOnly := fs.Bool("sandbox-only", false, "run only sandbox image and verify-tool preflight checks")
+	repo := fs.String("repo", envOrDefault("FACTORY_GITHUB_REPO", ""), "target GitHub repository in owner/repo format (required unless set in --config, --ports-only, or --sandbox-only)")
 	defaultBranch := fs.String("default-branch", "", "repository default branch to check protection on (defaults to main or --config)")
 	botToken := fs.String("bot-token", os.Getenv("FACTORY_GITHUB_TOKEN"), "factory bot GitHub PAT (or FACTORY_GITHUB_TOKEN env)")
 	hermesToken := fs.String("hermes-token", os.Getenv("FACTORY_HERMES_GITHUB_TOKEN"), "optional Hermes GitHub token to verify read-only access")
@@ -58,8 +63,11 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 	resolvedBranch := strings.TrimSpace(*defaultBranch)
 	resolvedOAuth := strings.TrimSpace(*oauthMountPath)
 	resolvedImage := strings.TrimSpace(*sandboxImage)
+	resolvedSandboxImage := resolvedImage
 	antigravityRequired := *checkAntigravity
 	cursorRequired := *checkCursor
+	var verifyBinaries []string
+	checkSandbox := *sandboxOnly || resolvedSandboxImage != ""
 
 	if cfgFile := strings.TrimSpace(*configPath); cfgFile != "" {
 		cfg, err := config.Load(cfgFile)
@@ -78,6 +86,9 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 		if resolvedImage == "" {
 			resolvedImage = strings.TrimSpace(cfg.Sandbox.Image)
 		}
+		if resolvedSandboxImage == "" {
+			resolvedSandboxImage = resolveConfigSandboxImage(cfgFile, cfg)
+		}
 		if configUsesHarness(cfg, "antigravity") {
 			antigravityRequired = true
 		}
@@ -85,12 +96,16 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 			cursorRequired = true
 		}
 		gitSigning = cfg.Git.Signing
+		verifyBinaries = toolchain.ExtractVerifyBinaries(cfg.Verify)
+		checkSandbox = true
 	}
 
 	if resolvedBranch == "" {
 		resolvedBranch = "main"
 	}
-	if !*portsOnly && resolvedRepo == "" {
+	if *sandboxOnly {
+		resolvedRepo = ""
+	} else if !*portsOnly && resolvedRepo == "" && !checkSandbox {
 		return errors.New("--repo is required")
 	}
 
@@ -141,7 +156,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 		prober = doctorPortProber()
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	var sandboxProbe func(ctx context.Context, image string) (int, string, string, error)
@@ -164,7 +179,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 		CursorRequired:          cursorRequired,
 		CursorAPIKey:            os.Getenv("CURSOR_API_KEY"),
 		OAuthMountPath:          resolvedOAuth,
-		SandboxImage:            resolvedImage,
+		SandboxImage:            firstNonEmpty(resolvedSandboxImage, resolvedImage),
 		AntigravitySandboxProbe: sandboxProbe,
 		CursorSandboxProbe:      cursorProbe,
 		CheckPorts:              *checkPorts,
@@ -174,6 +189,9 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 		DashboardAddr:           resolvedDashAddr,
 		PortProber:              prober,
 		GitSigning:              gitSigning,
+		CheckSandbox:            checkSandbox,
+		VerifyBinaries:          verifyBinaries,
+		SandboxInspector:        doctorSandboxInspector,
 	})
 
 	if *asJSON {
@@ -326,4 +344,29 @@ func probeCursorInSandbox(ctx context.Context, image string) (int, string, strin
 		return 0, res.Stdout, res.Stderr, err
 	}
 	return res.ExitCode, res.Stdout, res.Stderr, nil
+}
+
+func resolveConfigSandboxImage(configPath string, cfg *config.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	if img := strings.TrimSpace(cfg.Sandbox.Image); img != "" {
+		return img
+	}
+	devDir := strings.TrimSpace(cfg.Sandbox.DevcontainerDir)
+	if devDir == "" {
+		devDir = ".devcontainer"
+	}
+	dcPath := filepath.Join(filepath.Dir(configPath), devDir, "devcontainer.json")
+	raw, err := os.ReadFile(dcPath)
+	if err != nil {
+		return ""
+	}
+	var parsed struct {
+		Image string `json:"image"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(parsed.Image)
 }

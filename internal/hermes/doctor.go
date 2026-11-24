@@ -17,6 +17,7 @@ import (
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/gitsign"
 	"github.com/Ali4mini/software-factory/internal/ports"
+	"github.com/Ali4mini/software-factory/internal/toolchain"
 )
 
 const (
@@ -26,7 +27,7 @@ const (
 	maxAPIErrorBytes    = 64 * 1024
 )
 
-// DoctorInput configures the mechanical Hermes / GitHub / checkout / harness / port safety checks.
+// DoctorInput configures the mechanical Hermes / GitHub / checkout / harness / port / sandbox safety checks.
 type DoctorInput struct {
 	Repo                    string
 	DefaultBranch           string
@@ -53,9 +54,12 @@ type DoctorInput struct {
 	PortProber    *ports.Prober
 	// InsideContainer forces the Docker-only port check used when doctor runs
 	// in the core container. Nil detects /.dockerenv or FACTORY_HOST_BIND_ADDR.
-	InsideContainer *bool
-	GitSigning      config.GitSigningConfig
-	LookupEnv       func(string) (string, bool)
+	InsideContainer  *bool
+	GitSigning       config.GitSigningConfig
+	LookupEnv        func(string) (string, bool)
+	CheckSandbox     bool
+	VerifyBinaries   []string
+	SandboxInspector toolchain.ImageInspector
 }
 
 // DoctorCheck records the outcome of a single mechanical verification check.
@@ -83,9 +87,10 @@ func RunDoctor(ctx context.Context, in DoctorInput) DoctorReport {
 		ctx = context.Background()
 	}
 
+	runSandbox := in.CheckSandbox || strings.TrimSpace(in.SandboxImage) != "" || len(in.VerifyBinaries) > 0
 	var checks []DoctorCheck
 
-	if !in.PortsOnly {
+	if !in.PortsOnly && (strings.TrimSpace(in.Repo) != "" || !runSandbox) {
 		apiURL := strings.TrimRight(strings.TrimSpace(in.GitHubAPIURL), "/")
 		if apiURL == "" {
 			apiURL = defaultGitHubAPIURL
@@ -101,23 +106,27 @@ func RunDoctor(ctx context.Context, in DoctorInput) DoctorReport {
 
 		owner, repo, err := splitRepo(in.Repo)
 		if err != nil {
-			return finalizeReport([]DoctorCheck{{
+			checks = append(checks, DoctorCheck{
 				Name:   "github_bot_permissions",
 				Passed: false,
 				Detail: err.Error(),
-			}})
-		}
-		fullRepo := owner + "/" + repo
+			})
+			if !runSandbox {
+				return finalizeReport(checks)
+			}
+		} else {
+			fullRepo := owner + "/" + repo
 
-		checks = append(checks, checkBotPermissions(ctx, client, apiURL, owner, repo, fullRepo, strings.TrimSpace(in.BotToken)))
-		checks = append(checks, checkBranchProtection(ctx, client, apiURL, owner, repo, fullRepo, defaultBranch, strings.TrimSpace(in.BotToken)))
+			checks = append(checks, checkBotPermissions(ctx, client, apiURL, owner, repo, fullRepo, strings.TrimSpace(in.BotToken)))
+			checks = append(checks, checkBranchProtection(ctx, client, apiURL, owner, repo, fullRepo, defaultBranch, strings.TrimSpace(in.BotToken)))
 
-		if hermesTok := strings.TrimSpace(in.HermesToken); hermesTok != "" {
-			checks = append(checks, checkHermesTokenReadOnly(ctx, client, apiURL, owner, repo, fullRepo, hermesTok))
-		}
+			if hermesTok := strings.TrimSpace(in.HermesToken); hermesTok != "" {
+				checks = append(checks, checkHermesTokenReadOnly(ctx, client, apiURL, owner, repo, fullRepo, hermesTok))
+			}
 
-		if checkoutPath := strings.TrimSpace(in.LocalCheckoutPath); checkoutPath != "" {
-			checks = append(checks, checkLocalCheckoutReadOnly(checkoutPath))
+			if checkoutPath := strings.TrimSpace(in.LocalCheckoutPath); checkoutPath != "" {
+				checks = append(checks, checkLocalCheckoutReadOnly(checkoutPath))
+			}
 		}
 	}
 
@@ -139,6 +148,10 @@ func RunDoctor(ctx context.Context, in DoctorInput) DoctorReport {
 
 	if in.GitSigning.Enabled {
 		checks = append(checks, checkGitSigning(in.GitSigning, in.LookupEnv))
+	}
+
+	if runSandbox {
+		checks = append(checks, checkSandboxPreflight(ctx, in.SandboxInspector, in.SandboxImage, in.VerifyBinaries)...)
 	}
 
 	return finalizeReport(checks)
@@ -193,6 +206,49 @@ func checkHostPorts(ctx context.Context, in DoctorInput) []DoctorCheck {
 	return checks
 }
 
+func checkSandboxPreflight(ctx context.Context, inspector toolchain.ImageInspector, image string, verifyBinaries []string) []DoctorCheck {
+	res := toolchain.CheckSandboxImage(ctx, inspector, image, verifyBinaries)
+	if !res.Configured || !res.ImagePresent {
+		return []DoctorCheck{{
+			Name:   "sandbox_image",
+			Passed: false,
+			Detail: res.Reason,
+		}}
+	}
+
+	checks := []DoctorCheck{{
+		Name:   "sandbox_image",
+		Passed: true,
+		Detail: fmt.Sprintf("sandbox image %q is present locally", res.Image),
+	}}
+
+	if len(verifyBinaries) > 0 {
+		if len(res.MissingBinaries) > 0 {
+			checks = append(checks, DoctorCheck{
+				Name:   "sandbox_verify_tools",
+				Passed: false,
+				Detail: res.Reason,
+			})
+		} else {
+			parts := make([]string, 0, len(res.BinaryChecks))
+			for _, bc := range res.BinaryChecks {
+				if bc.Version != "" {
+					parts = append(parts, fmt.Sprintf("%s (%s)", bc.Binary, bc.Version))
+				} else {
+					parts = append(parts, bc.Binary)
+				}
+			}
+			checks = append(checks, DoctorCheck{
+				Name:   "sandbox_verify_tools",
+				Passed: true,
+				Detail: fmt.Sprintf("verified tools in %q: %s", res.Image, strings.Join(parts, ", ")),
+			})
+		}
+	}
+
+	return checks
+}
+
 func doctorPortCheck(ctx context.Context, prober *ports.Prober, in DoctorInput, host string, port int) ports.PortCheckResult {
 	if doctorInsideContainer(in) {
 		return prober.CheckDockerPortAvailable(ctx, host, port, in.ProjectName)
@@ -225,7 +281,6 @@ func checkGitSigning(cfg config.GitSigningConfig, lookupEnv func(string) (string
 		Detail: fmt.Sprintf("git commit signing configured (method=%s, sign_tags=%v)", strings.ToLower(strings.TrimSpace(cfg.Method)), cfg.SignTags),
 	}
 }
-
 func finalizeReport(checks []DoctorCheck) DoctorReport {
 	ok := len(checks) > 0
 	for _, chk := range checks {

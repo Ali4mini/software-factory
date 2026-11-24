@@ -23,13 +23,17 @@ import {
   FactoryEvent,
   Principal,
   Run,
+  SandboxImageStatus,
+  buildSandboxImage,
   fetchCapacity,
   fetchMe,
   fetchRuns,
+  fetchSandboxStatus,
   getOperatorToken,
   logout,
   setOperatorToken,
 } from "./api/client";
+import { SandboxImageBanner } from "./components/SandboxImageBanner";
 import { EventStreamStatus, useEventStream } from "./hooks/useEventStream";
 import { CapacityPage } from "./pages/CapacityPage";
 import { CrewConfigPage } from "./pages/CrewConfigPage";
@@ -179,14 +183,18 @@ export function App() {
 
   const [capacity, setCapacity] = useState<CapacityResponse | null>(null);
   const [runs, setRuns] = useState<Run[]>([]);
+  const [sandboxStatus, setSandboxStatus] = useState<SandboxImageStatus | null>(null);
+  const [sandboxBuilding, setSandboxBuilding] = useState(false);
+  const [sandboxBuildError, setSandboxBuildError] = useState<string | null>(null);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
 
   const refreshSnapshot = useCallback(async () => {
     try {
-      const [meRes, capRes, runsRes] = await Promise.allSettled([
+      const [meRes, capRes, runsRes, sbRes] = await Promise.allSettled([
         fetchMe(),
         fetchCapacity(),
         fetchRuns({ limit: 50 }),
+        fetchSandboxStatus(),
       ]);
 
       if (meRes.status === "fulfilled") {
@@ -205,6 +213,9 @@ export function App() {
       if (capRes.status === "fulfilled") {
         setCapacity(capRes.value);
       }
+      if (sbRes.status === "fulfilled") {
+        setSandboxStatus(sbRes.value);
+      }
       if (runsRes.status === "fulfilled") {
         setRuns(runsRes.value.runs);
         setSnapshotError(null);
@@ -218,6 +229,25 @@ export function App() {
       setSnapshotError(
         err instanceof Error ? err.message : "Failed to load control-plane state"
       );
+    }
+  }, []);
+
+  const handleBuildSandbox = useCallback(async () => {
+    setSandboxBuilding(true);
+    setSandboxBuildError(null);
+    try {
+      const updated = await buildSandboxImage();
+      setSandboxStatus(updated);
+    } catch (err) {
+      setSandboxBuildError(
+        err instanceof APIError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : "Failed to build sandbox image"
+      );
+    } finally {
+      setSandboxBuilding(false);
     }
   }, []);
 
@@ -456,6 +486,14 @@ export function App() {
 
         {/* Main View Slot */}
         <main className="flex-1 overflow-y-auto p-6">
+          <SandboxImageBanner
+            status={sandboxStatus}
+            principal={principal}
+            building={sandboxBuilding}
+            buildError={sandboxBuildError}
+            onBuildNow={() => void handleBuildSandbox()}
+          />
+
           {snapshotError && (
             <div className="mb-4 rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
               {snapshotError}

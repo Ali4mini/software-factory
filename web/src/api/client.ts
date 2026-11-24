@@ -17,12 +17,21 @@ export interface PluginHealthStatus {
   error?: string;
 }
 
+export interface SandboxImageStatus {
+  configured: boolean;
+  image?: string;
+  ready: boolean;
+  reason?: string;
+  can_build: boolean;
+}
+
 export interface HealthResponse {
   ok: boolean;
   status: string;
   version?: string;
   sqlite: SQLiteHealth;
   plugins: Record<string, PluginHealthStatus>;
+  sandbox_image?: SandboxImageStatus;
 }
 
 export interface Run {
@@ -193,6 +202,8 @@ export interface ProjectConfig {
 export interface SandboxConfig {
   devcontainer_dir: string;
   image?: string;
+  toolchains?: string[];
+  extra_packages?: string[];
   cpu_limit: string;
   memory_limit: string;
   io_weight: number;
@@ -340,6 +351,7 @@ export interface ConfigResponse {
   git_signing?: GitSigningStatus | null;
   changed_sections?: string[];
   restart_required?: string[];
+  sandbox_image?: SandboxImageStatus;
 }
 
 export type ConfigUpdatePayload = Partial<Omit<FactoryConfig, "risk_policy">>;
@@ -743,6 +755,16 @@ export class FactoryAPIClient {
     });
   }
 
+  fetchSandboxStatus(): Promise<SandboxImageStatus> {
+    return this.request<SandboxImageStatus>("/api/v1/sandbox/status");
+  }
+
+  buildSandboxImage(): Promise<SandboxImageStatus> {
+    return this.request<SandboxImageStatus>("/api/v1/sandbox/build", {
+      method: "POST",
+    });
+  }
+
   fetchPlugins(): Promise<PluginsResponse> {
     return this.request<PluginsResponse>("/api/v1/plugins");
   }
@@ -839,6 +861,8 @@ export const updateKnob = (key: string, value: number) =>
 export const fetchConfig = () => defaultAPIClient.fetchConfig();
 export const updateConfig = (payload: ConfigUpdatePayload) =>
   defaultAPIClient.updateConfig(payload);
+export const fetchSandboxStatus = () => defaultAPIClient.fetchSandboxStatus();
+export const buildSandboxImage = () => defaultAPIClient.buildSandboxImage();
 export const fetchPlugins = () => defaultAPIClient.fetchPlugins();
 export const fetchWidgets = (range?: string) =>
   defaultAPIClient.fetchWidgets(range);

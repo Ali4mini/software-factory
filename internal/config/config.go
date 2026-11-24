@@ -75,6 +75,8 @@ type ProjectConfig struct {
 type SandboxConfig struct {
 	DevcontainerDir string        `yaml:"devcontainer_dir" json:"devcontainer_dir"`
 	Image           string        `yaml:"image,omitempty" json:"image,omitempty"`
+	Toolchains      []string      `yaml:"toolchains,omitempty" json:"toolchains,omitempty"`
+	ExtraPackages   []string      `yaml:"extra_packages,omitempty" json:"extra_packages,omitempty"`
 	CPULimit        string        `yaml:"cpu_limit" json:"cpu_limit"`
 	MemoryLimit     string        `yaml:"memory_limit" json:"memory_limit"`
 	IOWeight        int           `yaml:"io_weight" json:"io_weight"`

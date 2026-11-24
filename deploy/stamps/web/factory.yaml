@@ -11,6 +11,19 @@ project:
 
 sandbox:
   devcontainer_dir: ".devcontainer"
+  image: "{{.SandboxImage}}"
+{{- if .Toolchains }}
+  toolchains:
+{{- range .Toolchains }}
+    - "{{.}}"
+{{- end }}
+{{- end }}
+{{- if .ExtraPackages }}
+  extra_packages:
+{{- range .ExtraPackages }}
+    - "{{.}}"
+{{- end }}
+{{- end }}
   cpu_limit: "2.0"
   memory_limit: "4g"
   io_weight: 100
