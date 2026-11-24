@@ -337,3 +337,49 @@ func assertComposeWithCacheAndDashboard(t *testing.T, composePath, expectedName,
 		}
 	}
 }
+
+func TestStamp_AllTemplatesUseTwoTierSolReasoningEffortShape(t *testing.T) {
+	for _, tmpl := range []string{"web", "android", "cpp"} {
+		t.Run(tmpl, func(t *testing.T) {
+			outDir := filepath.Join(t.TempDir(), "stamped-"+tmpl)
+			var stdout, stderr bytes.Buffer
+			code := runCLI([]string{
+				"stamp",
+				"--template", tmpl,
+				"--project", "pilot-" + tmpl,
+				"--repo", "acme/pilot-" + tmpl,
+				"--out", outDir,
+			}, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("stamp %s exited %d, stderr=%s", tmpl, code, stderr.String())
+			}
+
+			cfg, err := config.Load(filepath.Join(outDir, "factory.yaml"))
+			if err != nil {
+				t.Fatalf("config.Load(%s) error = %v", tmpl, err)
+			}
+
+			for _, role := range []struct {
+				name string
+				cfg  config.RoleConfig
+			}{
+				{name: "planner", cfg: cfg.Crew.Planner},
+				{name: "coder", cfg: cfg.Crew.Coder},
+				{name: "reviewer", cfg: cfg.Crew.Reviewer},
+			} {
+				if role.cfg.Harness != "codex" {
+					t.Errorf("%s.%s.harness = %q, want codex", tmpl, role.name, role.cfg.Harness)
+				}
+				if len(role.cfg.Tiers) != 2 {
+					t.Fatalf("%s.%s.tiers len = %d, want 2: %+v", tmpl, role.name, len(role.cfg.Tiers), role.cfg.Tiers)
+				}
+				if role.cfg.Tiers[0].Model != "sol-6.2" || role.cfg.Tiers[0].ReasoningEffort != "low" {
+					t.Errorf("%s.%s.tiers[0] = %+v, want sol-6.2/low", tmpl, role.name, role.cfg.Tiers[0])
+				}
+				if role.cfg.Tiers[1].Model != "sol-6.2" || role.cfg.Tiers[1].ReasoningEffort != "high" {
+					t.Errorf("%s.%s.tiers[1] = %+v, want sol-6.2/high", tmpl, role.name, role.cfg.Tiers[1])
+				}
+			}
+		})
+	}
+}

@@ -786,3 +786,160 @@ func TestLoadConfig_ExampleCursorCrew(t *testing.T) {
 		t.Fatalf("coder escalation = %+v", cfg.Crew.Coder.Tiers)
 	}
 }
+
+func TestConfig_ReasoningEffortAndHarnessArgs(t *testing.T) {
+	t.Run("valid reasoning_effort values and harness_args", func(t *testing.T) {
+		yml := `
+api_version: v1
+project:
+  name: komak
+  repo: owner/komak
+verify:
+  test: "go test ./..."
+  lint: "golangci-lint run"
+crew:
+  planner:
+    harness: codex
+    harness_args: ["--no-daemon"]
+    tiers:
+      - { model: sol-6.2, reasoning_effort: low }
+      - { model: sol-6.2, reasoning_effort: high }
+  coder:
+    harness: codex
+    harness_args: ["--no-daemon", "--profile", "ci"]
+    tiers:
+      - { model: sol-6.2, reasoning_effort: low }
+      - { model: sol-6.2, reasoning_effort: medium }
+      - { model: sol-6.2, reasoning_effort: high }
+  reviewer:
+    harness: codex
+    tiers:
+      - { model: sol-6.2 }
+retro:
+  enabled: true
+  harness: codex
+  model: sol-6.2
+  reasoning_effort: medium
+  harness_args: ["--no-daemon"]
+`
+		p := writeTempFile(t, "factory.yaml", yml)
+		cfg, err := Load(p)
+		if err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+
+		if len(cfg.Crew.Planner.HarnessArgs) != 1 || cfg.Crew.Planner.HarnessArgs[0] != "--no-daemon" {
+			t.Errorf("Planner.HarnessArgs = %v, want [--no-daemon]", cfg.Crew.Planner.HarnessArgs)
+		}
+		if cfg.Crew.Planner.Tiers[0].ReasoningEffort != "low" || cfg.Crew.Planner.Tiers[1].ReasoningEffort != "high" {
+			t.Errorf("Planner.Tiers = %+v, want low/high reasoning_effort", cfg.Crew.Planner.Tiers)
+		}
+		if len(cfg.Crew.Coder.HarnessArgs) != 3 || cfg.Crew.Coder.HarnessArgs[0] != "--no-daemon" || cfg.Crew.Coder.HarnessArgs[2] != "ci" {
+			t.Errorf("Coder.HarnessArgs = %v, want [--no-daemon --profile ci]", cfg.Crew.Coder.HarnessArgs)
+		}
+		if cfg.Crew.Coder.Tiers[1].ReasoningEffort != "medium" {
+			t.Errorf("Coder.Tiers[1].ReasoningEffort = %q, want medium", cfg.Crew.Coder.Tiers[1].ReasoningEffort)
+		}
+		if cfg.Crew.Reviewer.Tiers[0].ReasoningEffort != "" {
+			t.Errorf("Reviewer.Tiers[0].ReasoningEffort = %q, want empty", cfg.Crew.Reviewer.Tiers[0].ReasoningEffort)
+		}
+		if len(cfg.Crew.Reviewer.HarnessArgs) != 0 {
+			t.Errorf("Reviewer.HarnessArgs = %v, want empty", cfg.Crew.Reviewer.HarnessArgs)
+		}
+		if cfg.Retro.ReasoningEffort != "medium" {
+			t.Errorf("Retro.ReasoningEffort = %q, want medium", cfg.Retro.ReasoningEffort)
+		}
+		if len(cfg.Retro.HarnessArgs) != 1 || cfg.Retro.HarnessArgs[0] != "--no-daemon" {
+			t.Errorf("Retro.HarnessArgs = %v, want [--no-daemon]", cfg.Retro.HarnessArgs)
+		}
+	})
+
+	invalidCases := []struct {
+		name string
+		yml  string
+	}{
+		{
+			name: "invalid coder tier reasoning_effort",
+			yml: `
+api_version: v1
+project: { name: app, repo: owner/app }
+verify: { test: "go test ./...", lint: "golangci-lint run" }
+crew:
+  planner: { tiers: [{ model: sol-6.2 }] }
+  coder:
+    harness: codex
+    tiers:
+      - { model: sol-6.2, reasoning_effort: turbo }
+  reviewer: { tiers: [{ model: sol-6.2 }] }
+`,
+		},
+		{
+			name: "opencode tier cannot set reasoning_effort",
+			yml: `
+api_version: v1
+project: { name: app, repo: owner/app }
+verify: { test: "go test ./...", lint: "golangci-lint run" }
+crew:
+  planner:
+    harness: codex
+    tiers:
+      - { model: sol-6.2, harness: opencode, reasoning_effort: high }
+  coder: { tiers: [{ model: sol-6.2 }] }
+  reviewer: { tiers: [{ model: sol-6.2 }] }
+`,
+		},
+		{
+			name: "pi role cannot set reasoning_effort",
+			yml: `
+api_version: v1
+project: { name: app, repo: owner/app }
+verify: { test: "go test ./...", lint: "golangci-lint run" }
+crew:
+  planner: { tiers: [{ model: sol-6.2 }] }
+  coder:
+    harness: pi
+    tiers:
+      - { model: deepseek-chat, reasoning_effort: low }
+  reviewer: { tiers: [{ model: sol-6.2 }] }
+`,
+		},
+		{
+			name: "reasoning_effort is case-sensitive",
+			yml: `
+api_version: v1
+project: { name: app, repo: owner/app }
+verify: { test: "go test ./...", lint: "golangci-lint run" }
+crew:
+  planner: { harness: codex, tiers: [{ model: sol-6.2, reasoning_effort: Low }] }
+  coder: { tiers: [{ model: sol-6.2 }] }
+  reviewer: { tiers: [{ model: sol-6.2 }] }
+`,
+		},
+		{
+			name: "invalid retro reasoning_effort",
+			yml: `
+api_version: v1
+project: { name: app, repo: owner/app }
+verify: { test: "go test ./...", lint: "golangci-lint run" }
+crew:
+  planner: { tiers: [{ model: sol-6.2 }] }
+  coder: { tiers: [{ model: sol-6.2 }] }
+  reviewer: { tiers: [{ model: sol-6.2 }] }
+retro:
+  enabled: true
+  harness: codex
+  model: sol-6.2
+  reasoning_effort: extreme
+`,
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeTempFile(t, "factory.yaml", tc.yml)
+			if _, err := Load(p); err == nil {
+				t.Fatalf("Load() expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}

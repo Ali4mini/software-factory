@@ -41,6 +41,13 @@ func (a *PiAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) {
 	if inv.MaxTurns < 0 {
 		return CommandSpec{}, fmt.Errorf("pi adapter: max_turns must be >= 0, got %d", inv.MaxTurns)
 	}
+	effort, err := validateReasoningEffort(inv.ReasoningEffort)
+	if err != nil {
+		return CommandSpec{}, fmt.Errorf("pi adapter: %w", err)
+	}
+	if effort != "" {
+		return CommandSpec{}, fmt.Errorf("pi adapter: reasoning_effort %q is not supported", effort)
+	}
 	model := strings.TrimSpace(inv.Model)
 	if model == "" {
 		return CommandSpec{}, errors.New("pi adapter: model is required")
@@ -60,7 +67,11 @@ func (a *PiAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) {
 	}
 	env = withMCPConfigEnv(env, inv)
 
-	args := []string{"pi", "--print", "--model", model, "--output-format", "json", "--"}
+	args := []string{"pi", "--print", "--model", model, "--output-format", "json"}
+	if extra := CompactArgs(inv.HarnessArgs); len(extra) > 0 {
+		args = append(args, extra...)
+	}
+	args = append(args, "--")
 	var cmd []string
 	if prompt != "" {
 		cmd = append(args, prompt)

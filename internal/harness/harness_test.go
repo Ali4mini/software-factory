@@ -671,3 +671,152 @@ func assertSubsequence(t *testing.T, haystack []string, needle []string) {
 	}
 	t.Fatalf("command %v does not contain contiguous subsequence %v", haystack, needle)
 }
+
+func TestAdapters_ReasoningEffortAndHarnessArgs(t *testing.T) {
+	t.Run("codex maps reasoning_effort and appends harness_args before prompt", func(t *testing.T) {
+		adapter := NewCodexAdapter()
+
+		lowCmd, err := adapter.BuildCommand(Invocation{
+			Model:           "sol-6.2",
+			ReasoningEffort: "low",
+			HarnessArgs:     []string{"--no-daemon"},
+			WorkDir:         "/workspace",
+			PromptFile:      "/workspace/.factory/prompt.txt",
+		})
+		if err != nil {
+			t.Fatalf("BuildCommand(low) error = %v", err)
+		}
+		highCmd, err := adapter.BuildCommand(Invocation{
+			Model:           "sol-6.2",
+			ReasoningEffort: "high",
+			HarnessArgs:     []string{"--no-daemon"},
+			WorkDir:         "/workspace",
+			PromptFile:      "/workspace/.factory/prompt.txt",
+		})
+		if err != nil {
+			t.Fatalf("BuildCommand(high) error = %v", err)
+		}
+
+		if slices.Equal(lowCmd, highCmd) {
+			t.Fatalf("expected low and high reasoning_effort invocations to differ, both got %v", lowCmd)
+		}
+		assertSubsequence(t, lowCmd, []string{
+			"--model", "sol-6.2",
+			"-c", "model_reasoning_effort=low",
+			"--json",
+			"--cd", "/workspace",
+			"--no-daemon",
+			"-",
+		})
+		assertSubsequence(t, highCmd, []string{
+			"--model", "sol-6.2",
+			"-c", "model_reasoning_effort=high",
+			"--json",
+			"--cd", "/workspace",
+			"--no-daemon",
+			"-",
+		})
+	})
+
+	t.Run("claude-code maps reasoning_effort to --effort and appends harness_args", func(t *testing.T) {
+		adapter := NewClaudeCodeAdapter()
+
+		lowCmd, err := adapter.BuildCommand(Invocation{
+			Model:           "claude-sonnet-4-6",
+			ReasoningEffort: "low",
+			HarnessArgs:     []string{"--verbose"},
+		})
+		if err != nil {
+			t.Fatalf("BuildCommand(low) error = %v", err)
+		}
+		highCmd, err := adapter.BuildCommand(Invocation{
+			Model:           "claude-sonnet-4-6",
+			ReasoningEffort: "high",
+			HarnessArgs:     []string{"--verbose"},
+		})
+		if err != nil {
+			t.Fatalf("BuildCommand(high) error = %v", err)
+		}
+		if slices.Equal(lowCmd, highCmd) {
+			t.Fatalf("expected claude low and high invocations to differ, both got %v", lowCmd)
+		}
+		assertSubsequence(t, lowCmd, []string{"--model", "claude-sonnet-4-6", "--effort", "low", "--verbose"})
+		assertSubsequence(t, highCmd, []string{"--model", "claude-sonnet-4-6", "--effort", "high", "--verbose"})
+	})
+
+	t.Run("opencode refuses reasoning_effort and inserts harness_args before separator", func(t *testing.T) {
+		adapter := NewOpenCodeAdapter()
+		if _, err := adapter.BuildCommand(Invocation{
+			Model:           "deepseek-reasoner",
+			Prompt:          "fix tests",
+			ReasoningEffort: "high",
+		}); err == nil {
+			t.Fatal("expected opencode to reject reasoning_effort")
+		}
+		cmd, err := adapter.BuildCommand(Invocation{
+			Model:       "deepseek-reasoner",
+			Prompt:      "fix tests",
+			HarnessArgs: []string{"--no-daemon", "", "--timeout", "60"},
+		})
+		if err != nil {
+			t.Fatalf("BuildCommand() error = %v", err)
+		}
+		want := []string{
+			"opencode", "run",
+			"--model", "deepseek-reasoner",
+			"--format", "json",
+			"--no-daemon", "--timeout", "60",
+			"--", "fix tests",
+		}
+		if !slices.Equal(cmd, want) {
+			t.Fatalf("BuildCommand() = %v, want %v", cmd, want)
+		}
+	})
+
+	t.Run("pi refuses reasoning_effort and inserts harness_args before separator", func(t *testing.T) {
+		adapter := NewPiAdapter()
+		if _, err := adapter.BuildCommand(Invocation{
+			Model:           "deepseek-chat",
+			Prompt:          "fix tests",
+			ReasoningEffort: "medium",
+		}); err == nil {
+			t.Fatal("expected pi to reject reasoning_effort")
+		}
+		cmd, err := adapter.BuildCommand(Invocation{
+			Model:       "deepseek-chat",
+			Prompt:      "fix tests",
+			HarnessArgs: []string{"--no-daemon"},
+		})
+		if err != nil {
+			t.Fatalf("BuildCommand() error = %v", err)
+		}
+		want := []string{
+			"pi", "--print",
+			"--model", "deepseek-chat",
+			"--output-format", "json",
+			"--no-daemon",
+			"--", "fix tests",
+		}
+		if !slices.Equal(cmd, want) {
+			t.Fatalf("BuildCommand() = %v, want %v", cmd, want)
+		}
+	})
+
+	t.Run("all adapters reject invalid reasoning_effort", func(t *testing.T) {
+		adapters := []Adapter{
+			NewCodexAdapter(),
+			NewClaudeCodeAdapter(),
+			NewOpenCodeAdapter(),
+			NewPiAdapter(),
+		}
+		for _, a := range adapters {
+			if _, err := a.BuildCommand(Invocation{
+				Model:           "sol-6.2",
+				Prompt:          "hello",
+				ReasoningEffort: "ultra",
+			}); err == nil {
+				t.Errorf("%s: expected error for invalid reasoning_effort, got nil", a.Name())
+			}
+		}
+	})
+}

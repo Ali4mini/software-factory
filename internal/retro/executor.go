@@ -1551,10 +1551,12 @@ func (c *pluginRetroClassifier) Classify(ctx context.Context, req ClassifyReques
 	defer func() { _ = os.Remove(hostPromptPath) }()
 
 	inv := harness.Invocation{
-		PromptFile: containerPromptPath,
-		Model:      model,
-		WorkDir:    containerWorkDir,
-		Env:        harness.WithProcessCursorAPIKey(nil),
+		PromptFile:      containerPromptPath,
+		Model:           model,
+		ReasoningEffort: strings.TrimSpace(c.cfg.Retro.ReasoningEffort),
+		HarnessArgs:     harness.CompactArgs(c.cfg.Retro.HarnessArgs),
+		WorkDir:         containerWorkDir,
+		Env:             harness.WithProcessCursorAPIKey(nil),
 	}
 	var (
 		cmd      []string

@@ -91,6 +91,8 @@ crew:
   planner:
     plugin: builtin/planner
     harness: claude-code         # claude-code | codex | opencode | pi | antigravity | cursor
+    # harness_args are for this harness only. A tier that sets its own harness does not inherit them.
+    # reasoning_effort is lowercase low|medium|high and is accepted only by codex and claude-code.
     tiers:
       - { model: claude-sonnet-4-6 }
       - { model: claude-opus-4-6 }

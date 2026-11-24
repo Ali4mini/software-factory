@@ -41,6 +41,13 @@ func (a *OpenCodeAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) 
 	if inv.MaxTurns < 0 {
 		return CommandSpec{}, fmt.Errorf("opencode adapter: max_turns must be >= 0, got %d", inv.MaxTurns)
 	}
+	effort, err := validateReasoningEffort(inv.ReasoningEffort)
+	if err != nil {
+		return CommandSpec{}, fmt.Errorf("opencode adapter: %w", err)
+	}
+	if effort != "" {
+		return CommandSpec{}, fmt.Errorf("opencode adapter: reasoning_effort %q is not supported", effort)
+	}
 	model := strings.TrimSpace(inv.Model)
 	if model == "" {
 		return CommandSpec{}, errors.New("opencode adapter: model is required")
@@ -60,7 +67,11 @@ func (a *OpenCodeAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) 
 	}
 	env = withMCPConfigEnv(env, inv)
 
-	args := []string{"opencode", "run", "--model", model, "--format", "json", "--"}
+	args := []string{"opencode", "run", "--model", model, "--format", "json"}
+	if extra := CompactArgs(inv.HarnessArgs); len(extra) > 0 {
+		args = append(args, extra...)
+	}
+	args = append(args, "--")
 	var cmd []string
 	if prompt != "" {
 		cmd = append(args, prompt)
