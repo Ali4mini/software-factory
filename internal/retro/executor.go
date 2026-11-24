@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -152,6 +153,7 @@ type ExecutorDeps struct {
 	Repo         RepoActions
 	Verify       VerifyRunner
 	Workspace    WorkspaceManager
+	ArtifactDir  string
 	GitHubToken  string
 	RepoHTTPS    string
 	GitHubPlugin string
@@ -173,22 +175,23 @@ type ActionOutcome struct {
 
 // RetroSummary summarizes a completed scan or apply retro execution.
 type RetroSummary struct {
-	RunID              string                     `json:"run_id"`
-	Mode               string                     `json:"mode"`
-	TriggerActor       string                     `json:"trigger_actor"`
-	ClustersFound      int                        `json:"clusters_found"`
-	WeeklyPRCap        int                        `json:"weekly_pr_cap"`
-	WeeklyPRsUsed      int                        `json:"weekly_prs_used"`
-	WeeklyPRsRemaining int                        `json:"weekly_prs_remaining"`
-	PRsOpened          int                        `json:"prs_opened"`
-	ProjectIssuesFiled int                        `json:"project_issues_filed"`
-	CoreIssuesFiled    int                        `json:"core_issues_filed"`
-	DowngradedToIssue  int                        `json:"downgraded_to_issue"`
-	VerifyFailures     int                        `json:"verify_failures"`
-	SkippedDuplicates  int                        `json:"skipped_duplicates"`
-	Clusters           []Cluster                  `json:"clusters,omitempty"`
-	Proposals          []pluginhost.RetroProposal `json:"proposals,omitempty"`
-	Results            []ActionOutcome            `json:"results,omitempty"`
+	RunID               string                     `json:"run_id"`
+	Mode                string                     `json:"mode"`
+	TriggerActor        string                     `json:"trigger_actor"`
+	ClustersFound       int                        `json:"clusters_found"`
+	WeeklyPRCap         int                        `json:"weekly_pr_cap"`
+	WeeklyPRsUsed       int                        `json:"weekly_prs_used"`
+	WeeklyPRsRemaining  int                        `json:"weekly_prs_remaining"`
+	PRsOpened           int                        `json:"prs_opened"`
+	ProjectIssuesFiled  int                        `json:"project_issues_filed"`
+	CoreIssuesFiled     int                        `json:"core_issues_filed"`
+	DowngradedToIssue   int                        `json:"downgraded_to_issue"`
+	VerifyFailures      int                        `json:"verify_failures"`
+	SkippedDuplicates   int                        `json:"skipped_duplicates"`
+	RawOutputArtifactID string                     `json:"raw_output_artifact_id,omitempty"`
+	Clusters            []Cluster                  `json:"clusters,omitempty"`
+	Proposals           []pluginhost.RetroProposal `json:"proposals,omitempty"`
+	Results             []ActionOutcome            `json:"results,omitempty"`
 }
 
 // Executor runs retrospective analysis, invokes the retro agent classifier,
@@ -204,6 +207,7 @@ type Executor struct {
 	repo         RepoActions
 	verify       VerifyRunner
 	workspace    WorkspaceManager
+	artifactDir  string
 	githubToken  string
 	repoHTTPS    string
 	githubPlugin string
@@ -260,13 +264,20 @@ func NewExecutor(deps ExecutorDeps) *Executor {
 			githubPlugin: ghPlugin,
 		}
 	}
+	artifactDir := strings.TrimSpace(deps.ArtifactDir)
+	if artifactDir == "" {
+		artifactDir = filepath.Join(os.TempDir(), "factory-artifacts")
+	}
+
 	classifier := deps.Classifier
 	if classifier == nil && deps.Host != nil {
 		classifier = &pluginRetroClassifier{
 			cfg:         deps.Config,
+			store:       deps.Store,
 			plugins:     deps.Host,
 			sandbox:     deps.Sandbox,
 			harnesses:   harnesses,
+			artifactDir: artifactDir,
 			retroPlugin: retroPlugin,
 			repoHTTPS:   repoHTTPS,
 			githubToken: deps.GitHubToken,
@@ -284,6 +295,7 @@ func NewExecutor(deps ExecutorDeps) *Executor {
 		repo:         repo,
 		verify:       verify,
 		workspace:    workspace,
+		artifactDir:  artifactDir,
 		githubToken:  deps.GitHubToken,
 		repoHTTPS:    repoHTTPS,
 		githubPlugin: ghPlugin,
@@ -344,6 +356,8 @@ func (e *Executor) RunRetro(ctx context.Context, triggerActor string, mode strin
 		WeeklyPRsRemaining: maxInt(0, prCap-prsUsed),
 	}
 
+	e.pruneRetroRawOutputs(ctx)
+
 	e.appendEvent(ctx, "retro_run_started", actorType, actorID, map[string]any{
 		"retro_run_id":    runID,
 		"mode":            normMode,
@@ -352,12 +366,19 @@ func (e *Executor) RunRetro(ctx context.Context, triggerActor string, mode strin
 	})
 
 	finishWithError := func(err error) (RetroSummary, error) {
-		e.appendEvent(context.Background(), "retro_run_finished", actorType, actorID, map[string]any{
+		payload := map[string]any{
 			"retro_run_id": runID,
 			"mode":         normMode,
 			"status":       "failed",
 			"error":        err.Error(),
-		})
+		}
+		if rawArt := e.findLatestRawOutputArtifact(context.Background(), runID); rawArt != nil {
+			summary.RawOutputArtifactID = rawArt.ID
+			payload["raw_output_artifact_id"] = rawArt.ID
+			payload["raw_output_artifact_kind"] = rawArt.Kind
+			payload["raw_output_artifact_path"] = rawArt.ContentPath
+		}
+		e.appendEvent(context.Background(), "retro_run_finished", actorType, actorID, payload)
 		return summary, err
 	}
 
@@ -409,6 +430,11 @@ func (e *Executor) RunRetro(ctx context.Context, triggerActor string, mode strin
 		return finishWithError(fmt.Errorf("retro: classify clusters: %w", err))
 	}
 
+	rawArt := e.findLatestRawOutputArtifact(ctx, runID)
+	if rawArt != nil {
+		summary.RawOutputArtifactID = rawArt.ID
+	}
+
 	// Normalize core_repo guardrails in proposals preview as well.
 	normalizedProposals := make([]pluginhost.RetroProposal, 0, len(proposals))
 	for _, p := range proposals {
@@ -444,13 +470,19 @@ func (e *Executor) RunRetro(ctx context.Context, triggerActor string, mode strin
 			"clusters_found":  len(clusters),
 			"proposals_count": len(normalizedProposals),
 		})
-		e.appendEvent(ctx, "retro_run_finished", actorType, actorID, map[string]any{
+		finishedPayload := map[string]any{
 			"retro_run_id":    runID,
 			"mode":            normMode,
 			"status":          "completed",
 			"clusters_found":  len(clusters),
 			"proposals_count": len(normalizedProposals),
-		})
+		}
+		if rawArt != nil {
+			finishedPayload["raw_output_artifact_id"] = rawArt.ID
+			finishedPayload["raw_output_artifact_kind"] = rawArt.Kind
+			finishedPayload["raw_output_artifact_path"] = rawArt.ContentPath
+		}
+		e.appendEvent(ctx, "retro_run_finished", actorType, actorID, finishedPayload)
 		return summary, nil
 	}
 
@@ -732,7 +764,7 @@ func (e *Executor) RunRetro(ctx context.Context, triggerActor string, mode strin
 	summary.WeeklyPRsUsed = prsUsed
 	summary.WeeklyPRsRemaining = maxInt(0, prCap-prsUsed)
 
-	e.appendEvent(ctx, "retro_run_finished", actorType, actorID, map[string]any{
+	finishedPayload := map[string]any{
 		"retro_run_id":         runID,
 		"mode":                 normMode,
 		"status":               "completed",
@@ -744,7 +776,13 @@ func (e *Executor) RunRetro(ctx context.Context, triggerActor string, mode strin
 		"verify_failures":      summary.VerifyFailures,
 		"weekly_pr_cap":        summary.WeeklyPRCap,
 		"weekly_prs_used":      summary.WeeklyPRsUsed,
-	})
+	}
+	if rawArt != nil {
+		finishedPayload["raw_output_artifact_id"] = rawArt.ID
+		finishedPayload["raw_output_artifact_kind"] = rawArt.Kind
+		finishedPayload["raw_output_artifact_path"] = rawArt.ContentPath
+	}
+	e.appendEvent(ctx, "retro_run_finished", actorType, actorID, finishedPayload)
 
 	return summary, nil
 }
@@ -1468,11 +1506,54 @@ func (a *pluginRepoActions) CreateIssue(ctx context.Context, in CreateIssueInput
 	}, nil
 }
 
+func (e *Executor) pruneRetroRawOutputs(ctx context.Context) {
+	if e == nil || e.store == nil {
+		return
+	}
+	now := time.Now().UTC()
+	if e.now != nil {
+		now = e.now().UTC()
+	}
+	cutoff := now.Add(-store.RetroRawOutputRetention)
+	removed, err := e.store.DeleteRetroRawOutputsOlderThan(ctx, cutoff)
+	if err != nil {
+		e.logger.Warn("failed to prune retro raw output artifacts", "error", err)
+		return
+	}
+	for _, art := range removed {
+		if path := strings.TrimSpace(art.ContentPath); path != "" {
+			if rmErr := os.Remove(path); rmErr != nil && !os.IsNotExist(rmErr) {
+				e.logger.Warn("failed to remove pruned retro raw output file", "path", path, "error", rmErr)
+			}
+		}
+	}
+}
+
+func (e *Executor) findLatestRawOutputArtifact(ctx context.Context, runID string) *store.Artifact {
+	if e == nil || e.store == nil || strings.TrimSpace(runID) == "" {
+		return nil
+	}
+	arts, err := e.store.ListArtifacts(ctx, runID)
+	if err != nil {
+		return nil
+	}
+	var latest *store.Artifact
+	for i := range arts {
+		if arts[i].Kind == store.ArtifactKindRawOutput {
+			cp := arts[i]
+			latest = &cp
+		}
+	}
+	return latest
+}
+
 type pluginRetroClassifier struct {
 	cfg         *config.Config
+	store       *store.Store
 	plugins     PluginCaller
 	sandbox     SandboxBackend
 	harnesses   *harness.Registry
+	artifactDir string
 	retroPlugin string
 	repoHTTPS   string
 	githubToken string
@@ -1601,37 +1682,156 @@ func (c *pluginRetroClassifier) Classify(ctx context.Context, req ClassifyReques
 		DisableSigning: true,
 	})
 	if err != nil {
+		c.saveRawOutputArtifact(ctx, req.RunID, store.RawAgentOutput{
+			StepName:   "retro",
+			Harness:    harnessName,
+			Model:      model,
+			ExitCode:   execRes.ExitCode,
+			TimedOut:   execRes.TimedOut,
+			DurationMS: execRes.Duration.Milliseconds(),
+			Stdout:     execRes.Stdout,
+			Stderr:     execRes.Stderr,
+			Error:      err.Error(),
+		})
 		return nil, fmt.Errorf("run retro in sandbox: %w", err)
 	}
 
 	hRes, parseErr := adapter.ParseOutput([]byte(execRes.Stdout), []byte(execRes.Stderr))
 	if parseErr != nil || strings.TrimSpace(execRes.Stdout) == "" || strings.TrimSpace(hRes.Output) == "" {
+		var retErr error
 		if execRes.TimedOut {
-			return nil, fmt.Errorf("retro harness timed out (exit_code=%d, parse_err=%v): %s", execRes.ExitCode, parseErr, strings.TrimSpace(execRes.Stderr))
+			retErr = fmt.Errorf("retro harness timed out (exit_code=%d, parse_err=%v): %s", execRes.ExitCode, parseErr, strings.TrimSpace(execRes.Stderr))
+		} else if execRes.ExitCode != 0 {
+			retErr = fmt.Errorf("retro harness failed (exit_code=%d, parse_err=%v): %s", execRes.ExitCode, parseErr, strings.TrimSpace(execRes.Stderr))
+		} else if parseErr != nil {
+			retErr = fmt.Errorf("parse retro harness output: %w", parseErr)
 		}
-		if execRes.ExitCode != 0 {
-			return nil, fmt.Errorf("retro harness failed (exit_code=%d, parse_err=%v): %s", execRes.ExitCode, parseErr, strings.TrimSpace(execRes.Stderr))
-		}
-		if parseErr != nil {
-			return nil, fmt.Errorf("parse retro harness output: %w", parseErr)
+		if retErr != nil {
+			c.saveRawOutputArtifact(ctx, req.RunID, store.RawAgentOutput{
+				StepName:   "retro",
+				Harness:    harnessName,
+				Model:      model,
+				ExitCode:   execRes.ExitCode,
+				TimedOut:   execRes.TimedOut,
+				DurationMS: execRes.Duration.Milliseconds(),
+				Stdout:     execRes.Stdout,
+				Stderr:     execRes.Stderr,
+				ParsedText: hRes.Output,
+				Error:      retErr.Error(),
+			})
+			return nil, retErr
 		}
 	}
 
 	usage := pluginhost.UsageFromHarness(hRes)
 	var parseRes pluginhost.AgentRunResult
-	if err := c.plugins.Call(ctx, c.retroPlugin, pluginhost.MethodAgentRun, pluginhost.AgentRunParams{
+	parsePluginErr := c.plugins.Call(ctx, c.retroPlugin, pluginhost.MethodAgentRun, pluginhost.AgentRunParams{
 		Mode:           "parse",
 		RunID:          req.RunID,
 		Step:           "retro",
 		RawAgentOutput: hRes.Output,
 		Usage:          &usage,
-	}, &parseRes); err != nil {
-		return nil, fmt.Errorf("retro parse: %w", err)
+	}, &parseRes)
+
+	rawPayload := store.RawAgentOutput{
+		StepName:   "retro",
+		Harness:    harnessName,
+		Model:      model,
+		ExitCode:   execRes.ExitCode,
+		TimedOut:   execRes.TimedOut,
+		DurationMS: execRes.Duration.Milliseconds(),
+		Stdout:     execRes.Stdout,
+		Stderr:     execRes.Stderr,
+		ParsedText: hRes.Output,
+	}
+	if parsePluginErr != nil {
+		rawPayload.Error = parsePluginErr.Error()
+	} else if parseRes.Status == "failed" {
+		rawPayload.Error = parseRes.Summary
+	}
+	c.saveRawOutputArtifact(ctx, req.RunID, rawPayload)
+
+	if parsePluginErr != nil {
+		return nil, fmt.Errorf("retro parse: %w", parsePluginErr)
 	}
 	if parseRes.Status == "failed" {
 		return nil, fmt.Errorf("retro plugin parse failed: %s", parseRes.Summary)
 	}
 	return parseRes.Proposals, nil
+}
+
+func (c *pluginRetroClassifier) saveRawOutputArtifact(ctx context.Context, runID string, payload store.RawAgentOutput) {
+	if c.store == nil || strings.TrimSpace(runID) == "" {
+		return
+	}
+	artifactDir := strings.TrimSpace(c.artifactDir)
+	if artifactDir == "" {
+		artifactDir = filepath.Join(os.TempDir(), "factory-artifacts")
+	}
+
+	if payload.TimedOut && payload.ExitCode == 0 {
+		payload.ExitCode = -1
+	}
+	stdoutBytes := len(payload.Stdout)
+	stderrBytes := len(payload.Stderr)
+	payload, storedTruncated := store.CapRawAgentOutput(payload)
+
+	rawJSON, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		c.logger.Warn("failed to marshal retro raw output", "run_id", runID, "error", err)
+		return
+	}
+
+	artID := newRetroID("art")
+	dir := filepath.Join(artifactDir, runID)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		c.logger.Warn("failed to create retro artifact dir", "run_id", runID, "error", err)
+		return
+	}
+	fileName := fmt.Sprintf("%s-%s.json", store.ArtifactKindRawOutput, artID)
+	fullPath := filepath.Join(dir, fileName)
+	if err := os.WriteFile(fullPath, rawJSON, 0o600); err != nil {
+		c.logger.Warn("failed to write retro raw output artifact", "run_id", runID, "error", err)
+		return
+	}
+
+	meta := map[string]any{
+		"step_name":    payload.StepName,
+		"harness":      payload.Harness,
+		"model":        payload.Model,
+		"exit_code":    payload.ExitCode,
+		"timed_out":    payload.TimedOut,
+		"stdout_bytes": stdoutBytes,
+		"stderr_bytes": stderrBytes,
+		"truncated":    storedTruncated,
+	}
+	if payload.Error != "" {
+		meta["error"] = payload.Error
+	}
+	metaJSON, err := json.Marshal(meta)
+	if err != nil {
+		metaJSON = []byte("{}")
+	}
+
+	saveCtx := ctx
+	var cancel context.CancelFunc
+	if saveCtx == nil || saveCtx.Err() != nil {
+		saveCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+	}
+
+	sum := sha256.Sum256(rawJSON)
+	if err := c.store.SaveArtifact(saveCtx, store.Artifact{
+		ID:           artID,
+		RunID:        runID,
+		Kind:         store.ArtifactKindRawOutput,
+		ContentPath:  fullPath,
+		SHA256:       hex.EncodeToString(sum[:]),
+		MetadataJSON: string(metaJSON),
+		CreatedAt:    time.Now().UTC(),
+	}); err != nil {
+		c.logger.Warn("failed to save retro raw output artifact record", "run_id", runID, "error", err)
+	}
 }
 
 func formatRetroPRBody(prop pluginhost.RetroProposal, cluster Cluster, report sandbox.VerifyReport, riskyLabel string) string {

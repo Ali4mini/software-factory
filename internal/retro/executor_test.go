@@ -2,6 +2,7 @@ package retro_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1218,11 +1219,20 @@ func TestExecutor_PatchAndSymlinkHardening(t *testing.T) {
 
 type mockPluginCaller struct {
 	preparePrompt string
+	parseStatus   string
+	parseSummary  string
 }
 
 func (m *mockPluginCaller) Call(_ context.Context, _, method string, params, out any) error {
 	if method == pluginhost.MethodAgentRun {
 		if res, ok := out.(*pluginhost.AgentRunResult); ok {
+			if p, ok := params.(pluginhost.AgentRunParams); ok && p.Mode == "parse" && m.parseStatus != "" {
+				*res = pluginhost.AgentRunResult{
+					Status:  m.parseStatus,
+					Summary: m.parseSummary,
+				}
+				return nil
+			}
 			*res = pluginhost.AgentRunResult{
 				Status: "ok",
 				Prompt: m.preparePrompt,
@@ -1437,6 +1447,122 @@ func TestExecutor_ForwardsReasoningEffortAndHarnessArgs(t *testing.T) {
 	if !hasNoDaemon {
 		t.Fatalf("expected --no-daemon in retro codex command, got %v", cmd)
 	}
+}
+
+func TestExecutor_PluginClassifierPersistsRawOutputArtifact(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+
+	t.Run("persists raw_output artifact on successful retro run", func(t *testing.T) {
+		t.Parallel()
+		st := openRetroTestStore(t)
+		seedRecurringFailureCluster(t, st, "rawok", 710, "raw output success", 3, now.Add(-2*time.Hour))
+
+		reg := harness.NewRegistry()
+		_ = reg.Register(fakeCommandSpecAdapter{})
+		cfg := testRetroConfig()
+		cfg.Retro.Harness = "spec-harness"
+		cfg.Retro.Model = "spec-model"
+
+		artifactsDir := filepath.Join(t.TempDir(), "artifacts")
+		sb := &mockSandboxBackend{
+			rootDir: t.TempDir(),
+			execRes: sandbox.ExecResult{
+				ExitCode: 0,
+				Stdout:   `{"proposals":[],"note":"retro-complete-raw-output"}`,
+				Stderr:   "retro-stderr-info",
+			},
+		}
+		executor := retro.NewExecutor(retro.ExecutorDeps{
+			Store:       st,
+			Config:      cfg,
+			Host:        &mockPluginCaller{preparePrompt: "analyze"},
+			Sandbox:     sb,
+			Harnesses:   reg,
+			Repo:        &mockRepoActions{},
+			ArtifactDir: artifactsDir,
+		})
+
+		summary, err := executor.RunRetro(ctx, "alireza", "scan")
+		if err != nil {
+			t.Fatalf("RunRetro(scan) error = %v", err)
+		}
+		if summary.RawOutputArtifactID == "" {
+			t.Fatalf("expected summary.RawOutputArtifactID to be set")
+		}
+
+		arts, err := st.ListArtifacts(ctx, summary.RunID)
+		if err != nil || len(arts) != 1 {
+			t.Fatalf("ListArtifacts(%s) = %+v, err=%v", summary.RunID, arts, err)
+		}
+		if arts[0].ID != summary.RawOutputArtifactID || arts[0].Kind != store.ArtifactKindRawOutput {
+			t.Fatalf("unexpected retro artifact: %+v", arts[0])
+		}
+		data, err := os.ReadFile(arts[0].ContentPath)
+		if err != nil {
+			t.Fatalf("read retro raw_output artifact: %v", err)
+		}
+		var payload store.RawAgentOutput
+		if err := json.Unmarshal(data, &payload); err != nil {
+			t.Fatalf("unmarshal retro raw_output: %v", err)
+		}
+		if payload.StepName != "retro" || !strings.Contains(payload.Stdout, "retro-complete-raw-output") || payload.Stderr != "retro-stderr-info" {
+			t.Fatalf("unexpected retro raw_output payload: %+v", payload)
+		}
+	})
+
+	t.Run("persists raw_output artifact on non-zero exit failure", func(t *testing.T) {
+		t.Parallel()
+		st := openRetroTestStore(t)
+		seedRecurringFailureCluster(t, st, "rawfail", 720, "raw output failure", 3, now.Add(-2*time.Hour))
+
+		artifactsDir := filepath.Join(t.TempDir(), "artifacts")
+		sb := &mockSandboxBackend{
+			rootDir: t.TempDir(),
+			execRes: sandbox.ExecResult{
+				ExitCode: 2,
+				Stdout:   "unparseable retro prose response",
+				Stderr:   "harness exited with status 2",
+			},
+		}
+		executor := retro.NewExecutor(retro.ExecutorDeps{
+			Store:  st,
+			Config: testRetroConfig(),
+			Host: &mockPluginCaller{
+				preparePrompt: "analyze",
+				parseStatus:   "failed",
+				parseSummary:  "failed to parse retro output: no JSON block",
+			},
+			Sandbox:     sb,
+			Repo:        &mockRepoActions{},
+			ArtifactDir: artifactsDir,
+		})
+
+		summary, err := executor.RunRetro(ctx, "alireza", "scan")
+		if err == nil {
+			t.Fatalf("expected error on non-zero retro exit")
+		}
+		if summary.RawOutputArtifactID == "" {
+			t.Fatalf("expected summary.RawOutputArtifactID to be populated on failure")
+		}
+
+		art, err := st.GetArtifact(ctx, summary.RawOutputArtifactID)
+		if err != nil {
+			t.Fatalf("GetArtifact(%s) failed: %v", summary.RawOutputArtifactID, err)
+		}
+		data, err := os.ReadFile(art.ContentPath)
+		if err != nil {
+			t.Fatalf("read failed retro artifact: %v", err)
+		}
+		var payload store.RawAgentOutput
+		if err := json.Unmarshal(data, &payload); err != nil {
+			t.Fatalf("unmarshal failed retro raw_output: %v", err)
+		}
+		if payload.ExitCode != 2 || payload.Stdout != "unparseable retro prose response" || payload.Stderr != "harness exited with status 2" {
+			t.Fatalf("unexpected failed retro raw_output payload: %+v", payload)
+		}
+	})
 }
 
 

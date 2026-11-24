@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	defaultRetroActionLimit = 50
-	maxRetroRunBodyBytes    = 64 * 1024
+	defaultRetroActionLimit     = 50
+	defaultRetroRecentRunsLimit = 20
+	maxRetroRunBodyBytes        = 64 * 1024
 )
 
 // RetroRunner abstracts *retro.Executor for manual HTTP triggers.
@@ -37,6 +38,17 @@ var (
 	_ RetroRunningChecker = (*retro.Executor)(nil)
 )
 
+// RetroRecentRun summarizes a recent retro run (succeeded or failed) along with
+// its raw agent output artifact reference when captured.
+type RetroRecentRun struct {
+	RunID               string    `json:"run_id"`
+	Mode                string    `json:"mode,omitempty"`
+	Status              string    `json:"status"`
+	Error               string    `json:"error,omitempty"`
+	RawOutputArtifactID string    `json:"raw_output_artifact_id,omitempty"`
+	CreatedAt           time.Time `json:"created_at"`
+}
+
 // RetroStatusResponse is returned by GET /api/v1/retro.
 type RetroStatusResponse struct {
 	Enabled       bool                `json:"enabled"`
@@ -47,6 +59,7 @@ type RetroStatusResponse struct {
 	PRsUsedLast7d int                 `json:"prs_used_last_7d"`
 	CapRemaining  int                 `json:"cap_remaining"`
 	Actions       []store.RetroAction `json:"actions"`
+	RecentRuns    []RetroRecentRun    `json:"recent_runs"`
 	Running       bool                `json:"running"`
 }
 
@@ -115,6 +128,8 @@ func (s *Server) handleGetRetro(w http.ResponseWriter, r *http.Request) {
 		capRemaining = 0
 	}
 
+	recentRuns := s.loadRecentRetroRuns(r.Context(), defaultRetroRecentRunsLimit)
+
 	writeJSON(w, http.StatusOK, RetroStatusResponse{
 		Enabled:       retroCfg.Enabled,
 		ScanCron:      retroCfg.ScanCron,
@@ -124,8 +139,47 @@ func (s *Server) handleGetRetro(w http.ResponseWriter, r *http.Request) {
 		PRsUsedLast7d: prsUsed,
 		CapRemaining:  capRemaining,
 		Actions:       actions,
+		RecentRuns:    recentRuns,
 		Running:       s.isRetroRunning(),
 	})
+}
+
+func (s *Server) loadRecentRetroRuns(ctx context.Context, limit int) []RetroRecentRun {
+	events, err := s.store.ListEventsByType(ctx, "retro_run_finished", limit)
+	if err != nil {
+		s.logger.Warn("list retro_run_finished events failed", "error", err)
+		return []RetroRecentRun{}
+	}
+	runs := make([]RetroRecentRun, 0, len(events))
+	for _, ev := range events {
+		var payload struct {
+			RetroRunID          string `json:"retro_run_id"`
+			Mode                string `json:"mode"`
+			Status              string `json:"status"`
+			Error               string `json:"error"`
+			RawOutputArtifactID string `json:"raw_output_artifact_id"`
+		}
+		if err := json.Unmarshal([]byte(ev.PayloadJSON), &payload); err != nil {
+			continue
+		}
+		runID := strings.TrimSpace(payload.RetroRunID)
+		if runID == "" {
+			continue
+		}
+		status := strings.TrimSpace(payload.Status)
+		if status == "" {
+			status = "completed"
+		}
+		runs = append(runs, RetroRecentRun{
+			RunID:               runID,
+			Mode:                strings.TrimSpace(payload.Mode),
+			Status:              status,
+			Error:               strings.TrimSpace(payload.Error),
+			RawOutputArtifactID: strings.TrimSpace(payload.RawOutputArtifactID),
+			CreatedAt:           ev.CreatedAt,
+		})
+	}
+	return runs
 }
 
 func (s *Server) handlePostRetroRun(w http.ResponseWriter, r *http.Request) {
@@ -187,7 +241,27 @@ func (s *Server) handlePostRetroRun(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "retro run already in progress")
 			return
 		}
-		s.logger.Error("manual retro run failed", "actor_id", op.ActorID, "mode", mode, "error", err)
+		s.logger.Error("manual retro run failed",
+			"actor_id", op.ActorID,
+			"mode", mode,
+			"retro_run_id", summary.RunID,
+			"raw_output_artifact_id", summary.RawOutputArtifactID,
+			"error", err,
+		)
+		if summary.RunID != "" || summary.RawOutputArtifactID != "" {
+			errPayload := map[string]any{
+				"error": fmt.Sprintf("retro run failed: %v", err),
+			}
+			if summary.RunID != "" {
+				errPayload["run_id"] = summary.RunID
+				errPayload["retro_run_id"] = summary.RunID
+			}
+			if summary.RawOutputArtifactID != "" {
+				errPayload["raw_output_artifact_id"] = summary.RawOutputArtifactID
+			}
+			writeJSON(w, http.StatusInternalServerError, errPayload)
+			return
+		}
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("retro run failed: %v", err))
 		return
 	}

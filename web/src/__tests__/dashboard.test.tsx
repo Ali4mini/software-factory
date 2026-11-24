@@ -739,4 +739,369 @@ describe("Phase 4 Control-Plane Dashboard Pages", () => {
 
     expect(await screen.findByText(/retro-manual-1/i)).toBeInTheDocument();
   });
+
+  it("RunDetailPage renders collapsible raw agent output per step and links failed steps & run_failed events", async () => {
+    const rawOutputPayload = {
+      step_name: "spec",
+      harness: "codex",
+      model: "sol",
+      exit_code: 1,
+      stdout: "I answered in plain prose with no JSON payload whatsoever.",
+      stderr: "codex: exited with parse failure",
+      error: "failed to parse planner output: no valid <<<FACTORY_JSON>>> block",
+    };
+
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/runs/run-fail-66") {
+        return Promise.resolve(
+          okJSON({
+            run: {
+              id: "run-fail-66",
+              issue_number: 66,
+              issue_title: "Planner parse failure diagnostics",
+              issue_url: "https://github.com/acme/demo/issues/66",
+              branch: "factory/issue-66",
+              status: "failed",
+              current_step: "spec",
+              current_tier: 0,
+              attempt_count: 5,
+              risk_level: "low",
+              risk_reasons: [],
+              created_at: "2026-11-23T10:00:00Z",
+              updated_at: "2026-11-23T10:01:00Z",
+              finished_at: "2026-11-23T10:01:00Z",
+            },
+            steps: [
+              {
+                id: "step-spec-1",
+                run_id: "run-fail-66",
+                step_name: "spec",
+                tier_index: 0,
+                round: 1,
+                status: "failed",
+                harness: "codex",
+                model: "sol",
+                tokens_in: 500,
+                tokens_out: 120,
+                estimated_cost_usd: 0,
+                started_at: "2026-11-23T10:00:00Z",
+                finished_at: "2026-11-23T10:01:00Z",
+                summary_json: JSON.stringify({
+                  summary: "failed to parse planner output",
+                  raw_output_artifact_id: "art-raw-1",
+                  raw_output_artifact_kind: "raw_output",
+                  raw_output_preview: "I answered in plain prose...",
+                  truncated: true,
+                  exit_code: 1,
+                }),
+              },
+            ],
+            artifacts: [
+              {
+                id: "art-raw-1",
+                run_id: "run-fail-66",
+                step_id: "step-spec-1",
+                kind: "raw_output",
+                content_path: "/data/artifacts/run-fail-66/raw_output-art-raw-1.json",
+                sha256: "abcdef1234567890",
+                metadata_json: '{"step_name":"spec","exit_code":1}',
+                created_at: "2026-11-23T10:01:00Z",
+              },
+            ],
+          })
+        );
+      }
+      if (url === "/api/v1/runs/run-fail-66/events") {
+        return Promise.resolve(
+          okJSON({
+            run_id: "run-fail-66",
+            events: [
+              {
+                id: 10,
+                run_id: "run-fail-66",
+                step_id: "step-spec-1",
+                event_type: "run_failed",
+                actor_type: "system",
+                actor_id: "engine",
+                payload_json: JSON.stringify({
+                  reason: "planner returned failed: failed to parse planner output",
+                  raw_output_artifact_id: "art-raw-1",
+                  raw_output_artifact_kind: "raw_output",
+                }),
+                created_at: "2026-11-23T10:01:00Z",
+              },
+            ],
+          })
+        );
+      }
+      if (url === "/api/v1/runs/run-fail-66/artifacts/art-raw-1") {
+        return Promise.resolve(
+          new Response(JSON.stringify(rawOutputPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
+      if (url.startsWith("/api/v1/events/stream")) {
+        return Promise.resolve(
+          new Response(makeSSEStream([], true), {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          })
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+
+    render(
+      <RunDetailPage
+        runId="run-fail-66"
+        principal={OPERATOR_PRINCIPAL}
+        onBack={() => {}}
+      />
+    );
+
+    // Wait for step timeline to render; collapsible raw output starts collapsed.
+    const toggleBtn = await screen.findByRole("button", { name: /^Raw output$/i });
+    expect(toggleBtn).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("step-raw-output-step-spec-1")).not.toBeInTheDocument();
+
+    // Failed step has a direct Inspect failure button, and run_failed event has a direct View raw output link.
+    expect(screen.getByRole("button", { name: /Inspect failure/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /View raw output \(art-raw-1\)/i })).toBeInTheDocument();
+
+    // Expanding shows full stdout, stderr, exit code, truncated notice, and authenticated download button.
+    fireEvent.click(toggleBtn);
+    const panel = await screen.findByTestId("step-raw-output-step-spec-1");
+    expect(within(panel).getByText(/exit 1/i)).toBeInTheDocument();
+    expect(within(panel).getByText(/inline preview truncated/i)).toBeInTheDocument();
+    expect(
+      await within(panel).findByText(/I answered in plain prose with no JSON payload whatsoever\./)
+    ).toBeInTheDocument();
+    expect(
+      within(panel).getByText(/codex: exited with parse failure/)
+    ).toBeInTheDocument();
+
+    const artifactFetchesBeforeToggle = fetchMock.mock.calls.filter(([input]) =>
+      String(input).includes("/api/v1/runs/run-fail-66/artifacts/art-raw-1")
+    ).length;
+
+    // Clicking Hide output collapses it, and re-expanding via run_failed does NOT re-fetch the cached artifact.
+    fireEvent.click(screen.getByRole("button", { name: /Hide output/i }));
+    expect(screen.queryByTestId("step-raw-output-step-spec-1")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /View raw output \(art-raw-1\)/i }));
+    const reopenedPanel = await screen.findByTestId("step-raw-output-step-spec-1");
+    expect(reopenedPanel).toBeInTheDocument();
+
+    const artifactFetchesAfterReopen = fetchMock.mock.calls.filter(([input]) =>
+      String(input).includes("/api/v1/runs/run-fail-66/artifacts/art-raw-1")
+    ).length;
+    expect(artifactFetchesAfterReopen).toBe(artifactFetchesBeforeToggle);
+
+    // Download full artifact uses authenticated fetch + Blob URL (not an unauthenticated <a href>).
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    const createObjectURLMock = vi.fn().mockReturnValue("blob:mock-artifact-url");
+    const revokeObjectURLMock = vi.fn();
+    URL.createObjectURL = createObjectURLMock;
+    URL.revokeObjectURL = revokeObjectURLMock;
+    try {
+      const downloadBtn = within(reopenedPanel).getByRole("button", {
+        name: /Download full artifact/i,
+      });
+      fireEvent.click(downloadBtn);
+      await waitFor(() => {
+        expect(createObjectURLMock).toHaveBeenCalledTimes(1);
+        expect(revokeObjectURLMock).toHaveBeenCalledWith("blob:mock-artifact-url");
+      });
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it("RunDetailPage suppresses misleading exit 0 pill when a step timed out", async () => {
+    const timedOutRaw = JSON.stringify({
+      step_name: "build",
+      harness: "codex",
+      model: "gpt-5.3-codex",
+      exit_code: 0,
+      timed_out: true,
+      stdout: "partial output before timeout",
+      stderr: "context deadline exceeded",
+      error: "step timed out",
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/v1/runs/run-timeout-1")) {
+        return okJSON({
+          run: {
+            id: "run-timeout-1",
+            issue_number: 88,
+            issue_title: "Timed out build",
+            issue_url: "https://github.com/acme/demo/issues/88",
+            branch: "factory/issue-88",
+            status: "failed",
+            current_step: "build",
+            risk_level: "low",
+            risk_reasons: [],
+            error_message: "step timed out",
+            created_at: "2026-10-01T12:00:00Z",
+            updated_at: "2026-10-01T12:05:00Z",
+          },
+          steps: [
+            {
+              id: "step-build-timeout",
+              run_id: "run-timeout-1",
+              step_name: "build",
+              harness: "codex",
+              model: "gpt-5.3-codex",
+              tier_index: 0,
+              round: 1,
+              status: "failed",
+              tokens_in: 100,
+              tokens_out: 10,
+              estimated_cost_usd: 0.01,
+              summary_json: JSON.stringify({
+                raw_output_artifact_id: "art-timeout-1",
+                exit_code: -1,
+              }),
+              started_at: "2026-10-01T12:00:00Z",
+              finished_at: "2026-10-01T12:05:00Z",
+            },
+          ],
+          artifacts: [
+            {
+              id: "art-timeout-1",
+              run_id: "run-timeout-1",
+              step_id: "step-build-timeout",
+              kind: "raw_output",
+              content_path: "/tmp/artifacts/run-timeout-1/raw_output-art-timeout-1.json",
+              sha256: "abc",
+              metadata_json: "{}",
+              created_at: "2026-10-01T12:05:00Z",
+            },
+          ],
+        });
+      }
+      if (url.includes("/api/v1/runs/run-timeout-1/events")) {
+        return okJSON({ events: [] });
+      }
+      if (url.includes("/api/v1/runs/run-timeout-1/artifacts/art-timeout-1")) {
+        return new Response(timedOutRaw, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/api/v1/runs/run-timeout-1/stream")) {
+        return new Response(makeSSEStream([]), {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(
+      <RunDetailPage
+        runId="run-timeout-1"
+        principal={OPERATOR_PRINCIPAL}
+        onBack={() => {}}
+      />
+    );
+
+    const toggleBtn = await screen.findByRole("button", { name: /^Raw output$/i });
+    fireEvent.click(toggleBtn);
+    const panel = await screen.findByTestId("step-raw-output-step-build-timeout");
+    expect(await within(panel).findByText(/^timed out$/i)).toBeInTheDocument();
+    expect(within(panel).queryByText(/exit 0/i)).not.toBeInTheDocument();
+  });
+
+  it("RetroPage exposes collapsible raw output for failed triggers and recent retro runs", async () => {
+    const brokenRetroRaw = JSON.stringify({
+      step_name: "retro",
+      harness: "claude-code",
+      model: "claude-sonnet-4-6",
+      exit_code: 1,
+      stdout: "Here is my analysis in plain text instead of JSON.",
+      stderr: "retro parse error",
+      error: "retro: classify clusters: parse error",
+    });
+
+    let retroCalls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/v1/retro") && method === "GET") {
+        retroCalls++;
+        return okJSON({
+          enabled: true,
+          scan_cron: "0 3 * * *",
+          pr_cron: "0 4 * * 1",
+          core_repo: "acme/software-factory",
+          max_prs_per_week: 3,
+          prs_used_last_7d: 1,
+          cap_remaining: 2,
+          actions: [],
+          recent_runs: [
+            {
+              run_id: "retro-run-fail-9",
+              mode: "apply",
+              status: "failed",
+              error: "retro: classify clusters: parse error",
+              raw_output_artifact_id: "art-retro-raw-9",
+              created_at: "2026-10-02T03:00:00Z",
+            },
+          ],
+          running: false,
+        });
+      }
+      if (url.endsWith("/api/v1/retro/run") && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            error: "retro run failed: retro: classify clusters: parse error",
+            run_id: "retro-run-fail-9",
+            retro_run_id: "retro-run-fail-9",
+            raw_output_artifact_id: "art-retro-raw-9",
+          }),
+          {
+            status: 500,
+            headers: { "Content-Type": "application/json" },
+          }
+        );
+      }
+      if (url.endsWith("/api/v1/runs/retro-run-fail-9/artifacts/art-retro-raw-9")) {
+        return new Response(brokenRetroRaw, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    render(<RetroPage principal={OPERATOR_PRINCIPAL} />);
+
+    // Recent retro runs table renders the failed run with a Raw output toggle.
+    expect(await screen.findByText("retro-run-fail-9")).toBeInTheDocument();
+    const recentToggle = screen.getByRole("button", { name: /^Raw output$/i });
+    fireEvent.click(recentToggle);
+
+    const panel = await screen.findByTestId("retro-raw-output-art-retro-raw-9");
+    expect(
+      await within(panel).findByText(
+        /Here is my analysis in plain text instead of JSON\./
+      )
+    ).toBeInTheDocument();
+    expect(within(panel).getByText(/retro parse error/)).toBeInTheDocument();
+
+    // Triggering a failing retro run surfaces the structured error and an Inspect failure raw output button.
+    fireEvent.click(screen.getByRole("button", { name: /Trigger Retro \(Apply\)/i }));
+    expect(
+      await screen.findByRole("button", { name: /Inspect failure raw output/i })
+    ).toBeInTheDocument();
+    expect(retroCalls).toBeGreaterThanOrEqual(2);
+  });
 });

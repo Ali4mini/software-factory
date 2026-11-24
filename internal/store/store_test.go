@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -654,3 +655,148 @@ func TestStore_RunAggregatesStepTokensAndCost(t *testing.T) {
 	}
 }
 
+func TestStore_RawOutputArtifactRetroAndRunDeleteCascade(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, err := store.Open(filepath.Join(t.TempDir(), "factory.db"))
+	if err != nil {
+		t.Fatalf("store.Open() failed: %v", err)
+	}
+	defer s.Close()
+
+	// 1. Retro run IDs are not rows in `runs`, yet raw_output artifacts must persist cleanly.
+	if err := s.SaveArtifact(ctx, store.Artifact{
+		ID:          "art-retro-raw-1",
+		RunID:       "retro-run-abcdef",
+		Kind:        store.ArtifactKindRawOutput,
+		ContentPath: "/tmp/artifacts/retro-run-abcdef/raw_output-art-retro-raw-1.json",
+		SHA256:      "abc123",
+	}); err != nil {
+		t.Fatalf("SaveArtifact(retro) failed: %v", err)
+	}
+	retroArts, err := s.ListArtifacts(ctx, "retro-run-abcdef")
+	if err != nil || len(retroArts) != 1 || retroArts[0].ID != "art-retro-raw-1" {
+		t.Fatalf("ListArtifacts(retro) = %+v, err=%v", retroArts, err)
+	}
+
+	// 2. Normal run artifacts are still cascade-deleted when the owning run is deleted.
+	if err := s.CreateRun(ctx, store.Run{
+		ID:          "run-cascade-1",
+		IssueNumber: 501,
+		IssueTitle:  "Cascade test",
+		IssueURL:    "https://github.com/acme/repo/issues/501",
+		Branch:      "factory/issue-501",
+		Status:      "failed",
+		CurrentStep: "spec",
+	}); err != nil {
+		t.Fatalf("CreateRun failed: %v", err)
+	}
+	if err := s.SaveArtifact(ctx, store.Artifact{
+		ID:          "art-run-raw-1",
+		RunID:       "run-cascade-1",
+		Kind:        store.ArtifactKindRawOutput,
+		ContentPath: "/tmp/artifacts/run-cascade-1/raw_output-art-run-raw-1.json",
+		SHA256:      "def456",
+	}); err != nil {
+		t.Fatalf("SaveArtifact(run) failed: %v", err)
+	}
+	if _, err := s.DB().ExecContext(ctx, `DELETE FROM runs WHERE id = ?`, "run-cascade-1"); err != nil {
+		t.Fatalf("DELETE FROM runs failed: %v", err)
+	}
+	remaining, err := s.ListArtifacts(ctx, "run-cascade-1")
+	if err != nil {
+		t.Fatalf("ListArtifacts(after delete) failed: %v", err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("expected run artifacts to cascade-delete with run, got %+v", remaining)
+	}
+}
+
+func TestStore_PruneRetroRawOutputsByAge(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dir := t.TempDir()
+	s, err := store.Open(filepath.Join(dir, "factory.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	oldPath := filepath.Join(dir, "old.json")
+	newPath := filepath.Join(dir, "new.json")
+	runPath := filepath.Join(dir, "run.json")
+	for _, p := range []string{oldPath, newPath, runPath} {
+		if err := os.WriteFile(p, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldAt := time.Now().UTC().Add(-store.RetroRawOutputRetention - time.Hour)
+	if err := s.SaveArtifact(ctx, store.Artifact{
+		ID: "art-old", RunID: "retro-old", Kind: store.ArtifactKindRawOutput,
+		ContentPath: oldPath, CreatedAt: oldAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveArtifact(ctx, store.Artifact{
+		ID: "art-new", RunID: "retro-new", Kind: store.ArtifactKindRawOutput,
+		ContentPath: newPath, CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateRun(ctx, store.Run{
+		ID: "run-keep", IssueNumber: 9, IssueTitle: "keep", Status: "merged", CurrentStep: "release",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveArtifact(ctx, store.Artifact{
+		ID: "art-run", RunID: "run-keep", Kind: store.ArtifactKindRawOutput,
+		ContentPath: runPath, CreatedAt: oldAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := s.DeleteRetroRawOutputsOlderThan(ctx, time.Now().UTC().Add(-store.RetroRawOutputRetention))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(removed) != 1 || removed[0].ID != "art-old" {
+		t.Fatalf("removed = %+v, want art-old", removed)
+	}
+	if _, err := os.Stat(oldPath); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(removed[0].ContentPath)
+	if _, err := s.GetArtifact(ctx, "art-old"); err == nil {
+		t.Fatal("old retro artifact row still present")
+	}
+	if _, err := s.GetArtifact(ctx, "art-new"); err != nil {
+		t.Fatalf("recent retro artifact was pruned: %v", err)
+	}
+	if _, err := s.GetArtifact(ctx, "art-run"); err != nil {
+		t.Fatalf("run-linked artifact was pruned: %v", err)
+	}
+	if _, err := os.Stat(newPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(runPath); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTruncateInlinePreview(t *testing.T) {
+	t.Parallel()
+
+	if p, trunc := store.TruncateInlinePreview("hello", 10); trunc || p != "hello" {
+		t.Fatalf("short string: got (%q, %v), want (%q, false)", p, trunc, "hello")
+	}
+	if p, trunc := store.TruncateInlinePreview("hello", 5); trunc || p != "hello" {
+		t.Fatalf("exact boundary: got (%q, %v), want (%q, false)", p, trunc, "hello")
+	}
+	if p, trunc := store.TruncateInlinePreview("hello world", 5); !trunc || p != "hello" {
+		t.Fatalf("ascii truncation: got (%q, %v), want (%q, true)", p, trunc, "hello")
+	}
+	// Multi-byte UTF-8 rune ("é" is 2 bytes: 0xc3 0xa9) must not split mid-rune.
+	if p, trunc := store.TruncateInlinePreview("abécd", 3); !trunc || p != "ab" {
+		t.Fatalf("utf8 boundary truncation: got (%q, %v), want (%q, true)", p, trunc, "ab")
+	}
+}

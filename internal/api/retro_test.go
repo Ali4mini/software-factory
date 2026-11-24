@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -311,5 +315,163 @@ func TestAPI_RetroAuthValidationAndConcurrency(t *testing.T) {
 	noRetroSrv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when retro runner unconfigured, got %d", rec.Code)
+	}
+}
+
+func TestAPI_RetroFailureAndRecentRunsRawOutput(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	artifactsDir := t.TempDir()
+
+	// Seed a failed retro raw_output artifact and retro_run_finished events (one failed, one completed).
+	failedRunID := "retro-run-failed-1"
+	failedArtID := "art-retro-raw-fail-1"
+	artDir := filepath.Join(artifactsDir, failedRunID)
+	if err := os.MkdirAll(artDir, 0o755); err != nil {
+		t.Fatalf("mkdir artDir: %v", err)
+	}
+	rawBytes, _ := json.Marshal(store.RawAgentOutput{
+		StepName: "retro",
+		Harness:  "claude-code",
+		Model:    "claude-sonnet-4-6",
+		ExitCode: 1,
+		Stdout:   "Sorry, I returned prose instead of valid JSON.",
+		Stderr:   "parse error: unexpected token",
+		Error:    "retro parse failed",
+	})
+	artPath := filepath.Join(artDir, "raw_output-"+failedArtID+".json")
+	if err := os.WriteFile(artPath, rawBytes, 0o644); err != nil {
+		t.Fatalf("write artifact: %v", err)
+	}
+	if err := st.SaveArtifact(ctx, store.Artifact{
+		ID:           failedArtID,
+		RunID:        failedRunID,
+		Kind:         store.ArtifactKindRawOutput,
+		ContentPath:  artPath,
+		MetadataJSON: `{"step_name":"retro","exit_code":1}`,
+		CreatedAt:    time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveArtifact: %v", err)
+	}
+
+	if _, err := st.AppendEvent(ctx, store.Event{
+		EventType: "retro_run_finished",
+		ActorType: "operator",
+		ActorID:   "alireza",
+		PayloadJSON: `{
+			"retro_run_id": "retro-run-ok-1",
+			"mode": "scan",
+			"status": "completed",
+			"raw_output_artifact_id": "art-retro-raw-ok-1"
+		}`,
+		CreatedAt: time.Now().UTC().Add(-2 * time.Minute),
+	}); err != nil {
+		t.Fatalf("AppendEvent completed: %v", err)
+	}
+	if _, err := st.AppendEvent(ctx, store.Event{
+		EventType: "retro_run_finished",
+		ActorType: "operator",
+		ActorID:   "alireza",
+		PayloadJSON: `{
+			"retro_run_id": "retro-run-failed-1",
+			"mode": "apply",
+			"status": "failed",
+			"error": "retro: classify clusters: parse error",
+			"raw_output_artifact_id": "art-retro-raw-fail-1"
+		}`,
+		CreatedAt: time.Now().UTC().Add(-1 * time.Minute),
+	}); err != nil {
+		t.Fatalf("AppendEvent failed: %v", err)
+	}
+
+	runner := &fakeRetroRunner{
+		summary: retro.RetroSummary{
+			RunID:               failedRunID,
+			Mode:                retro.ModeApply,
+			RawOutputArtifactID: failedArtID,
+		},
+		err: errors.New("retro: classify clusters: parse error"),
+	}
+
+	srv := NewServer(ServerDeps{
+		Config:        testRetroConfig(),
+		Store:         st,
+		ArtifactsDir:  artifactsDir,
+		RetroRunner:   runner,
+		OperatorsJSON: `{"op-tok": "alireza"}`,
+	})
+
+	// 1. POST /api/v1/retro/run returns structured error with run_id, retro_run_id, and raw_output_artifact_id.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/retro/run", bytes.NewBufferString(`{"mode":"apply"}`))
+		req.Header.Set("Authorization", "Bearer op-tok")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 on failed retro run, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var errResp struct {
+			Error               string `json:"error"`
+			RunID               string `json:"run_id"`
+			RetroRunID          string `json:"retro_run_id"`
+			RawOutputArtifactID string `json:"raw_output_artifact_id"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+			t.Fatalf("decode error payload: %v", err)
+		}
+		if errResp.RunID != failedRunID || errResp.RetroRunID != failedRunID {
+			t.Fatalf("expected run_id/retro_run_id=%s, got %+v", failedRunID, errResp)
+		}
+		if errResp.RawOutputArtifactID != failedArtID {
+			t.Fatalf("expected raw_output_artifact_id=%s, got %q", failedArtID, errResp.RawOutputArtifactID)
+		}
+		if !strings.Contains(errResp.Error, "parse error") {
+			t.Fatalf("expected error message to mention parse error, got %q", errResp.Error)
+		}
+	}
+
+	// 2. GET /api/v1/retro returns recent_runs newest-first including both failed and completed runs.
+	{
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/retro", nil)
+		req.Header.Set("Authorization", "Bearer op-tok")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/retro expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var status RetroStatusResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+			t.Fatalf("decode status: %v", err)
+		}
+		if len(status.RecentRuns) != 2 {
+			t.Fatalf("expected 2 recent_runs, got %d: %+v", len(status.RecentRuns), status.RecentRuns)
+		}
+		if status.RecentRuns[0].RunID != failedRunID ||
+			status.RecentRuns[0].Status != "failed" ||
+			status.RecentRuns[0].RawOutputArtifactID != failedArtID ||
+			!strings.Contains(status.RecentRuns[0].Error, "parse error") {
+			t.Fatalf("unexpected first recent run: %+v", status.RecentRuns[0])
+		}
+		if status.RecentRuns[1].RunID != "retro-run-ok-1" || status.RecentRuns[1].Status != "completed" {
+			t.Fatalf("unexpected second recent run: %+v", status.RecentRuns[1])
+		}
+	}
+
+	// 3. The failed retro raw output artifact is directly fetchable via GET /api/v1/runs/{retroRunId}/artifacts/{artifactId}.
+	{
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/runs/"+failedRunID+"/artifacts/"+failedArtID, nil)
+		req.Header.Set("Authorization", "Bearer op-tok")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET retro raw artifact expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var raw store.RawAgentOutput
+		if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+			t.Fatalf("decode raw output: %v", err)
+		}
+		if !strings.Contains(raw.Stdout, "prose instead of valid JSON") {
+			t.Fatalf("expected raw stdout in fetched retro artifact, got %q", raw.Stdout)
+		}
 	}
 }
