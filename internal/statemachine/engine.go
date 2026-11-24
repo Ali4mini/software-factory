@@ -1725,12 +1725,16 @@ func (e *Engine) handleQuotaWaiting(ctx context.Context, run *store.Run, activeS
 			QuotaHarness:  harnessName,
 			FailureReason: reason,
 		})
-		_ = e.store.SaveStep(bgCtx, *activeStep)
+		if err := e.store.SaveStep(bgCtx, *activeStep); err != nil {
+			return fmt.Errorf("statemachine: persist quota-waiting step %s: %w", activeStep.ID, err)
+		}
 	}
 
 	run.Status = "waiting_quota"
 	run.FinishedAt = nil
-	_ = e.store.UpdateRun(bgCtx, *run)
+	if err := e.store.UpdateRun(bgCtx, *run); err != nil {
+		return fmt.Errorf("statemachine: persist quota-waiting run %s: %w", run.ID, err)
+	}
 
 	e.appendEvent(bgCtx, run.ID, stepIDOf(activeStep), "run_waiting_quota", "system", "quota", map[string]any{
 		"harness": harnessName,

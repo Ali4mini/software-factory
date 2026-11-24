@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -230,5 +231,28 @@ func TestEngine_AntigravityQuotaExhaustionTransitionsToWaitingAndResumes(t *test
 	}
 	if finalRun.Status != "merged" {
 		t.Fatalf("final run status = %q, want merged", finalRun.Status)
+	}
+}
+
+func TestHandleQuotaWaiting_SurfacesStoreErrors(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "factory.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{store: st, logger: slog.New(slog.DiscardHandler)}
+	run := &store.Run{ID: "run-quota-save-fail", Status: "running"}
+	step := &store.Step{ID: "step-quota-save-fail", RunID: run.ID, Status: "running"}
+	err = eng.handleQuotaWaiting(context.Background(), run, step, func(bool) {}, &harness.QuotaError{
+		Harness: "antigravity",
+		Reason:  "quota exhausted",
+	})
+	if err == nil {
+		t.Fatal("expected store error")
+	}
+	if errors.Is(err, ErrQuotaWaiting) {
+		t.Fatalf("store failure returned ErrQuotaWaiting: %v", err)
 	}
 }

@@ -58,6 +58,8 @@ func (a *AntigravityAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, erro
 
 	env := withMCPConfigEnv(nil, inv)
 
+	// --dangerously-skip-permissions is only safe because every factory harness
+	// command runs inside RunInSandbox. Do not reuse this command on the host.
 	args := []string{
 		"agy",
 		"--output-format", "stream-json",
@@ -86,13 +88,13 @@ func (a *AntigravityAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, erro
 }
 
 type agyUsage struct {
-	InputTokens     int `json:"input_tokens"`
-	OutputTokens    int `json:"output_tokens"`
-	PromptTokens    int `json:"prompt_tokens"`
+	InputTokens      int `json:"input_tokens"`
+	OutputTokens     int `json:"output_tokens"`
+	PromptTokens     int `json:"prompt_tokens"`
 	CompletionTokens int `json:"completion_tokens"`
-	ThinkingTokens  int `json:"thinking_tokens"`
-	CacheReadTokens int `json:"cache_read_tokens"`
-	TotalTokens     int `json:"total_tokens"`
+	ThinkingTokens   int `json:"thinking_tokens"`
+	CacheReadTokens  int `json:"cache_read_tokens"`
+	TotalTokens      int `json:"total_tokens"`
 }
 
 func (u *agyUsage) inOut() (int, int) {
@@ -244,13 +246,12 @@ func (a *AntigravityAdapter) ParseOutput(stdout, stderr []byte) (Result, error) 
 	return res, nil
 }
 
-// ClassifyQuotaError inspects an `agy` execution's exit code, NDJSON error events,
-// and stderr/stdout to distinguish Google AI Pro quota / rate-limit exhaustion
-// (HTTP 429, 5-hour refresh window, weekly cap) from ordinary task failures.
+// ClassifyQuotaError inspects an `agy` execution's exit code and NDJSON error
+// events to distinguish Google AI Pro quota / rate-limit exhaustion (HTTP 429,
+// the "5-hour refresh window" sentence, weekly cap) from ordinary task failures.
+// Stderr is only consulted after a non-zero exit or an NDJSON error event, and
+// ordinary stdout (including tool output that mentions 429) is not a quota channel.
 func (a *AntigravityAdapter) ClassifyQuotaError(exitCode int, stdout, stderr []byte) *QuotaError {
-	// Collect candidate error messages only from error channels (stderr, NDJSON error
-	// payloads, or stdout when exitCode != 0) so a successful agent response that merely
-	// discusses "429" or "rate limit" in code/prose is never misclassified.
 	var errParts []string
 	hasErrorSignal := exitCode != 0
 
@@ -274,18 +275,11 @@ func (a *AntigravityAdapter) ClassifyQuotaError(exitCode int, stdout, stderr []b
 		}
 	}
 
-	stderrText := strings.TrimSpace(string(stderr))
-	if stderrText != "" {
-		errParts = append(errParts, stderrText)
-	}
-	if exitCode != 0 {
-		if stdoutText := strings.TrimSpace(string(stdout)); stdoutText != "" {
-			errParts = append(errParts, stdoutText)
-		}
-	}
-
-	if !hasErrorSignal && stderrText == "" {
+	if !hasErrorSignal {
 		return nil
+	}
+	if stderrText := strings.TrimSpace(string(stderr)); stderrText != "" {
+		errParts = append(errParts, stderrText)
 	}
 
 	combined := strings.Join(errParts, "\n")
@@ -323,8 +317,9 @@ func isQuotaErrorText(text string) bool {
 		"rate_limit",
 		"ratelimit",
 		"too many requests",
+		// The agy quota sentence is "5-hour refresh window". A bare "refresh window"
+		// also appears in unrelated tool output, so only the quota sentence matches.
 		"5-hour refresh",
-		"refresh window",
 	}
 	for _, p := range patterns {
 		if strings.Contains(lower, p) {

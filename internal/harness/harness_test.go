@@ -412,6 +412,32 @@ func TestAntigravityAdapter_ClassifyQuotaError(t *testing.T) {
 			stderr:    "syntax error at main.go:1429",
 			wantQuota: false,
 		},
+		{
+			name:      "exit zero stderr mentioning a rate limit is not exhaustion",
+			exitCode:  0,
+			stdout:    `{"event":"result","result":{"status":"COMPLETED","response":"done","finished_reason":"stop"}}`,
+			stderr:    "note: rate limit headers were present",
+			wantQuota: false,
+		},
+		{
+			name:      "non-zero exit tool output mentioning 429 is not exhaustion",
+			exitCode:  1,
+			stdout:    `{"event":"result","result":{"status":"COMPLETED","response":"tool said HTTP 429 while probing","finished_reason":"stop"}}`,
+			stderr:    "build failed",
+			wantQuota: false,
+		},
+		{
+			name:      "bare refresh window is not the agy quota sentence",
+			exitCode:  1,
+			stderr:    "cache refresh window elapsed",
+			wantQuota: false,
+		},
+		{
+			name:      "agy 5-hour refresh window sentence is exhaustion",
+			exitCode:  1,
+			stderr:    "Quota exhausted for Gemini pool; resets in 5-hour refresh window.",
+			wantQuota: true,
+		},
 	}
 
 	for _, tc := range cases {
