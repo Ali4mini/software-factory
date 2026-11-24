@@ -838,11 +838,11 @@ func TestDocker_DevcontainerImageFallbackAndResourceParsing(t *testing.T) {
 }
 
 func TestDocker_SweepOrphans_RemovesProjectContainersAndHandlesFallback(t *testing.T) {
-	t.Run("sweeps explicit project containers with force and remove volumes", func(t *testing.T) {
+	t.Run("sweeps explicit project run containers with force and remove volumes", func(t *testing.T) {
 		fake := &fakeDockerAPI{
 			listContainers: []container.Summary{
-				{ID: "orphan-a"},
-				{ID: "orphan-b"},
+				{ID: "orphan-a", Labels: map[string]string{"factory.project": "my-web-app", "factory.run": "run-a"}},
+				{ID: "orphan-b", Labels: map[string]string{"factory.project": "my-web-app", "factory.run": "run-b"}},
 			},
 		}
 		r := NewRunner(fake, config.SandboxConfig{}, t.TempDir())
@@ -874,11 +874,16 @@ func TestDocker_SweepOrphans_RemovesProjectContainersAndHandlesFallback(t *testi
 		}
 	})
 
-	t.Run("never removes the factory's own core or dashboard containers", func(t *testing.T) {
+	t.Run("removes only containers with non-empty factory.run and leaves infra or non-run containers untouched", func(t *testing.T) {
 		fake := &fakeDockerAPI{
 			listContainers: []container.Summary{
 				{ID: "infra-core", Labels: map[string]string{"factory.project": "my-web-app", "factory.role": "core"}},
 				{ID: "infra-dashboard", Labels: map[string]string{"factory.project": "my-web-app", "factory.role": "dashboard"}},
+				{ID: "infra-metrics", Labels: map[string]string{"factory.project": "my-web-app", "factory.role": "metrics"}},
+				{ID: "other-project-ctr", Labels: map[string]string{"factory.project": "my-web-app"}},
+				{ID: "nil-labels-ctr"},
+				{ID: "empty-run-label", Labels: map[string]string{"factory.project": "my-web-app", "factory.run": ""}},
+				{ID: "whitespace-run-label", Labels: map[string]string{"factory.project": "my-web-app", "factory.run": "   "}},
 				{ID: "orphan-run", Labels: map[string]string{"factory.project": "my-web-app", "factory.run": "run-123"}},
 			},
 		}
@@ -899,7 +904,7 @@ func TestDocker_SweepOrphans_RemovesProjectContainersAndHandlesFallback(t *testi
 	t.Run("falls back to runner projectName when project argument is empty", func(t *testing.T) {
 		fake := &fakeDockerAPI{
 			listContainers: []container.Summary{
-				{ID: "orphan-default"},
+				{ID: "orphan-default", Labels: map[string]string{"factory.project": "default-proj", "factory.run": "run-default"}},
 			},
 		}
 		r := NewRunner(fake, config.SandboxConfig{}, t.TempDir()).WithProject("default-proj")
@@ -928,8 +933,8 @@ func TestDocker_SweepOrphans_RemovesProjectContainersAndHandlesFallback(t *testi
 	t.Run("continues removing remaining containers on partial error", func(t *testing.T) {
 		fake := &fakeDockerAPI{
 			listContainers: []container.Summary{
-				{ID: "ctr-fail"},
-				{ID: "ctr-ok"},
+				{ID: "ctr-fail", Labels: map[string]string{"factory.project": "proj", "factory.run": "run-fail"}},
+				{ID: "ctr-ok", Labels: map[string]string{"factory.project": "proj", "factory.run": "run-ok"}},
 			},
 			removeErrByID: map[string]error{
 				"ctr-fail": errors.New("permission denied"),
