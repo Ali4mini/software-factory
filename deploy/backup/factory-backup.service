@@ -1,0 +1,10 @@
+[Unit]
+Description=Snapshot factory.yaml, state/factory.db, and state/artifacts (not the whole state/ tree) and ship them off-host
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/factory-backup.env
+ExecStart=/srv/factory-src/deploy/backup/factory-backup.sh
+Nice=10

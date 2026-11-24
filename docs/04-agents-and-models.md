@@ -96,5 +96,6 @@ retro + benchmark data tells us whether the change helped.
 | `claude-code` | `claude --print` | Claude subscription OAuth or LLM proxy | Supports `--mcp-config`, `--max-turns`, JSON output |
 | `codex` | `codex exec` | ChatGPT/Codex subscription OAuth or LLM proxy | Ephemeral non-interactive exec with JSONL output |
 | `antigravity` | `agy -p` | Google AI Pro subscription OAuth (`~/.gemini/antigravity-cli/`) | Official `agy` CLI only; NDJSON `stream-json` output; 5-hour refresh / weekly cap pauses runs in `waiting_quota` (`waiting: Antigravity quota`) instead of failing |
+| `cursor` | `agent -p` | `CURSOR_API_KEY` (preferred) or `agent login` (`~/.cursor`) | **Composer 2.5** (coder, standard variant) and **Grok 4.7** (planner and escalation); see `examples/factory.cursor.yaml`. Weekly Cursor-models pool shared with the editor. The CLI defaults both to Fast (Composer 2.5 Fast is 6×); config pins the standard id, and a `-fast` id is an explicit opt-in. Pool exhaustion parks the run as `waiting: Cursor pool`. |
 | `opencode` | `opencode run` | API keys via built-in LLM proxy | Cheap-first / multi-provider API models |
 | `pi` | `pi --print` | API keys via built-in LLM proxy | Lightweight API-backed coding agent |

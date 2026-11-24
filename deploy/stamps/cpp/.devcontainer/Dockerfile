@@ -35,4 +35,8 @@ USER dev
 # (requires `curl` in the apt-get list above):
 # RUN curl -fsSL https://antigravity.google/cli/install.sh | bash
 # ENV PATH="/home/dev/.local/bin:${PATH}"
+# Optional: install the Cursor CLI (`agent`) when using `harness: cursor`
+# (requires `curl` in the apt-get list above):
+# RUN curl https://cursor.com/install -fsS | bash
+# ENV PATH="/home/dev/.local/bin:${PATH}"
 WORKDIR /workspace

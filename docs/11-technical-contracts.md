@@ -26,7 +26,7 @@ software-factory/
 │   ├── risk/                    # risk_policy evaluator (globs, labels, diff limits, protected factory paths)
 │   ├── sandbox/                 # Git host-side clone/push + Docker sibling devcontainer lifecycle + verify runner
 │   ├── pluginhost/              # JSON-RPC 2.0 client/server, api:^1 check, builtin stdio + external Docker runner
-│   ├── harness/                 # HarnessAdapter interface + claude-code, codex, opencode, pi, api adapters
+│   ├── harness/                 # HarnessAdapter interface + claude-code, codex, opencode, pi, antigravity, cursor
 │   ├── statemachine/            # Step-checkpointed runner (spec -> build -> verify -> review -> release), waiting-human
 │   ├── queue/                   # Priority queue, concurrency control, step checkpoint resumption
 │   ├── preemption/              # Host load / free-RAM / CI-activity monitor + clean kill-and-requeue
@@ -90,7 +90,7 @@ crew:
   max_rounds_per_tier: 2         # configurable; default 2 failed verify/review rounds per tier
   planner:
     plugin: builtin/planner
-    harness: claude-code         # claude-code | codex | opencode | pi (API-key mode routes through llmproxy)
+    harness: claude-code         # claude-code | codex | opencode | pi | antigravity | cursor
     tiers:
       - { model: claude-sonnet-4-6 }
       - { model: claude-opus-4-6 }

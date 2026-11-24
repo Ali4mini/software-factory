@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily off-host backup of project factories
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+Persistent=true
+RandomizedDelaySec=15m
+
+[Install]
+WantedBy=timers.target

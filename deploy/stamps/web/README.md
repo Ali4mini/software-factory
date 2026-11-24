@@ -25,6 +25,16 @@ FACTORY_CORE_PORT={{if .CorePort}}{{.CorePort}}{{else}}8080{{end}}
 FACTORY_OPERATORS_JSON='{"<vpn-op-token>":{"actor_id":"alireza","role":"operator"},"<hermes-token>":{"actor_id":"hermes:{{.ProjectName}}","role":"operator"}}'
 ```
 
+## Cursor CLI (optional)
+
+When `factory.yaml` sets `harness: cursor`, install `agent` in the sandbox image as user `dev`:
+
+```bash
+curl https://cursor.com/install -fsS | bash
+```
+
+Set `CURSOR_API_KEY` in `.env` (preferred) or mount an `agent login` directory. Example crew: `examples/factory.cursor.yaml` (`composer-2.5` for the coder, `grok-4.7` for the planner and escalation). Fast variants are opt-in (`composer-2.5-fast`, `grok-4.7-fast`).
+
 ## 2. Verify Mechanical Safety (`factory doctor`)
 
 Before starting the stack or connecting a remote Hermes front door, verify:

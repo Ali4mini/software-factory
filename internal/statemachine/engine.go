@@ -1495,6 +1495,7 @@ func (e *Engine) runAgentStep(
 		WorkDir:       containerWorkDir,
 		MCPConfigPath: containerMCPConfigPath,
 		ProxyBaseURL:  rt.llmProxyURL,
+		Env:           harness.WithProcessCursorAPIKey(nil),
 	}
 	var (
 		cmd      []string
@@ -1748,8 +1749,11 @@ func formatQuotaWaitingSummary(qErr *harness.QuotaError) string {
 	if qErr == nil || strings.TrimSpace(qErr.Harness) == "" {
 		return "waiting: quota"
 	}
-	if strings.EqualFold(strings.TrimSpace(qErr.Harness), "antigravity") {
+	switch strings.ToLower(strings.TrimSpace(qErr.Harness)) {
+	case "antigravity":
 		return "waiting: Antigravity quota"
+	case "cursor":
+		return "waiting: Cursor pool"
 	}
 	return fmt.Sprintf("waiting: %s quota", strings.TrimSpace(qErr.Harness))
 }

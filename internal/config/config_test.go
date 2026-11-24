@@ -725,3 +725,64 @@ retro:
 		t.Fatalf("unexpected coder tiers: %+v", cfg.Crew.Coder.Tiers)
 	}
 }
+func TestLoadConfig_CursorHarnessSelectable(t *testing.T) {
+	yml := `
+api_version: v1
+project:
+  name: cursor-app
+  repo: acme/cursor-app
+sandbox:
+  image: factory-sandbox-cursor-app:latest
+verify:
+  test: "go test ./..."
+  lint: "golangci-lint run"
+crew:
+  planner:
+    harness: cursor
+    tiers:
+      - model: grok-4.7
+  coder:
+    harness: cursor
+    tiers:
+      - model: composer-2.5
+      - model: grok-4.7
+  reviewer:
+    harness: cursor
+    tiers:
+      - model: composer-2.5
+retro:
+  enabled: true
+  harness: cursor
+  model: grok-4.7
+`
+	p := writeTempFile(t, "factory.yaml", yml)
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load() with cursor harness failed: %v", err)
+	}
+	if cfg.Crew.Planner.Tiers[0].Model != "grok-4.7" {
+		t.Fatalf("planner model = %q, want grok-4.7", cfg.Crew.Planner.Tiers[0].Model)
+	}
+	if cfg.Crew.Coder.Tiers[0].Model != "composer-2.5" || cfg.Crew.Coder.Tiers[1].Model != "grok-4.7" {
+		t.Fatalf("coder tiers = %+v", cfg.Crew.Coder.Tiers)
+	}
+	if cfg.Crew.Coder.Harness != "cursor" || cfg.Retro.Harness != "cursor" {
+		t.Fatalf("harness coder=%q retro=%q", cfg.Crew.Coder.Harness, cfg.Retro.Harness)
+	}
+}
+
+func TestLoadConfig_ExampleCursorCrew(t *testing.T) {
+	cfg, err := Load(filepath.Join("..", "..", "examples", "factory.cursor.yaml"))
+	if err != nil {
+		t.Fatalf("Load(examples/factory.cursor.yaml) = %v", err)
+	}
+	if cfg.Crew.Coder.Harness != "cursor" || cfg.Crew.Coder.Tiers[0].Model != "composer-2.5" {
+		t.Fatalf("coder = %+v", cfg.Crew.Coder)
+	}
+	if cfg.Crew.Planner.Harness != "cursor" || cfg.Crew.Planner.Tiers[0].Model != "grok-4.7" {
+		t.Fatalf("planner = %+v", cfg.Crew.Planner)
+	}
+	if len(cfg.Crew.Coder.Tiers) < 2 || cfg.Crew.Coder.Tiers[1].Model != "grok-4.7" {
+		t.Fatalf("coder escalation = %+v", cfg.Crew.Coder.Tiers)
+	}
+}

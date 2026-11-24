@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -37,6 +38,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 	oauthMountPath := fs.String("oauth-mount", "", "optional OAuth credentials directory path to verify (defaults to sandbox.oauth_mount_path from --config)")
 	sandboxImage := fs.String("sandbox-image", "", "optional sandbox Docker image to probe for harness CLIs (defaults to sandbox.image from --config)")
 	checkAntigravity := fs.Bool("check-antigravity", false, "verify Antigravity (agy) auth credentials and sandbox CLI installation")
+	checkCursor := fs.Bool("check-cursor", false, "verify Cursor CLI (agent) auth and sandbox installation")
 	githubAPIURL := fs.String("github-api-url", os.Getenv("FACTORY_GITHUB_API_URL"), "GitHub REST API base URL override")
 	envFile := fs.String("env-file", "", "optional .env file to load port and project settings from (defaults to ./.env if present)")
 	project := fs.String("project", "", "factory project name used to recognize this factory's own running containers")
@@ -50,11 +52,13 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+
 	resolvedRepo := strings.TrimSpace(*repo)
 	resolvedBranch := strings.TrimSpace(*defaultBranch)
 	resolvedOAuth := strings.TrimSpace(*oauthMountPath)
 	resolvedImage := strings.TrimSpace(*sandboxImage)
 	antigravityRequired := *checkAntigravity
+	cursorRequired := *checkCursor
 
 	if cfgFile := strings.TrimSpace(*configPath); cfgFile != "" {
 		cfg, err := config.Load(cfgFile)
@@ -75,6 +79,9 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 		}
 		if configUsesHarness(cfg, "antigravity") {
 			antigravityRequired = true
+		}
+		if configUsesHarness(cfg, "cursor") {
+			cursorRequired = true
 		}
 	}
 
@@ -139,6 +146,10 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 	if antigravityRequired && resolvedImage != "" {
 		sandboxProbe = probeAntigravityInSandbox
 	}
+	var cursorProbe func(ctx context.Context, image string) (int, string, string, error)
+	if cursorRequired && resolvedImage != "" {
+		cursorProbe = probeCursorInSandbox
+	}
 
 	report := hermes.RunDoctor(ctx, hermes.DoctorInput{
 		Repo:                    resolvedRepo,
@@ -148,9 +159,12 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 		LocalCheckoutPath:       strings.TrimSpace(*checkoutPath),
 		GitHubAPIURL:            strings.TrimSpace(*githubAPIURL),
 		AntigravityRequired:     antigravityRequired,
+		CursorRequired:          cursorRequired,
+		CursorAPIKey:            os.Getenv("CURSOR_API_KEY"),
 		OAuthMountPath:          resolvedOAuth,
 		SandboxImage:            resolvedImage,
 		AntigravitySandboxProbe: sandboxProbe,
+		CursorSandboxProbe:      cursorProbe,
 		CheckPorts:              *checkPorts,
 		PortsOnly:               *portsOnly,
 		ProjectName:             resolvedProject,
@@ -264,4 +278,49 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func reportCursorPreflight(logger *slog.Logger, cfg *config.Config) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	auth := hermes.CheckCursorAuth(cfg.Sandbox.OAuthMountPath, os.Getenv("CURSOR_API_KEY"))
+	if !auth.Passed {
+		logger.Error("cursor preflight check failed", "check", auth.Name, "detail", auth.Detail)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var probe func(context.Context, string) (int, string, string, error)
+	if strings.TrimSpace(cfg.Sandbox.Image) != "" {
+		probe = probeCursorInSandbox
+	}
+	cli := hermes.CheckCursorSandboxCLI(ctx, cfg.Sandbox.Image, probe)
+	if !cli.Passed {
+		logger.Error("cursor preflight check failed", "check", cli.Name, "detail", cli.Detail)
+	}
+}
+
+func probeCursorInSandbox(ctx context.Context, image string) (int, string, string, error) {
+	dockerCli, err := sandbox.NewDockerClient()
+	if err != nil {
+		return 0, "", "", err
+	}
+	runner := sandbox.NewRunner(dockerCli, config.SandboxConfig{
+		Image:       image,
+		WorkDir:     "/workspace",
+		StepTimeout: 15 * time.Second,
+	}, "")
+	res, err := runner.RunInSandbox(ctx, sandbox.ExecRequest{
+		RunID:        "doctor-cursor-probe",
+		Project:      "doctor",
+		WorkspaceDir: os.TempDir(),
+		Image:        image,
+		Command:      []string{"sh", "-c", "command -v agent || command -v cursor-agent"},
+		DisableOAuth: true,
+		Timeout:      15 * time.Second,
+	})
+	if err != nil {
+		return 0, res.Stdout, res.Stderr, err
+	}
+	return res.ExitCode, res.Stdout, res.Stderr, nil
 }

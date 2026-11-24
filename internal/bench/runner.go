@@ -261,6 +261,7 @@ func (e *SandboxReplayExecutor) Replay(ctx context.Context, req ReplayRequest) (
 		Model:      req.Candidate.Model,
 		WorkDir:    workDir,
 		MaxTurns:   10,
+		Env:        harness.WithProcessCursorAPIKey(nil),
 	}
 
 	var cmd []string
@@ -395,16 +396,16 @@ type RunRequest struct {
 
 // RunReplayResult records a single (candidate, historical run) replay evaluation.
 type RunReplayResult struct {
-	SourceRunID  string         `json:"source_run_id"`
-	Score        float64        `json:"score"`
-	Passed       bool           `json:"passed"`
-	Rounds       int            `json:"rounds"`
-	DurationMS   int64          `json:"duration_ms"`
-	TokensIn     int            `json:"tokens_in"`
-	TokensOut    int            `json:"tokens_out"`
-	CostUSD      float64        `json:"cost_usd"`
-	Metrics      map[string]any `json:"metrics"`
-	BenchmarkID  string         `json:"benchmark_id,omitempty"`
+	SourceRunID string         `json:"source_run_id"`
+	Score       float64        `json:"score"`
+	Passed      bool           `json:"passed"`
+	Rounds      int            `json:"rounds"`
+	DurationMS  int64          `json:"duration_ms"`
+	TokensIn    int            `json:"tokens_in"`
+	TokensOut   int            `json:"tokens_out"`
+	CostUSD     float64        `json:"cost_usd"`
+	Metrics     map[string]any `json:"metrics"`
+	BenchmarkID string         `json:"benchmark_id,omitempty"`
 }
 
 // CandidateSummary aggregates replay performance across historical runs for one (harness, model).

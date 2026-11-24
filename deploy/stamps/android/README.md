@@ -36,6 +36,16 @@ FACTORY_DASHBOARD_PORT=8081
 FACTORY_OPERATORS_JSON='{"<vpn-op-token>":{"actor_id":"alireza","role":"operator"},"<hermes-token>":{"actor_id":"hermes:{{.ProjectName}}","role":"operator"}}'
 ```
 
+## Cursor CLI (optional)
+
+When `factory.yaml` sets `harness: cursor`, install `agent` in `.devcontainer/Dockerfile` as user `dev`:
+
+```bash
+curl https://cursor.com/install -fsS | bash
+```
+
+Set `CURSOR_API_KEY` in `.env`, or mount an `agent login` directory. Example crew: Composer 2.5 (coder, standard) and Grok 4.7 (planner / escalation).
+
 ## 3. Verify Mechanical Safety (`factory doctor`)
 
 ```bash

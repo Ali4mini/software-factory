@@ -39,6 +39,7 @@ services:
       FACTORY_DASHBOARD_PORT: "${FACTORY_DASHBOARD_PORT:-8081}"
       FACTORY_GITHUB_BOT_LOGIN: "${FACTORY_GITHUB_BOT_LOGIN:-}"
       FACTORY_HOST_STATE_DIR: "${FACTORY_HOST_STATE_DIR:-}"
+      CURSOR_API_KEY: "${CURSOR_API_KEY:-}"
     deploy:
       resources:
         limits:

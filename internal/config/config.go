@@ -300,7 +300,7 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("crew.%s.plugin is required", role.name)
 		}
 		if h := strings.TrimSpace(role.cfg.Harness); h != "" && !isValidHarness(h) {
-			return fmt.Errorf("crew.%s.harness must be one of claude-code|codex|opencode|pi|antigravity, got %q", role.name, role.cfg.Harness)
+			return fmt.Errorf("crew.%s.harness must be one of claude-code|codex|opencode|pi|antigravity|cursor, got %q", role.name, role.cfg.Harness)
 		}
 		if len(role.cfg.Tiers) == 0 {
 			return fmt.Errorf("crew.%s.tiers must be non-empty", role.name)
@@ -310,7 +310,7 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("crew.%s.tiers[%d].model is required", role.name, i)
 			}
 			if h := strings.TrimSpace(tier.Harness); h != "" && !isValidHarness(h) {
-				return fmt.Errorf("crew.%s.tiers[%d].harness must be one of claude-code|codex|opencode|pi|antigravity, got %q", role.name, i, tier.Harness)
+				return fmt.Errorf("crew.%s.tiers[%d].harness must be one of claude-code|codex|opencode|pi|antigravity|cursor, got %q", role.name, i, tier.Harness)
 			}
 		}
 	}
@@ -336,7 +336,7 @@ func (c *Config) Validate() error {
 			return errors.New("retro.plugin is required when retro is enabled")
 		}
 		if h := strings.TrimSpace(c.Retro.Harness); h != "" && !isValidHarness(h) {
-			return fmt.Errorf("retro.harness must be one of claude-code|codex|opencode|pi|antigravity, got %q", c.Retro.Harness)
+			return fmt.Errorf("retro.harness must be one of claude-code|codex|opencode|pi|antigravity|cursor, got %q", c.Retro.Harness)
 		}
 		if c.Retro.MaxPRsPerWeek < 0 {
 			return fmt.Errorf("retro.max_prs_per_week must be >= 0, got %d", c.Retro.MaxPRsPerWeek)
@@ -542,7 +542,7 @@ func isAPIv1Compatible(api string) bool {
 
 func isValidHarness(h string) bool {
 	switch strings.TrimSpace(h) {
-	case "claude-code", "codex", "opencode", "pi", "antigravity":
+	case "claude-code", "codex", "opencode", "pi", "antigravity", "cursor":
 		return true
 	default:
 		return false
