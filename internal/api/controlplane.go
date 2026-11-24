@@ -839,6 +839,9 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 	s.serveArtifactFile(w, r, art)
 }
 
+// handleGetStepRawOutput returns the newest raw_output artifact for the step.
+// ListArtifacts is chronological, so the last matching row is the latest attempt.
+// A resumed step does not expose earlier attempts on this route.
 func (s *Server) handleGetStepRawOutput(w http.ResponseWriter, r *http.Request) {
 	if _, ok := ActorFromContext(r.Context()); !ok {
 		writeUnauthorized(w)

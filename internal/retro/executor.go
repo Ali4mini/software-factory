@@ -356,6 +356,8 @@ func (e *Executor) RunRetro(ctx context.Context, triggerActor string, mode strin
 		WeeklyPRsRemaining: maxInt(0, prCap-prsUsed),
 	}
 
+	e.pruneRetroRawOutputs(ctx)
+
 	e.appendEvent(ctx, "retro_run_started", actorType, actorID, map[string]any{
 		"retro_run_id":    runID,
 		"mode":            normMode,
@@ -1504,6 +1506,29 @@ func (a *pluginRepoActions) CreateIssue(ctx context.Context, in CreateIssueInput
 	}, nil
 }
 
+func (e *Executor) pruneRetroRawOutputs(ctx context.Context) {
+	if e == nil || e.store == nil {
+		return
+	}
+	now := time.Now().UTC()
+	if e.now != nil {
+		now = e.now().UTC()
+	}
+	cutoff := now.Add(-store.RetroRawOutputRetention)
+	removed, err := e.store.DeleteRetroRawOutputsOlderThan(ctx, cutoff)
+	if err != nil {
+		e.logger.Warn("failed to prune retro raw output artifacts", "error", err)
+		return
+	}
+	for _, art := range removed {
+		if path := strings.TrimSpace(art.ContentPath); path != "" {
+			if rmErr := os.Remove(path); rmErr != nil && !os.IsNotExist(rmErr) {
+				e.logger.Warn("failed to remove pruned retro raw output file", "path", path, "error", rmErr)
+			}
+		}
+	}
+}
+
 func (e *Executor) findLatestRawOutputArtifact(ctx context.Context, runID string) *store.Artifact {
 	if e == nil || e.store == nil || strings.TrimSpace(runID) == "" {
 		return nil
@@ -1747,6 +1772,9 @@ func (c *pluginRetroClassifier) saveRawOutputArtifact(ctx context.Context, runID
 	if payload.TimedOut && payload.ExitCode == 0 {
 		payload.ExitCode = -1
 	}
+	stdoutBytes := len(payload.Stdout)
+	stderrBytes := len(payload.Stderr)
+	payload, storedTruncated := store.CapRawAgentOutput(payload)
 
 	rawJSON, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
@@ -1762,7 +1790,7 @@ func (c *pluginRetroClassifier) saveRawOutputArtifact(ctx context.Context, runID
 	}
 	fileName := fmt.Sprintf("%s-%s.json", store.ArtifactKindRawOutput, artID)
 	fullPath := filepath.Join(dir, fileName)
-	if err := os.WriteFile(fullPath, rawJSON, 0o644); err != nil {
+	if err := os.WriteFile(fullPath, rawJSON, 0o600); err != nil {
 		c.logger.Warn("failed to write retro raw output artifact", "run_id", runID, "error", err)
 		return
 	}
@@ -1773,9 +1801,9 @@ func (c *pluginRetroClassifier) saveRawOutputArtifact(ctx context.Context, runID
 		"model":        payload.Model,
 		"exit_code":    payload.ExitCode,
 		"timed_out":    payload.TimedOut,
-		"stdout_bytes": len(payload.Stdout),
-		"stderr_bytes": len(payload.Stderr),
-		"truncated":    false,
+		"stdout_bytes": stdoutBytes,
+		"stderr_bytes": stderrBytes,
+		"truncated":    storedTruncated,
 	}
 	if payload.Error != "" {
 		meta["error"] = payload.Error

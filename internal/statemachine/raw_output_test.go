@@ -555,6 +555,13 @@ func TestEngine_LargeRawOutputTruncatesInlinePreviewButPreservesFullArtifact(t *
 	}
 
 	// Verify the full untruncated copy is intact in the artifact store.
+	info, err := os.Stat(sum.RawOutputArtifactPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("raw output file mode = %o, want 0600", info.Mode().Perm())
+	}
 	rawBytes, err := os.ReadFile(sum.RawOutputArtifactPath)
 	if err != nil {
 		t.Fatalf("read artifact file: %v", err)

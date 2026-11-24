@@ -27,8 +27,13 @@ const (
 	// ArtifactKindRawOutput is the artifact kind for persisted raw agent/harness outputs.
 	ArtifactKindRawOutput = "raw_output"
 	// MaxInlineRawOutputBytes caps the inline preview stored in step summary_json.
-	// The full untruncated output is always preserved in the artifact file store.
 	MaxInlineRawOutputBytes = 4096
+	// MaxStoredRawOutputBytes caps stdout and stderr persisted in a raw_output
+	// artifact so one step cannot fill the artifact directory.
+	MaxStoredRawOutputBytes = 1 << 20
+	// RetroRawOutputRetention is how long retro raw_output artifacts (whose run
+	// ids are not rows in runs) are kept before a sweep deletes them.
+	RetroRawOutputRetention = 14 * 24 * time.Hour
 )
 
 // RawAgentOutput is the structured payload persisted in raw_output artifacts for every
@@ -44,6 +49,17 @@ type RawAgentOutput struct {
 	Stderr     string `json:"stderr"`
 	ParsedText string `json:"parsed_text,omitempty"`
 	Error      string `json:"error,omitempty"`
+}
+
+// CapRawAgentOutput truncates stdout and stderr to MaxStoredRawOutputBytes.
+// The bool is true when either stream was cut. Callers record that on the
+// artifact as truncated, separate from the shorter inline preview.
+func CapRawAgentOutput(payload RawAgentOutput) (RawAgentOutput, bool) {
+	stdout, stdoutCut := TruncateInlinePreview(payload.Stdout, MaxStoredRawOutputBytes)
+	stderr, stderrCut := TruncateInlinePreview(payload.Stderr, MaxStoredRawOutputBytes)
+	payload.Stdout = stdout
+	payload.Stderr = stderr
+	return payload, stdoutCut || stderrCut
 }
 
 // TruncateInlinePreview caps s to at most maxBytes on a valid UTF-8 rune boundary
@@ -76,17 +92,17 @@ type Store struct {
 
 // Run represents a single tracked issue execution lifecycle.
 type Run struct {
-	ID           string     `json:"id"`
-	IssueNumber  int        `json:"issue_number"`
-	IssueTitle   string     `json:"issue_title"`
-	IssueURL     string     `json:"issue_url"`
-	Branch       string     `json:"branch"`
-	PRNumber     int        `json:"pr_number,omitempty"`
-	PRURL        string     `json:"pr_url,omitempty"`
-	Status       string     `json:"status"`
-	CurrentStep  string     `json:"current_step"`
-	CurrentTier  int        `json:"current_tier"`
-	AttemptCount int        `json:"attempt_count"`
+	ID               string     `json:"id"`
+	IssueNumber      int        `json:"issue_number"`
+	IssueTitle       string     `json:"issue_title"`
+	IssueURL         string     `json:"issue_url"`
+	Branch           string     `json:"branch"`
+	PRNumber         int        `json:"pr_number,omitempty"`
+	PRURL            string     `json:"pr_url,omitempty"`
+	Status           string     `json:"status"`
+	CurrentStep      string     `json:"current_step"`
+	CurrentTier      int        `json:"current_tier"`
+	AttemptCount     int        `json:"attempt_count"`
 	RiskLevel        string     `json:"risk_level"`
 	RiskReasons      []string   `json:"risk_reasons"`
 	ParentRunID      string     `json:"parent_run_id,omitempty"`
@@ -799,7 +815,62 @@ func (s *Store) SaveArtifact(ctx context.Context, art Artifact) error {
 	return nil
 }
 
+// DeleteRetroRawOutputsOlderThan removes raw_output artifacts whose run id is
+// not a row in runs (retro transcripts) and whose created_at is before olderThan.
+// Artifacts that belong to a real run are left for the run-delete trigger.
+// The returned records are the deleted rows so the caller can remove the files.
+func (s *Store) DeleteRetroRawOutputsOlderThan(ctx context.Context, olderThan time.Time) ([]Artifact, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT a.id, a.run_id, a.step_id, a.kind, a.content_path, a.sha256, a.metadata_json, a.created_at
+		FROM artifacts a
+		LEFT JOIN runs r ON r.id = a.run_id
+		WHERE a.kind = ? AND r.id IS NULL`, ArtifactKindRawOutput)
+	if err != nil {
+		return nil, fmt.Errorf("store: list retro raw outputs: %w", err)
+	}
+	defer rows.Close()
+
+	var doomed []Artifact
+	for rows.Next() {
+		var art Artifact
+		var stepIDNull sql.NullString
+		var createdAtStr string
+		if err := rows.Scan(
+			&art.ID,
+			&art.RunID,
+			&stepIDNull,
+			&art.Kind,
+			&art.ContentPath,
+			&art.SHA256,
+			&art.MetadataJSON,
+			&createdAtStr,
+		); err != nil {
+			return nil, fmt.Errorf("store: scan retro raw output: %w", err)
+		}
+		art.StepID = stepIDNull.String
+		art.CreatedAt, err = parseTime(createdAtStr)
+		if err != nil {
+			return nil, fmt.Errorf("store: parse retro raw output created_at: %w", err)
+		}
+		if art.CreatedAt.Before(olderThan) {
+			doomed = append(doomed, art)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate retro raw outputs: %w", err)
+	}
+	for _, art := range doomed {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM artifacts WHERE id = ?`, art.ID); err != nil {
+			return nil, fmt.Errorf("store: delete retro raw output %s: %w", art.ID, err)
+		}
+	}
+	return doomed, nil
+}
+
 // ListArtifacts returns all artifacts for a run ordered chronologically.
+// The last row is the newest. handleGetStepRawOutput relies on that order when
+// several raw_output rows exist for one step: it returns the latest attempt,
+// not an earlier resume.
 func (s *Store) ListArtifacts(ctx context.Context, runID string) ([]Artifact, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, run_id, step_id, kind, content_path, sha256, metadata_json, created_at

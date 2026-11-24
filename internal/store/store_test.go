@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -711,6 +712,77 @@ func TestStore_RawOutputArtifactRetroAndRunDeleteCascade(t *testing.T) {
 	}
 }
 
+func TestStore_PruneRetroRawOutputsByAge(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dir := t.TempDir()
+	s, err := store.Open(filepath.Join(dir, "factory.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	oldPath := filepath.Join(dir, "old.json")
+	newPath := filepath.Join(dir, "new.json")
+	runPath := filepath.Join(dir, "run.json")
+	for _, p := range []string{oldPath, newPath, runPath} {
+		if err := os.WriteFile(p, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldAt := time.Now().UTC().Add(-store.RetroRawOutputRetention - time.Hour)
+	if err := s.SaveArtifact(ctx, store.Artifact{
+		ID: "art-old", RunID: "retro-old", Kind: store.ArtifactKindRawOutput,
+		ContentPath: oldPath, CreatedAt: oldAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveArtifact(ctx, store.Artifact{
+		ID: "art-new", RunID: "retro-new", Kind: store.ArtifactKindRawOutput,
+		ContentPath: newPath, CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateRun(ctx, store.Run{
+		ID: "run-keep", IssueNumber: 9, IssueTitle: "keep", Status: "merged", CurrentStep: "release",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveArtifact(ctx, store.Artifact{
+		ID: "art-run", RunID: "run-keep", Kind: store.ArtifactKindRawOutput,
+		ContentPath: runPath, CreatedAt: oldAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := s.DeleteRetroRawOutputsOlderThan(ctx, time.Now().UTC().Add(-store.RetroRawOutputRetention))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(removed) != 1 || removed[0].ID != "art-old" {
+		t.Fatalf("removed = %+v, want art-old", removed)
+	}
+	if _, err := os.Stat(oldPath); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(removed[0].ContentPath)
+	if _, err := s.GetArtifact(ctx, "art-old"); err == nil {
+		t.Fatal("old retro artifact row still present")
+	}
+	if _, err := s.GetArtifact(ctx, "art-new"); err != nil {
+		t.Fatalf("recent retro artifact was pruned: %v", err)
+	}
+	if _, err := s.GetArtifact(ctx, "art-run"); err != nil {
+		t.Fatalf("run-linked artifact was pruned: %v", err)
+	}
+	if _, err := os.Stat(newPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(runPath); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTruncateInlinePreview(t *testing.T) {
 	t.Parallel()
 
@@ -728,5 +800,3 @@ func TestTruncateInlinePreview(t *testing.T) {
 		t.Fatalf("utf8 boundary truncation: got (%q, %v), want (%q, true)", p, trunc, "ab")
 	}
 }
-
-

@@ -1938,18 +1938,20 @@ func (e *Engine) failRun(ctx context.Context, run *store.Run, activeStep *store.
 }
 
 func (e *Engine) saveRawAgentOutput(ctx context.Context, runID string, step *store.Step, payload store.RawAgentOutput) rawOutputRef {
+	stdoutBytes := len(payload.Stdout)
+	stderrBytes := len(payload.Stderr)
+	payload, storedTruncated := store.CapRawAgentOutput(payload)
 	previewSource := payload.Stdout
 	if previewSource == "" {
 		previewSource = payload.Stderr
 	}
-	preview, truncated := store.TruncateInlinePreview(previewSource, store.MaxInlineRawOutputBytes)
+	preview, previewTruncated := store.TruncateInlinePreview(previewSource, store.MaxInlineRawOutputBytes)
 
 	ref := rawOutputRef{
 		StepID:    stepIDOf(step),
 		Preview:   preview,
-		Truncated: truncated,
+		Truncated: previewTruncated,
 		ExitCode:  payload.ExitCode,
-		Captured:  true,
 	}
 
 	rawJSON, err := json.MarshalIndent(payload, "", "  ")
@@ -1971,9 +1973,9 @@ func (e *Engine) saveRawAgentOutput(ctx context.Context, runID string, step *sto
 		"model":        payload.Model,
 		"exit_code":    payload.ExitCode,
 		"timed_out":    payload.TimedOut,
-		"stdout_bytes": len(payload.Stdout),
-		"stderr_bytes": len(payload.Stderr),
-		"truncated":    false,
+		"stdout_bytes": stdoutBytes,
+		"stderr_bytes": stderrBytes,
+		"truncated":    storedTruncated,
 	}
 	if payload.Error != "" {
 		meta["error"] = payload.Error
@@ -1987,6 +1989,7 @@ func (e *Engine) saveRawAgentOutput(ctx context.Context, runID string, step *sto
 	ref.ArtifactID = art.ID
 	ref.ArtifactKind = art.Kind
 	ref.ArtifactPath = art.ContentPath
+	ref.Captured = true
 	return ref
 }
 
@@ -2029,7 +2032,11 @@ func (e *Engine) saveArtifact(ctx context.Context, runID, stepID, kind, ext stri
 	}
 	fileName := fmt.Sprintf("%s-%s.%s", kind, artID, ext)
 	fullPath := filepath.Join(dir, fileName)
-	if err := os.WriteFile(fullPath, content, 0o644); err != nil {
+	mode := os.FileMode(0o644)
+	if kind == store.ArtifactKindRawOutput {
+		mode = 0o600
+	}
+	if err := os.WriteFile(fullPath, content, mode); err != nil {
 		return store.Artifact{}, err
 	}
 	sum := sha256.Sum256(content)
