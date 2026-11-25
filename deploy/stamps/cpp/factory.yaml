@@ -84,7 +84,7 @@ retro:
   core_repo: Ali4mini/software-factory
 
 preemption:
-  enabled: true
+  enabled: false
   poll_interval: 10s
   max_load_avg_ratio: 0.85
   min_free_mem_mb: 1024

@@ -274,7 +274,7 @@ func defaultConfig() Config {
 			CoreRepo:       "Ali4mini/software-factory",
 		},
 		Preemption: PreemptionConfig{
-			Enabled:         true,
+			Enabled:         false,
 			PollInterval:    10 * time.Second,
 			MaxLoadAvgRatio: 0.85,
 			MinFreeMemMB:    1024,
