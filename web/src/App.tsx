@@ -9,6 +9,7 @@ import {
   KeyRound,
   LogOut,
   Menu,
+  MessageSquare,
   MessageSquareWarning,
   PauseCircle,
   PlayCircle,
@@ -50,6 +51,7 @@ import {
   CommandPalette,
   PaletteSectionId,
 } from "./components/CommandPalette";
+import { ChatDrawer } from "./components/ChatDrawer";
 import { SandboxImageBanner } from "./components/SandboxImageBanner";
 import { SubmitTaskModal } from "./components/SubmitTaskModal";
 import { EventStreamStatus, useEventStream } from "./hooks/useEventStream";
@@ -339,6 +341,7 @@ export function App() {
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
   const [submitModalOpen, setSubmitModalOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [operatorMenuOpen, setOperatorMenuOpen] = useState(false);
@@ -465,6 +468,20 @@ export function App() {
   useEffect(() => {
     void refreshSnapshot();
   }, [refreshSnapshot]);
+
+  // Support #/runs/{id} hash navigation (e.g. from assistant citation links)
+  useEffect(() => {
+    const syncHash = () => {
+      const match = /^#\/runs\/([^/?#]+)/.exec(window.location.hash);
+      if (match) {
+        setActiveSection("runs");
+        setSelectedRunId(decodeURIComponent(match[1]));
+      }
+    };
+    syncHash();
+    window.addEventListener("hashchange", syncHash);
+    return () => window.removeEventListener("hashchange", syncHash);
+  }, []);
 
   // Global Cmd+K / Ctrl+K shortcut for Command Palette
   useEffect(() => {
@@ -923,6 +940,23 @@ export function App() {
               <span>Queue: {queueBadge.label}</span>
             </div>
 
+            {/* Factory Assistant Chat Drawer Toggle */}
+            <button
+              type="button"
+              data-testid="chat-drawer-toggle"
+              aria-label="Toggle Factory Assistant"
+              aria-expanded={chatOpen}
+              onClick={() => setChatOpen((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
+                chatOpen
+                  ? "border-[#B4F224]/50 bg-[#B4F224]/15 text-[#B4F224]"
+                  : "border-[#26262A] bg-[#131316] text-[#EDEDED] hover:border-[#B4F224]/40 hover:text-[#B4F224]"
+              }`}
+            >
+              <MessageSquare className="h-3.5 w-3.5 text-[#B4F224]" />
+              <span>Ask AI</span>
+            </button>
+
             {/* Operator Menu / Sign In */}
             {principal ? (
               <div ref={operatorMenuRef} className="relative">
@@ -1181,6 +1215,7 @@ export function App() {
         onNavigate={handleSelectNav}
         onToggleQueue={handleToggleQueue}
         onOpenSubmitTask={() => setSubmitModalOpen(true)}
+        onOpenChat={() => setChatOpen(true)}
         onResync={() => {
           setRunsRefreshTick((n) => n + 1);
           void refreshSnapshot();
@@ -1192,6 +1227,14 @@ export function App() {
         open={submitModalOpen}
         onClose={() => setSubmitModalOpen(false)}
         onSubmitted={handleTaskSubmitted}
+      />
+
+      {/* Factory Assistant Chat Drawer */}
+      <ChatDrawer
+        open={chatOpen}
+        onClose={() => setChatOpen(false)}
+        onSelectRun={handleSelectRun}
+        selectedRunId={selectedRunId}
       />
 
       {/* Optional Sign-In Modal (when auth isn't hard-enforced yet or user clicks top-bar Sign in) */}

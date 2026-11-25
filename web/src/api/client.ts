@@ -530,6 +530,51 @@ export interface RetroSummary {
   results?: RetroActionOutcome[];
 }
 
+export interface ChatSession {
+  id: string;
+  title: string;
+  actor_id: string;
+  harness_session_id?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChatCitation {
+  kind: "run" | "step" | "event" | "artifact" | "knob" | "issue" | "pr" | string;
+  id: string;
+  run_id?: string;
+  label?: string;
+}
+
+export interface ChatMessage {
+  id: number;
+  session_id: string;
+  role: "user" | "assistant" | string;
+  content: string;
+  citations: ChatCitation[] | null;
+  model?: string;
+  tokens_in: number;
+  tokens_out: number;
+  created_at: string;
+}
+
+export interface ListChatSessionsResponse {
+  sessions: ChatSession[];
+}
+
+export interface ChatSessionDetailResponse {
+  session: ChatSession;
+  messages: ChatMessage[];
+}
+
+export interface SendChatMessageCallbacks {
+  onUserMessage?: (msg: ChatMessage) => void;
+  onDelta?: (text: string) => void;
+  onDone?: (msg: ChatMessage) => void;
+  onError?: (message: string) => void;
+  signal?: AbortSignal;
+}
+
 export class APIError extends Error {
   readonly status: number;
   readonly code?: string;
@@ -842,6 +887,178 @@ export class FactoryAPIClient {
       method: "POST",
     });
   }
+
+  listChatSessions(limit?: number): Promise<ListChatSessionsResponse> {
+    const qs =
+      limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
+    return this.request<ListChatSessionsResponse>(`/api/v1/chat/sessions${qs}`);
+  }
+
+  createChatSession(title?: string): Promise<ChatSession> {
+    return this.request<ChatSession>("/api/v1/chat/sessions", {
+      method: "POST",
+      body: JSON.stringify(title !== undefined ? { title } : {}),
+    });
+  }
+
+  getChatSessionMessages(
+    sessionId: string,
+    limit?: number
+  ): Promise<ChatSessionDetailResponse> {
+    const qs =
+      limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
+    return this.request<ChatSessionDetailResponse>(
+      `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/messages${qs}`
+    );
+  }
+
+  deleteChatSession(sessionId: string): Promise<void> {
+    return this.request<void>(
+      `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}`,
+      { method: "DELETE" }
+    );
+  }
+
+  async sendChatMessage(
+    sessionId: string,
+    content: string,
+    callbacks: SendChatMessageCallbacks = {}
+  ): Promise<ChatMessage | null> {
+    const fetchFn = this.fetchImpl ?? globalThis.fetch;
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    };
+
+    const token = this.resolveToken();
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
+
+    const response = await fetchFn(
+      `${this.baseUrl}/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/messages`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ content }),
+        credentials: "include",
+        signal: callbacks.signal,
+      }
+    );
+
+    if (!response.ok) {
+      throw await parseAPIError(response);
+    }
+
+    if (!response.body) {
+      throw new APIError(500, "Chat stream response body is empty");
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let doneMessage: ChatMessage | null = null;
+    let streamError: string | null = null;
+
+    const dispatchFrame = (rawFrame: string) => {
+      const normalized = rawFrame.replace(/\r\n/g, "\n").trim();
+      if (!normalized) {
+        return;
+      }
+
+      let eventName = "message";
+      const dataLines: string[] = [];
+
+      for (const line of normalized.split("\n")) {
+        if (line.startsWith(":")) {
+          continue;
+        }
+        if (line.startsWith("event:")) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+
+      if (dataLines.length === 0) {
+        return;
+      }
+
+      const rawData = dataLines.join("\n");
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawData);
+      } catch {
+        return;
+      }
+
+      switch (eventName) {
+        case "user_message":
+          if (parsed && typeof parsed === "object") {
+            callbacks.onUserMessage?.(parsed as ChatMessage);
+          }
+          break;
+        case "delta":
+          if (
+            parsed &&
+            typeof parsed === "object" &&
+            typeof (parsed as { text?: unknown }).text === "string"
+          ) {
+            callbacks.onDelta?.((parsed as { text: string }).text);
+          }
+          break;
+        case "done":
+          if (parsed && typeof parsed === "object" && "id" in parsed) {
+            doneMessage = parsed as ChatMessage;
+            callbacks.onDone?.(doneMessage);
+          }
+          break;
+        case "error": {
+          const msg =
+            parsed &&
+            typeof parsed === "object" &&
+            typeof (parsed as { error?: unknown }).error === "string"
+              ? (parsed as { error: string }).error
+              : "Chat streaming failed";
+          streamError = msg;
+          callbacks.onError?.(msg);
+          break;
+        }
+        default:
+          break;
+      }
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+        let boundary = buffer.indexOf("\n\n");
+        while (boundary !== -1) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          dispatchFrame(frame);
+          boundary = buffer.indexOf("\n\n");
+        }
+      }
+
+      const tail = (buffer + decoder.decode()).replace(/\r\n/g, "\n").trim();
+      if (tail) {
+        dispatchFrame(tail);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    if (streamError !== null) {
+      throw new APIError(500, streamError);
+    }
+
+    return doneMessage;
+  }
 }
 
 async function parseAPIError(response: Response): Promise<APIError> {
@@ -923,3 +1140,16 @@ export const fetchRetro = () => defaultAPIClient.fetchRetro();
 export const triggerRetro = (mode?: "scan" | "apply") =>
   defaultAPIClient.triggerRetro(mode);
 export const logout = () => defaultAPIClient.logout();
+export const listChatSessions = (limit?: number) =>
+  defaultAPIClient.listChatSessions(limit);
+export const createChatSession = (title?: string) =>
+  defaultAPIClient.createChatSession(title);
+export const getChatSessionMessages = (sessionId: string, limit?: number) =>
+  defaultAPIClient.getChatSessionMessages(sessionId, limit);
+export const deleteChatSession = (sessionId: string) =>
+  defaultAPIClient.deleteChatSession(sessionId);
+export const sendChatMessage = (
+  sessionId: string,
+  content: string,
+  callbacks?: SendChatMessageCallbacks
+) => defaultAPIClient.sendChatMessage(sessionId, content, callbacks);

@@ -5,6 +5,7 @@ import {
   CornerDownLeft,
   Cpu,
   History,
+  MessageSquare,
   PauseCircle,
   PlayCircle,
   Plug,
@@ -34,6 +35,7 @@ export interface CommandPaletteProps {
   onNavigate: (section: PaletteSectionId) => void;
   onToggleQueue: () => Promise<void> | void;
   onOpenSubmitTask: () => void;
+  onOpenChat?: () => void;
   onResync: () => void;
 }
 
@@ -60,6 +62,7 @@ export function CommandPalette({
   onNavigate,
   onToggleQueue,
   onOpenSubmitTask,
+  onOpenChat,
   onResync,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
@@ -116,6 +119,21 @@ export function CommandPalette({
           onResync();
         },
       },
+      ...(onOpenChat
+        ? [
+            {
+              id: "action-chat",
+              group: "Actions" as const,
+              label: "Open Factory Assistant",
+              secondary: "Ask AI about runs, failures, capacity & knobs",
+              icon: MessageSquare,
+              onExecute: () => {
+                onClose();
+                onOpenChat();
+              },
+            },
+          ]
+        : []),
     ];
 
     const navEntries: PaletteEntry[] = [
@@ -216,6 +234,7 @@ export function CommandPalette({
     canToggleQueue,
     onClose,
     onOpenSubmitTask,
+    onOpenChat,
     onToggleQueue,
     onResync,
     onNavigate,
