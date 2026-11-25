@@ -37,7 +37,6 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 	sandboxOnly := fs.Bool("sandbox-only", false, "run only sandbox image and verify-tool preflight checks")
 	repo := fs.String("repo", envOrDefault("FACTORY_GITHUB_REPO", ""), "target GitHub repository in owner/repo format (required unless set in --config, --ports-only, or --sandbox-only)")
 	defaultBranch := fs.String("default-branch", "", "repository default branch to check protection on (defaults to main or --config)")
-	botToken := fs.String("bot-token", os.Getenv("FACTORY_GITHUB_TOKEN"), "factory bot GitHub PAT (or FACTORY_GITHUB_TOKEN env)")
 	hermesToken := fs.String("hermes-token", os.Getenv("FACTORY_HERMES_GITHUB_TOKEN"), "optional Hermes GitHub token to verify read-only access")
 	checkoutPath := fs.String("checkout-path", "", "optional local repo checkout path to verify read-only mount")
 	oauthMountPath := fs.String("oauth-mount", "", "optional OAuth credentials directory path to verify (defaults to sandbox.oauth_mount_path from --config)")
@@ -185,7 +184,6 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 	report := hermes.RunDoctor(ctx, hermes.DoctorInput{
 		Repo:                    resolvedRepo,
 		DefaultBranch:           resolvedBranch,
-		BotToken:                strings.TrimSpace(*botToken),
 		HermesToken:             strings.TrimSpace(*hermesToken),
 		LocalCheckoutPath:       strings.TrimSpace(*checkoutPath),
 		GitHubAPIURL:            strings.TrimSpace(*githubAPIURL),

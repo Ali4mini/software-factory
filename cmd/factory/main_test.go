@@ -600,7 +600,7 @@ func TestRegisterLockedPlugins_EnforcesGrantedSecretsAndEgressNetwork(t *testing
 	envMap := map[string]string{
 		"EXT_API_KEY":               "secret-ext-value",
 		"UNGRANTED_ANTHROPIC_TOKEN": "should-never-pass",
-		"FACTORY_GITHUB_TOKEN":      "should-never-pass",
+		"UNGRANTED_SECRET_TOKEN":    "should-never-pass",
 	}
 	lookupEnv := func(k string) (string, bool) {
 		v, ok := envMap[k]
@@ -636,7 +636,7 @@ func TestRegisterLockedPlugins_EnforcesGrantedSecretsAndEgressNetwork(t *testing
 	if !strings.Contains(joined, "EXT_API_KEY=secret-ext-value") {
 		t.Fatalf("expected granted secret in container env, got %v", ctrEnv)
 	}
-	if strings.Contains(joined, "UNGRANTED_ANTHROPIC_TOKEN") || strings.Contains(joined, "FACTORY_GITHUB_TOKEN") {
+	if strings.Contains(joined, "UNGRANTED_ANTHROPIC_TOKEN") || strings.Contains(joined, "UNGRANTED_SECRET_TOKEN") {
 		t.Fatalf("ungranted host secret leaked into external plugin container env: %v", ctrEnv)
 	}
 	if string(fakeDocker.createdHost[0].NetworkMode) != "factory-egress-net" {

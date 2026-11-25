@@ -177,7 +177,7 @@ func testControlPlaneConfig() *config.Config {
 			Config: map[string]any{
 				"poll_interval": "20s",
 				"token":         "ghp_superSecretTokenValue123",
-				"token_ref":     "${FACTORY_GITHUB_TOKEN}",
+				"token_ref":     "${PLUGIN_API_TOKEN}",
 			},
 		},
 		{
@@ -496,7 +496,6 @@ func TestControlPlane_ConfigAndPluginsAreStrictlyReadOnly(t *testing.T) {
 			},
 			Permissions: pluginhost.Permissions{
 				Network:    []string{"api.github.com"},
-				Secrets:    []string{"FACTORY_GITHUB_TOKEN"},
 				Filesystem: "none",
 			},
 			Hooks: []string{"on_run_finished"},
@@ -579,7 +578,7 @@ func TestControlPlane_ConfigAndPluginsAreStrictlyReadOnly(t *testing.T) {
 				t.Fatalf("GET /api/v1/config leaked secret %q in response:\n%s", leaked, rawBody)
 			}
 		}
-		for _, expected := range []string{`"read_only":true`, "${FACTORY_GITHUB_TOKEN}", "$WIDGET_API_KEY", "WIDGET_API_KEY"} {
+		for _, expected := range []string{`"read_only":true`, "${PLUGIN_API_TOKEN}", "$WIDGET_API_KEY", "WIDGET_API_KEY"} {
 			if !strings.Contains(rawBody, expected) {
 				t.Fatalf("GET /api/v1/config missing expected %q in response:\n%s", expected, rawBody)
 			}

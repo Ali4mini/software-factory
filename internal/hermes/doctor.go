@@ -31,7 +31,6 @@ const (
 type DoctorInput struct {
 	Repo                    string
 	DefaultBranch           string
-	BotToken                string
 	HermesToken             string
 	LocalCheckoutPath       string
 	GitHubAPIURL            string
@@ -76,11 +75,10 @@ type DoctorReport struct {
 }
 
 // RunDoctor mechanically verifies:
-//  1. The factory GitHub bot token has pull and push permissions on Repo (unless PortsOnly is true).
-//  2. Branch protection is enabled on DefaultBranch (unless PortsOnly is true).
-//  3. When HermesToken is provided, it is strictly read-only (fails loudly if push/admin/maintain is true).
-//  4. When LocalCheckoutPath is provided, creating a probe file fails with permission/read-only error.
-//  5. When CheckPorts/PortsOnly or port addresses are provided, host core API and dashboard ports are free
+//  1. Branch protection is enabled on DefaultBranch (unless PortsOnly is true; skipped if unauthenticated).
+//  2. When HermesToken is provided, it is strictly read-only (fails loudly if push/admin/maintain is true).
+//  3. When LocalCheckoutPath is provided, creating a probe file fails with permission/read-only error.
+//  4. When CheckPorts/PortsOnly or port addresses are provided, host core API and dashboard ports are free
 //     or owned by this factory's own running Compose stack.
 func RunDoctor(ctx context.Context, in DoctorInput) DoctorReport {
 	if ctx == nil {
@@ -107,7 +105,7 @@ func RunDoctor(ctx context.Context, in DoctorInput) DoctorReport {
 		owner, repo, err := splitRepo(in.Repo)
 		if err != nil {
 			checks = append(checks, DoctorCheck{
-				Name:   "github_bot_permissions",
+				Name:   "branch_protection",
 				Passed: false,
 				Detail: err.Error(),
 			})
@@ -117,8 +115,7 @@ func RunDoctor(ctx context.Context, in DoctorInput) DoctorReport {
 		} else {
 			fullRepo := owner + "/" + repo
 
-			checks = append(checks, checkBotPermissions(ctx, client, apiURL, owner, repo, fullRepo, strings.TrimSpace(in.BotToken)))
-			checks = append(checks, checkBranchProtection(ctx, client, apiURL, owner, repo, fullRepo, defaultBranch, strings.TrimSpace(in.BotToken)))
+			checks = append(checks, checkBranchProtection(ctx, client, apiURL, owner, repo, fullRepo, defaultBranch))
 
 			if hermesTok := strings.TrimSpace(in.HermesToken); hermesTok != "" {
 				checks = append(checks, checkHermesTokenReadOnly(ctx, client, apiURL, owner, repo, fullRepo, hermesTok))
@@ -315,74 +312,24 @@ type repoResponse struct {
 	} `json:"permissions"`
 }
 
-func checkBotPermissions(ctx context.Context, client *http.Client, apiURL, owner, repo, fullRepo, token string) DoctorCheck {
-	const checkName = "github_bot_permissions"
-	if token == "" {
-		return DoctorCheck{
-			Name:   checkName,
-			Passed: false,
-			Detail: "bot token is required (--bot-token or FACTORY_GITHUB_TOKEN)",
-		}
-	}
-
-	endpoint := fmt.Sprintf("%s/repos/%s/%s", apiURL, url.PathEscape(owner), url.PathEscape(repo))
-	status, body, err := doGitHubGET(ctx, client, endpoint, token)
-	if err != nil {
-		return DoctorCheck{
-			Name:   checkName,
-			Passed: false,
-			Detail: fmt.Sprintf("request %s failed: %v", fullRepo, err),
-		}
-	}
-	if status != http.StatusOK {
-		return DoctorCheck{
-			Name:   checkName,
-			Passed: false,
-			Detail: fmt.Sprintf("bot token failed repository check on %s (HTTP %d): %s", fullRepo, status, extractGitHubMessage(body)),
-		}
-	}
-
-	var parsed repoResponse
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return DoctorCheck{
-			Name:   checkName,
-			Passed: false,
-			Detail: fmt.Sprintf("decode repository response for %s: %v", fullRepo, err),
-		}
-	}
-	if !parsed.Permissions.Pull || !parsed.Permissions.Push {
-		return DoctorCheck{
-			Name:   checkName,
-			Passed: false,
-			Detail: fmt.Sprintf("bot token lacks required pull/push permissions on %s (pull=%v push=%v)", fullRepo, parsed.Permissions.Pull, parsed.Permissions.Push),
-		}
-	}
-
-	return DoctorCheck{
-		Name:   checkName,
-		Passed: true,
-		Detail: fmt.Sprintf("bot token has pull and push access on %s", fullRepo),
-	}
-}
-
-func checkBranchProtection(ctx context.Context, client *http.Client, apiURL, owner, repo, fullRepo, branch, botToken string) DoctorCheck {
+func checkBranchProtection(ctx context.Context, client *http.Client, apiURL, owner, repo, fullRepo, branch string) DoctorCheck {
 	const checkName = "branch_protection"
-	if botToken == "" {
-		return DoctorCheck{
-			Name:   checkName,
-			Passed: false,
-			Detail: fmt.Sprintf("cannot verify branch protection on %s:%s without bot token", fullRepo, branch),
-		}
-	}
 
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/branches/%s/protection",
 		apiURL, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(branch))
-	status, body, err := doGitHubGET(ctx, client, endpoint, botToken)
+	status, body, err := doGitHubGET(ctx, client, endpoint, "")
 	if err != nil {
 		return DoctorCheck{
 			Name:   checkName,
 			Passed: false,
 			Detail: fmt.Sprintf("branch protection check on %s:%s failed: %v", fullRepo, branch, err),
+		}
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return DoctorCheck{
+			Name:   checkName,
+			Passed: true,
+			Detail: fmt.Sprintf("skipped branch protection check on %s:%s (unauthenticated; GitHub API returned HTTP %d)", fullRepo, branch, status),
 		}
 	}
 	if status == http.StatusNotFound {

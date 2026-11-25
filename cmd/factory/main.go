@@ -248,9 +248,6 @@ func runServe(args []string, stderr io.Writer) error {
 	ghEnv := []string{
 		"FACTORY_GITHUB_REPO=" + cfg.Project.Repo,
 	}
-	if tok := strings.TrimSpace(os.Getenv("FACTORY_GITHUB_TOKEN")); tok != "" {
-		ghEnv = append(ghEnv, "FACTORY_GITHUB_TOKEN="+tok)
-	}
 	if apiURL := strings.TrimSpace(os.Getenv("FACTORY_GITHUB_API_URL")); apiURL != "" {
 		ghEnv = append(ghEnv, "FACTORY_GITHUB_API_URL="+apiURL)
 	}
@@ -429,7 +426,6 @@ func runServe(args []string, stderr io.Writer) error {
 		Plugins:        host,
 		Harnesses:      harness.NewDefaultRegistry(),
 		ArtifactDir:    artifactsDir,
-		GitHubToken:    strings.TrimSpace(os.Getenv("FACTORY_GITHUB_TOKEN")),
 		GitHubPlugin:   "github",
 		MCPBridge:      bridge,
 		ToolBinaryPath: toolBinaryPath,
@@ -474,7 +470,6 @@ func runServe(args []string, stderr io.Writer) error {
 		Sandbox:      sbRunner,
 		Harnesses:    harness.NewDefaultRegistry(),
 		ArtifactDir:  artifactsDir,
-		GitHubToken:  strings.TrimSpace(os.Getenv("FACTORY_GITHUB_TOKEN")),
 		GitHubPlugin: "github",
 		Logger:       logger,
 	})

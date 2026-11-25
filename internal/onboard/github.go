@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -83,18 +84,28 @@ type LabelSyncResult struct {
 	IssuesWriteForbidden bool
 }
 
-// PermissionVerification reports the outcome of verifying fine-grained token permissions on a repo.
-type PermissionVerification struct {
-	OK      bool
-	Missing []string
-	Detail  string
-}
-
 // BranchProtectionResult reports the outcome of checking or enabling branch protection.
 type BranchProtectionResult struct {
-	Enabled         bool
-	AlreadyEnabled  bool
-	Detail          string
+	Enabled        bool
+	AlreadyEnabled bool
+	Detail         string
+}
+
+type httpStatusError struct {
+	Status  int
+	Message string
+}
+
+func (e *httpStatusError) Error() string {
+	return e.Message
+}
+
+func isAuthRequiredError(err error) bool {
+	var stErr *httpStatusError
+	if errors.As(err, &stErr) {
+		return stErr.Status == http.StatusUnauthorized || stErr.Status == http.StatusForbidden || stErr.Status == http.StatusNotFound
+	}
+	return false
 }
 
 // GitHubClient performs GitHub REST API calls needed by `factory onboard`.
@@ -181,8 +192,11 @@ func (c *GitHubClient) EnsureLabels(ctx context.Context, owner, repo string) (La
 				existingSet[strings.ToLower(strings.TrimSpace(lbl.Name))] = true
 			}
 		}
-	} else if status == http.StatusForbidden || status == http.StatusUnauthorized {
-		return res, fmt.Errorf("list labels returned HTTP %d: %s", status, extractGitHubMessage(body))
+	} else if status == http.StatusForbidden || status == http.StatusUnauthorized || status == http.StatusNotFound {
+		return res, &httpStatusError{
+			Status:  status,
+			Message: fmt.Sprintf("list labels returned HTTP %d: %s", status, extractGitHubMessage(body)),
+		}
 	}
 
 	createURL := fmt.Sprintf("%s/repos/%s/%s/labels", c.BaseURL, url.PathEscape(owner), url.PathEscape(repo))
@@ -211,149 +225,23 @@ func (c *GitHubClient) EnsureLabels(ctx context.Context, owner, repo string) (La
 				continue
 			}
 			return res, fmt.Errorf("create label %q returned HTTP 422: %s", spec.Name, extractGitHubMessage(postBody))
+		case http.StatusUnauthorized, http.StatusNotFound:
+			return res, &httpStatusError{
+				Status:  postStatus,
+				Message: fmt.Sprintf("create label %q returned HTTP %d: %s", spec.Name, postStatus, extractGitHubMessage(postBody)),
+			}
 		case http.StatusForbidden:
 			res.IssuesWriteForbidden = true
-			return res, fmt.Errorf("create label %q returned HTTP 403 (missing issues:write permission): %s", spec.Name, extractGitHubMessage(postBody))
+			return res, &httpStatusError{
+				Status:  postStatus,
+				Message: fmt.Sprintf("create label %q returned HTTP 403 (missing issues:write permission): %s", spec.Name, extractGitHubMessage(postBody)),
+			}
 		default:
 			return res, fmt.Errorf("create label %q returned HTTP %d: %s", spec.Name, postStatus, extractGitHubMessage(postBody))
 		}
 	}
 
 	return res, nil
-}
-
-// VerifyTokenPermissions verifies that the token has contents (read+write), issues (read+write),
-// pull-requests (read+write), and metadata (read) access on owner/repo, reporting specifically
-// which permissions are missing.
-func (c *GitHubClient) VerifyTokenPermissions(ctx context.Context, owner, repo string, knownIssuesWrite bool) PermissionVerification {
-	if strings.TrimSpace(c.Token) == "" {
-		return PermissionVerification{
-			OK:      false,
-			Missing: []string{"token"},
-			Detail:  "GitHub token is missing",
-		}
-	}
-
-	var missing []string
-	addMissing := func(perm string) {
-		for _, m := range missing {
-			if m == perm {
-				return
-			}
-		}
-		missing = append(missing, perm)
-	}
-
-	// 1. Repository metadata + contents pull/push permissions.
-	repoInfo, repoStatus, repoErr := c.GetRepo(ctx, owner, repo)
-	if repoErr != nil {
-		switch repoStatus {
-		case http.StatusUnauthorized:
-			return PermissionVerification{
-				OK:      false,
-				Missing: []string{"authentication"},
-				Detail:  "GitHub token was rejected (HTTP 401 Unauthorized): check that the token is valid and not expired",
-			}
-		case http.StatusForbidden, http.StatusNotFound:
-			addMissing("metadata:read")
-			return PermissionVerification{
-				OK:      false,
-				Missing: missing,
-				Detail:  fmt.Sprintf("token lacks repository access on %s/%s (missing: %s)", owner, repo, strings.Join(missing, ", ")),
-			}
-		default:
-			return PermissionVerification{
-				OK:      false,
-				Missing: []string{"metadata:read"},
-				Detail:  fmt.Sprintf("failed to verify token against %s/%s: %v", owner, repo, repoErr),
-			}
-		}
-	}
-
-	if !repoInfo.Permissions.Pull {
-		addMissing("contents:read")
-	}
-	if !repoInfo.Permissions.Push {
-		addMissing("contents:write")
-	}
-
-	// 2. Contents read probe.
-	contentsURL := fmt.Sprintf("%s/repos/%s/%s/contents", c.BaseURL, url.PathEscape(owner), url.PathEscape(repo))
-	if status, _, _, err := c.do(ctx, http.MethodGet, contentsURL, nil); err != nil {
-		addMissing("contents:read (probe failed)")
-	} else if status == http.StatusForbidden || status == http.StatusUnauthorized {
-		addMissing("contents:read")
-	} else if status != http.StatusOK && status != http.StatusNotFound {
-		addMissing(fmt.Sprintf("contents:read (HTTP %d)", status))
-	}
-
-	// 3. Contents write probe (non-destructive: POST empty body {} to /git/blobs returns 422 when authorized,
-	// 409 on an empty repository when authorized, and 403/401 when missing contents:write).
-	blobsURL := fmt.Sprintf("%s/repos/%s/%s/git/blobs", c.BaseURL, url.PathEscape(owner), url.PathEscape(repo))
-	if status, _, _, err := c.do(ctx, http.MethodPost, blobsURL, map[string]any{}); err != nil {
-		addMissing("contents:write (probe failed)")
-	} else if status == http.StatusForbidden || status == http.StatusUnauthorized {
-		addMissing("contents:write")
-	} else if status != http.StatusUnprocessableEntity && status != http.StatusConflict && status != http.StatusOK && status != http.StatusCreated {
-		addMissing(fmt.Sprintf("contents:write (HTTP %d)", status))
-	}
-
-	// 4. Issues read probe.
-	issuesURL := fmt.Sprintf("%s/repos/%s/%s/issues?per_page=1&state=all", c.BaseURL, url.PathEscape(owner), url.PathEscape(repo))
-	if status, _, _, err := c.do(ctx, http.MethodGet, issuesURL, nil); err != nil {
-		addMissing("issues:read (probe failed)")
-	} else if status == http.StatusForbidden || status == http.StatusUnauthorized {
-		addMissing("issues:read")
-	} else if status != http.StatusOK {
-		addMissing(fmt.Sprintf("issues:read (HTTP %d)", status))
-	}
-
-	// 5. Issues write probe (non-destructive: POST empty body {} to /labels always returns 422 Validation Failed
-	// when authorized and never creates a label; returns 403/401 when missing issues:write).
-	if !knownIssuesWrite {
-		labelsURL := fmt.Sprintf("%s/repos/%s/%s/labels", c.BaseURL, url.PathEscape(owner), url.PathEscape(repo))
-		if status, _, _, err := c.do(ctx, http.MethodPost, labelsURL, map[string]any{}); err != nil {
-			addMissing("issues:write (probe failed)")
-		} else if status == http.StatusForbidden || status == http.StatusUnauthorized {
-			addMissing("issues:write")
-		} else if status != http.StatusUnprocessableEntity && status != http.StatusOK && status != http.StatusCreated {
-			addMissing(fmt.Sprintf("issues:write (HTTP %d)", status))
-		}
-	}
-
-	// 6. Pull requests read probe.
-	pullsURL := fmt.Sprintf("%s/repos/%s/%s/pulls?per_page=1&state=all", c.BaseURL, url.PathEscape(owner), url.PathEscape(repo))
-	if status, _, _, err := c.do(ctx, http.MethodGet, pullsURL, nil); err != nil {
-		addMissing("pull-requests:read (probe failed)")
-	} else if status == http.StatusForbidden || status == http.StatusUnauthorized {
-		addMissing("pull-requests:read")
-	} else if status != http.StatusOK {
-		addMissing(fmt.Sprintf("pull-requests:read (HTTP %d)", status))
-	}
-
-	// 7. Pull requests write probe (non-destructive: POST empty body {} returns 422 Validation Failed
-	// when authorized, 403/401 when missing pull-requests:write).
-	pullsPostURL := fmt.Sprintf("%s/repos/%s/%s/pulls", c.BaseURL, url.PathEscape(owner), url.PathEscape(repo))
-	if status, _, _, err := c.do(ctx, http.MethodPost, pullsPostURL, map[string]any{}); err != nil {
-		addMissing("pull-requests:write (probe failed)")
-	} else if status == http.StatusForbidden || status == http.StatusUnauthorized {
-		addMissing("pull-requests:write")
-	} else if status != http.StatusUnprocessableEntity && status != http.StatusOK && status != http.StatusCreated {
-		addMissing(fmt.Sprintf("pull-requests:write (HTTP %d)", status))
-	}
-
-	if len(missing) > 0 {
-		return PermissionVerification{
-			OK:      false,
-			Missing: missing,
-			Detail:  fmt.Sprintf("token is missing required permission(s) on %s/%s: %s", owner, repo, strings.Join(missing, ", ")),
-		}
-	}
-
-	return PermissionVerification{
-		OK:     true,
-		Detail: fmt.Sprintf("token verified on %s/%s (contents:read+write, issues:read+write, pull-requests:read+write, metadata:read)", owner, repo),
-	}
 }
 
 // EnableBranchProtection enables baseline branch protection on branch idempotently.
@@ -387,6 +275,12 @@ func (c *GitHubClient) EnableBranchProtection(ctx context.Context, owner, repo, 
 	putStatus, putBody, _, putErr := c.do(ctx, http.MethodPut, endpoint, payload)
 	if putErr != nil {
 		return BranchProtectionResult{}, fmt.Errorf("enable branch protection on %s/%s:%s: %w", owner, repo, branch, putErr)
+	}
+	if putStatus == http.StatusUnauthorized || putStatus == http.StatusForbidden || putStatus == http.StatusNotFound {
+		return BranchProtectionResult{}, &httpStatusError{
+			Status:  putStatus,
+			Message: fmt.Sprintf("enable branch protection on %s/%s:%s returned HTTP %d: %s", owner, repo, branch, putStatus, extractGitHubMessage(putBody)),
+		}
 	}
 	if putStatus != http.StatusOK && putStatus != http.StatusCreated {
 		return BranchProtectionResult{}, fmt.Errorf("enable branch protection on %s/%s:%s returned HTTP %d: %s",

@@ -21,9 +21,6 @@ var onboardPortProber = func() *ports.Prober {
 	return ports.DefaultProber()
 }
 
-// onboardPromptToken prompts for a GitHub token with echo disabled. Overridable in tests.
-var onboardPromptToken = onboard.PromptHiddenToken
-
 func runOnboard(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("onboard", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -42,15 +39,12 @@ func runOnboard(args []string, stdout, stderr io.Writer) error {
 	image := fs.String("image", "software-factory:latest", "factory core container image")
 	protectBranch := fs.Bool("protect-branch", false, "enable baseline branch protection on the detected default branch (off by default)")
 	githubAPIURL := fs.String("github-api-url", envOrDefault("FACTORY_GITHUB_API_URL", onboard.DefaultGitHubAPIURL), "GitHub REST API base URL")
-	tokenEnv := fs.String("token-env", "", "optional environment variable name containing the GitHub PAT (defaults to FACTORY_GITHUB_TOKEN, GITHUB_TOKEN, existing .env, or hidden prompt)")
 	asJSON := fs.Bool("json", false, "output checklist report as JSON")
 
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	// Do not apply the 60s timeout before interactive token prompting;
-	// onboard.Run applies APITimeout after token resolution completes.
 	report, err := onboard.Run(context.Background(), onboard.Options{
 		Repo:          strings.TrimSpace(*repo),
 		Project:       strings.TrimSpace(*project),
@@ -65,12 +59,9 @@ func runOnboard(args []string, stdout, stderr io.Writer) error {
 		Image:         strings.TrimSpace(*image),
 		ProtectBranch: *protectBranch,
 		GitHubAPIURL:  strings.TrimSpace(*githubAPIURL),
-		TokenEnv:      strings.TrimSpace(*tokenEnv),
 		APITimeout:    60 * time.Second,
 		PortProber:    onboardPortProber(),
 		LookupEnv:     os.LookupEnv,
-		PromptToken:   onboardPromptToken,
-		PromptOut:     stderr,
 	})
 	if err != nil {
 		return err

@@ -198,7 +198,7 @@ func NewGitHubClient(baseURL, token, repo string, httpClient *http.Client) *GitH
 func NewGitHubClientFromEnv() *GitHubClient {
 	return NewGitHubClient(
 		os.Getenv("FACTORY_GITHUB_API_URL"),
-		os.Getenv("FACTORY_GITHUB_TOKEN"),
+		"",
 		os.Getenv("FACTORY_GITHUB_REPO"),
 		nil,
 	)
