@@ -322,6 +322,10 @@ func (s *Store) SaveWebAuthnChallenge(ctx context.Context, ch WebAuthnChallenge)
 	}
 	ch.ExpiresAt = ch.ExpiresAt.UTC()
 
+	if err := s.pruneExpiredWebAuthnChallenges(ctx, time.Now().UTC()); err != nil {
+		return err
+	}
+
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO webauthn_challenges (
 			id, kind, actor_id, session_json, expires_at, created_at
@@ -410,6 +414,36 @@ func (s *Store) ConsumeWebAuthnChallenge(ctx context.Context, id string, expecte
 	}
 
 	return &ch, nil
+}
+
+func (s *Store) pruneExpiredWebAuthnChallenges(ctx context.Context, now time.Time) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, expires_at FROM webauthn_challenges`)
+	if err != nil {
+		return fmt.Errorf("store: list webauthn challenges for pruning: %w", err)
+	}
+	defer rows.Close()
+
+	var expiredIDs []string
+	for rows.Next() {
+		var id, expiresAtStr string
+		if err := rows.Scan(&id, &expiresAtStr); err != nil {
+			return fmt.Errorf("store: scan webauthn challenge for pruning: %w", err)
+		}
+		exp, err := parseTime(expiresAtStr)
+		if err != nil || !exp.After(now) {
+			expiredIDs = append(expiredIDs, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("store: iterate webauthn challenges for pruning: %w", err)
+	}
+
+	for _, id := range expiredIDs {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM webauthn_challenges WHERE id = ?`, id); err != nil {
+			return fmt.Errorf("store: prune expired webauthn challenge: %w", err)
+		}
+	}
+	return nil
 }
 
 func scanWebAuthnCredential(row rowScanner) (WebAuthnCredential, error) {

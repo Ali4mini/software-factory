@@ -144,7 +144,7 @@ export function SecurityKeysPanel({ principal }: SecurityKeysPanelProps) {
         credential: serialized,
       });
 
-      setCredentials((prev) => [created, ...prev]);
+      setCredentials((prev) => [...prev, created]);
       setStatus((prev) =>
         prev ? { ...prev, has_credentials: true } : { enabled: true, has_credentials: true }
       );
@@ -173,7 +173,11 @@ export function SecurityKeysPanel({ principal }: SecurityKeysPanelProps) {
 
     try {
       await deleteWebAuthnCredential(cred.id);
-      setCredentials((prev) => prev.filter((item) => item.id !== cred.id));
+      const remaining = credentials.filter((item) => item.id !== cred.id);
+      setCredentials(remaining);
+      setStatus((prev) =>
+        prev ? { ...prev, has_credentials: remaining.length > 0 } : prev
+      );
       setFeedback(
         `Removed ${cred.label ? `"${cred.label}"` : "passkey"}.`
       );

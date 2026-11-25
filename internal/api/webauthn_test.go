@@ -1021,3 +1021,205 @@ func TestWebAuthn_RPDerivationOverridesAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestWebAuthn_OriginAndProxyHeaderHardening(t *testing.T) {
+	st := openTestStore(t)
+	srv := NewServer(ServerDeps{
+		Config:        testConfig(),
+		Store:         st,
+		OperatorsJSON: `{"tok-op":{"actor_id":"alireza","role":"operator"}}`,
+	})
+	key := newVirtualPasskey(t, []byte("alireza"))
+
+	// 1. Subdomain Origin is rejected when FACTORY_WEBAUTHN_RP_ORIGINS is unset (non-localhost host)
+	{
+		t.Setenv("FACTORY_WEBAUTHN_RP_ID", "vpn.local")
+		t.Setenv("FACTORY_WEBAUTHN_RP_ORIGINS", "")
+
+		reqB := httptest.NewRequest(http.MethodPost, "/api/v1/auth/webauthn/register/begin", nil)
+		reqB.Host = "factory.vpn.local:8443"
+		reqB.Header.Set("X-Forwarded-Proto", "https")
+		reqB.Header.Set("Origin", "https://sub.vpn.local:8443")
+		reqB.Header.Set("Authorization", "Bearer tok-op")
+		recB := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recB, reqB)
+		if recB.Code != http.StatusOK {
+			t.Fatalf("register/begin: expected 200, got %d: %s", recB.Code, recB.Body.String())
+		}
+		var respB struct {
+			ChallengeID string                      `json:"challenge_id"`
+			Options     protocol.CredentialCreation `json:"options"`
+		}
+		_ = json.Unmarshal(recB.Body.Bytes(), &respB)
+
+		attCred := key.makeRegistrationCredential(t, respB.Options.Response.Challenge.String(), "vpn.local", "https://sub.vpn.local:8443")
+		body, _ := json.Marshal(map[string]any{
+			"challenge_id": respB.ChallengeID,
+			"credential":   attCred,
+		})
+		reqF := httptest.NewRequest(http.MethodPost, "/api/v1/auth/webauthn/register/finish", bytes.NewReader(body))
+		reqF.Host = "factory.vpn.local:8443"
+		reqF.Header.Set("X-Forwarded-Proto", "https")
+		reqF.Header.Set("Origin", "https://sub.vpn.local:8443")
+		reqF.Header.Set("Authorization", "Bearer tok-op")
+		recF := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recF, reqF)
+		if recF.Code != http.StatusBadRequest {
+			t.Fatalf("subdomain origin register/finish: expected 400, got %d: %s", recF.Code, recF.Body.String())
+		}
+	}
+
+	// 2. Mismatched Host vs FACTORY_WEBAUTHN_RP_ID is rejected when FACTORY_WEBAUTHN_RP_ORIGINS is unset
+	{
+		t.Setenv("FACTORY_WEBAUTHN_RP_ID", "example.com")
+		t.Setenv("FACTORY_WEBAUTHN_RP_ORIGINS", "")
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/webauthn/register/begin", nil)
+		req.Host = "evil.com"
+		req.Header.Set("Origin", "https://evil.com")
+		req.Header.Set("Authorization", "Bearer tok-op")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("mismatched host vs RP_ID: expected 400, got %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Ceremony RP ID and Origin are bound at begin; forged headers on finish cannot override them
+	{
+		t.Setenv("FACTORY_WEBAUTHN_RP_ID", "")
+		t.Setenv("FACTORY_WEBAUTHN_RP_ORIGINS", "")
+
+		beginOrigin := "https://factory.vpn.local:8443"
+		reqB := httptest.NewRequest(http.MethodPost, "/api/v1/auth/webauthn/register/begin", nil)
+		reqB.Host = "core:8080"
+		reqB.Header.Set("X-Forwarded-Host", "factory.vpn.local:8443")
+		reqB.Header.Set("X-Forwarded-Proto", "https")
+		reqB.Header.Set("Origin", beginOrigin)
+		reqB.Header.Set("Authorization", "Bearer tok-op")
+		recB := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recB, reqB)
+		if recB.Code != http.StatusOK {
+			t.Fatalf("bound register/begin: expected 200, got %d: %s", recB.Code, recB.Body.String())
+		}
+		var respB struct {
+			ChallengeID string                      `json:"challenge_id"`
+			Options     protocol.CredentialCreation `json:"options"`
+		}
+		_ = json.Unmarshal(recB.Body.Bytes(), &respB)
+
+		// Attacker tries to finish with forged X-Forwarded-Host: evil.com and matching evil Origin
+		attCred := key.makeRegistrationCredential(t, respB.Options.Response.Challenge.String(), "evil.com", "https://evil.com")
+		body, _ := json.Marshal(map[string]any{
+			"challenge_id": respB.ChallengeID,
+			"credential":   attCred,
+		})
+		reqF := httptest.NewRequest(http.MethodPost, "/api/v1/auth/webauthn/register/finish", bytes.NewReader(body))
+		reqF.Host = "core:8080"
+		reqF.Header.Set("X-Forwarded-Host", "evil.com")
+		reqF.Header.Set("X-Forwarded-Proto", "https")
+		reqF.Header.Set("Origin", "https://evil.com")
+		reqF.Header.Set("Authorization", "Bearer tok-op")
+		recF := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recF, reqF)
+		if recF.Code != http.StatusBadRequest {
+			t.Fatalf("forged finish headers: expected 400, got %d: %s", recF.Code, recF.Body.String())
+		}
+	}
+}
+
+func TestWebAuthn_OffboardedOperatorRejected(t *testing.T) {
+	st := openTestStore(t)
+	origin := "http://localhost:8081"
+	rpID := "localhost"
+
+	// 1. Register a passkey while alireza is an active operator
+	srvActive := NewServer(ServerDeps{
+		Config:        testConfig(),
+		Store:         st,
+		OperatorsJSON: `{"tok-alireza":{"actor_id":"alireza","role":"operator"}}`,
+	})
+	key := newVirtualPasskey(t, []byte("alireza"))
+
+	{
+		reqB := httptest.NewRequest(http.MethodPost, "/api/v1/auth/webauthn/register/begin", nil)
+		reqB.Host = "localhost"
+		reqB.Header.Set("Origin", origin)
+		reqB.Header.Set("Authorization", "Bearer tok-alireza")
+		recB := httptest.NewRecorder()
+		srvActive.Handler().ServeHTTP(recB, reqB)
+		if recB.Code != http.StatusOK {
+			t.Fatalf("register/begin: expected 200, got %d: %s", recB.Code, recB.Body.String())
+		}
+		var respB struct {
+			ChallengeID string                      `json:"challenge_id"`
+			Options     protocol.CredentialCreation `json:"options"`
+		}
+		_ = json.Unmarshal(recB.Body.Bytes(), &respB)
+
+		attCred := key.makeRegistrationCredential(t, respB.Options.Response.Challenge.String(), rpID, origin)
+		body, _ := json.Marshal(map[string]any{
+			"challenge_id": respB.ChallengeID,
+			"credential":   attCred,
+		})
+		reqF := httptest.NewRequest(http.MethodPost, "/api/v1/auth/webauthn/register/finish", bytes.NewReader(body))
+		reqF.Host = "localhost"
+		reqF.Header.Set("Origin", origin)
+		reqF.Header.Set("Authorization", "Bearer tok-alireza")
+		recF := httptest.NewRecorder()
+		srvActive.Handler().ServeHTTP(recF, reqF)
+		if recF.Code != http.StatusCreated {
+			t.Fatalf("register/finish: expected 201, got %d: %s", recF.Code, recF.Body.String())
+		}
+	}
+
+	// 2. Offboard alireza (only partner remains active) and attempt WebAuthn login
+	srvOffboarded := NewServer(ServerDeps{
+		Config:        testConfig(),
+		Store:         st,
+		OperatorsJSON: `{"tok-partner":{"actor_id":"partner","role":"operator"}}`,
+	})
+
+	reqLB := httptest.NewRequest(http.MethodPost, "/api/v1/auth/webauthn/login/begin", nil)
+	reqLB.Host = "localhost"
+	reqLB.Header.Set("Origin", origin)
+	recLB := httptest.NewRecorder()
+	srvOffboarded.Handler().ServeHTTP(recLB, reqLB)
+	if recLB.Code != http.StatusOK {
+		t.Fatalf("login/begin: expected 200, got %d: %s", recLB.Code, recLB.Body.String())
+	}
+	var respLB struct {
+		ChallengeID string                       `json:"challenge_id"`
+		Options     protocol.CredentialAssertion `json:"options"`
+	}
+	_ = json.Unmarshal(recLB.Body.Bytes(), &respLB)
+
+	assertion := key.makeAssertionCredential(t, respLB.Options.Response.Challenge.String(), rpID, origin, 1, true)
+	body, _ := json.Marshal(map[string]any{
+		"challenge_id": respLB.ChallengeID,
+		"credential":   assertion,
+	})
+	reqLF := httptest.NewRequest(http.MethodPost, "/api/v1/auth/webauthn/login/finish", bytes.NewReader(body))
+	reqLF.Host = "localhost"
+	reqLF.Header.Set("Origin", origin)
+	recLF := httptest.NewRecorder()
+	srvOffboarded.Handler().ServeHTTP(recLF, reqLF)
+	if recLF.Code != http.StatusForbidden {
+		t.Fatalf("offboarded operator login/finish: expected 403, got %d: %s", recLF.Code, recLF.Body.String())
+	}
+
+	// 3. Verify GitHubOAuth.AllowedUsers case-insensitive matching in isActiveOperator
+	oauthAuth := compileAuthConfig(AuthConfig{
+		GitHubOAuth: &GitHubOAuthConfig{
+			ClientID:     "cid",
+			ClientSecret: "csec",
+			AllowedUsers: []string{"OctoCat"},
+		},
+	})
+	if !oauthAuth.isActiveOperator("octocat") {
+		t.Fatalf("expected isActiveOperator to match GitHubOAuth.AllowedUsers case-insensitively")
+	}
+	if oauthAuth.isActiveOperator("stranger") {
+		t.Fatalf("expected isActiveOperator to reject non-allowlisted user")
+	}
+}

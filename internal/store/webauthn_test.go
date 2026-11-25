@@ -411,3 +411,41 @@ func TestStore_WebAuthnChallengeConcurrentConsume(t *testing.T) {
 		t.Fatalf("expected exactly 1 success and %d ErrNotFound, got successes=%d notFounds=%d", workers-1, successes, notFounds)
 	}
 }
+
+func TestStore_WebAuthnChallengeLazyPruning(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+	now := time.Now().UTC()
+
+	// Save an already-expired challenge.
+	if err := s.SaveWebAuthnChallenge(ctx, store.WebAuthnChallenge{
+		ID:          "chal-old-expired",
+		Kind:        store.WebAuthnChallengeLogin,
+		SessionJSON: `{"challenge":"old"}`,
+		ExpiresAt:   now.Add(-2 * time.Minute),
+		CreatedAt:   now.Add(-7 * time.Minute),
+	}); err != nil {
+		t.Fatalf("SaveWebAuthnChallenge(expired) failed: %v", err)
+	}
+
+	// Saving a new challenge lazily prunes expired challenges.
+	if err := s.SaveWebAuthnChallenge(ctx, store.WebAuthnChallenge{
+		ID:          "chal-fresh",
+		Kind:        store.WebAuthnChallengeLogin,
+		SessionJSON: `{"challenge":"fresh"}`,
+		ExpiresAt:   now.Add(5 * time.Minute),
+		CreatedAt:   now,
+	}); err != nil {
+		t.Fatalf("SaveWebAuthnChallenge(fresh) failed: %v", err)
+	}
+
+	// Expired challenge should already be gone (ErrNotFound, not ErrChallengeExpired).
+	if _, err := s.ConsumeWebAuthnChallenge(ctx, "chal-old-expired", store.WebAuthnChallengeLogin); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected pruned challenge to return ErrNotFound, got %v", err)
+	}
+	// Fresh challenge remains intact.
+	if _, err := s.ConsumeWebAuthnChallenge(ctx, "chal-fresh", store.WebAuthnChallengeLogin); err != nil {
+		t.Fatalf("expected fresh challenge to be preserved, got %v", err)
+	}
+}

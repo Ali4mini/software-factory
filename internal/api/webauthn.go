@@ -78,8 +78,10 @@ type webauthnLoginFinishRequest struct {
 }
 
 type storedWebAuthnChallenge struct {
-	Session webauthn.SessionData `json:"session"`
-	Label   string               `json:"label,omitempty"`
+	Session   webauthn.SessionData `json:"session"`
+	Label     string               `json:"label,omitempty"`
+	RPID      string               `json:"rp_id,omitempty"`
+	RPOrigins []string             `json:"rp_origins,omitempty"`
 }
 
 type webauthnUser struct {
@@ -194,7 +196,13 @@ func (s *Server) handleWebAuthnRegisterBegin(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	wa, err := s.newWebAuthnForRequest(r)
+	rpID, rpOrigins, err := s.resolveWebAuthnRP(r)
+	if err != nil {
+		s.logger.Warn("webauthn config error on register begin", "error", err)
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid webauthn relying party configuration: %v", err))
+		return
+	}
+	wa, err := s.newWebAuthn(rpID, rpOrigins)
 	if err != nil {
 		s.logger.Warn("webauthn config error on register begin", "error", err)
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid webauthn relying party configuration: %v", err))
@@ -245,8 +253,10 @@ func (s *Server) handleWebAuthnRegisterBegin(w http.ResponseWriter, r *http.Requ
 
 	label := strings.TrimSpace(req.Label)
 	sessionPayloadBytes, err := json.Marshal(storedWebAuthnChallenge{
-		Session: *session,
-		Label:   label,
+		Session:   *session,
+		Label:     label,
+		RPID:      rpID,
+		RPOrigins: rpOrigins,
 	})
 	if err != nil {
 		s.logger.Error("marshal webauthn registration session failed", "error", err)
@@ -332,8 +342,13 @@ func (s *Server) handleWebAuthnRegisterFinish(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusInternalServerError, "corrupted challenge session")
 		return
 	}
+	if strings.TrimSpace(stored.RPID) == "" || len(stored.RPOrigins) == 0 {
+		s.logger.Error("stored webauthn registration session missing rp binding", "challenge_id", ch.ID)
+		writeError(w, http.StatusInternalServerError, "corrupted challenge session")
+		return
+	}
 
-	wa, err := s.newWebAuthnForRequest(r)
+	wa, err := s.newWebAuthn(stored.RPID, stored.RPOrigins)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid webauthn relying party configuration: %v", err))
 		return
@@ -431,7 +446,13 @@ func (s *Server) handleWebAuthnLoginBegin(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	wa, err := s.newWebAuthnForRequest(r)
+	rpID, rpOrigins, err := s.resolveWebAuthnRP(r)
+	if err != nil {
+		s.logger.Warn("webauthn config error on login begin", "error", err)
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid webauthn relying party configuration: %v", err))
+		return
+	}
+	wa, err := s.newWebAuthn(rpID, rpOrigins)
 	if err != nil {
 		s.logger.Warn("webauthn config error on login begin", "error", err)
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid webauthn relying party configuration: %v", err))
@@ -457,7 +478,9 @@ func (s *Server) handleWebAuthnLoginBegin(w http.ResponseWriter, r *http.Request
 	}
 
 	sessionPayloadBytes, err := json.Marshal(storedWebAuthnChallenge{
-		Session: *session,
+		Session:   *session,
+		RPID:      rpID,
+		RPOrigins: rpOrigins,
 	})
 	if err != nil {
 		s.logger.Error("marshal webauthn login session failed", "error", err)
@@ -554,6 +577,18 @@ func (s *Server) handleWebAuthnLoginFinish(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	if !s.auth.isActiveOperator(credRecord.ActorID) {
+		s.logger.Warn("rejected webauthn login for offboarded or non-operator actor", "actor_id", credRecord.ActorID, "credential_id", credRecord.ID)
+		writeError(w, http.StatusForbidden, "forbidden: operator is no longer active")
+		return
+	}
+
+	if strings.TrimSpace(stored.RPID) == "" || len(stored.RPOrigins) == 0 {
+		s.logger.Error("stored webauthn login session missing rp binding", "challenge_id", ch.ID)
+		writeError(w, http.StatusInternalServerError, "corrupted challenge session")
+		return
+	}
+
 	actorCreds, err := s.store.ListWebAuthnCredentials(r.Context(), credRecord.ActorID)
 	if err != nil {
 		s.logger.Error("list operator webauthn credentials failed", "actor_id", credRecord.ActorID, "error", err)
@@ -578,7 +613,7 @@ func (s *Server) handleWebAuthnLoginFinish(w http.ResponseWriter, r *http.Reques
 		verifySession.AllowedCredentialIDs = [][]byte{credRecord.CredentialID}
 	}
 
-	wa, err := s.newWebAuthnForRequest(r)
+	wa, err := s.newWebAuthn(stored.RPID, stored.RPOrigins)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid webauthn relying party configuration: %v", err))
 		return
@@ -665,8 +700,7 @@ func (s *Server) handleWebAuthnDeleteCredential(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *Server) newWebAuthnForRequest(r *http.Request) (*webauthn.WebAuthn, error) {
-	rpID, rpOrigins := s.resolveWebAuthnRP(r)
+func (s *Server) newWebAuthn(rpID string, rpOrigins []string) (*webauthn.WebAuthn, error) {
 	displayName := defaultRPDisplayName
 	if cfg := s.currentConfig(); cfg != nil && strings.TrimSpace(cfg.Project.Name) != "" {
 		displayName = fmt.Sprintf("%s (%s)", defaultRPDisplayName, strings.TrimSpace(cfg.Project.Name))
@@ -691,7 +725,7 @@ func (s *Server) newWebAuthnForRequest(r *http.Request) (*webauthn.WebAuthn, err
 	})
 }
 
-func (s *Server) resolveWebAuthnRP(r *http.Request) (string, []string) {
+func (s *Server) resolveWebAuthnRP(r *http.Request) (string, []string, error) {
 	rpIDOverride := strings.TrimSpace(s.envValue("FACTORY_WEBAUTHN_RP_ID"))
 	originsOverride := splitCommaTrimmed(s.envValue("FACTORY_WEBAUTHN_RP_ORIGINS"))
 
@@ -715,16 +749,21 @@ func (s *Server) resolveWebAuthnRP(r *http.Request) (string, []string) {
 		}
 	}
 
+	effectiveHostname := extractHostname(effectiveHost)
 	rpID := rpIDOverride
 	if rpID == "" {
-		rpID = extractHostname(effectiveHost)
+		rpID = effectiveHostname
 	}
 	if rpID == "" {
 		rpID = "localhost"
 	}
 
 	if len(originsOverride) > 0 {
-		return rpID, originsOverride
+		return rpID, originsOverride, nil
+	}
+
+	if effectiveHostname != "" && !hostMatchesRPID(effectiveHostname, rpID) {
+		return "", nil, fmt.Errorf("request host %q does not match relying party ID %q", effectiveHostname, rpID)
 	}
 
 	proto := "http"
@@ -751,17 +790,19 @@ func (s *Server) resolveWebAuthnRP(r *http.Request) (string, []string) {
 		origins = append(origins, trimmed)
 	}
 
+	var derivedOrigin string
 	if effectiveHost != "" {
-		addOrigin(proto + "://" + effectiveHost)
+		derivedOrigin = strings.ToLower(proto) + "://" + effectiveHost
+		addOrigin(derivedOrigin)
 	}
 	if originHeader != "" {
 		if u, err := url.Parse(originHeader); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+			normalizedOrigin := strings.ToLower(u.Scheme) + "://" + u.Host
 			originHost := u.Hostname()
-			schemeMatches := strings.EqualFold(u.Scheme, proto) ||
-				strings.EqualFold(u.Scheme, "https") ||
-				(strings.EqualFold(u.Scheme, "http") && strings.EqualFold(originHost, "localhost"))
-			if schemeMatches && hostMatchesRPID(originHost, rpID) {
-				addOrigin(strings.ToLower(u.Scheme) + "://" + u.Host)
+			if derivedOrigin != "" && strings.EqualFold(normalizedOrigin, derivedOrigin) {
+				addOrigin(normalizedOrigin)
+			} else if isDevLocalhost(effectiveHostname) && isDevLocalhost(originHost) && hostMatchesRPID(originHost, rpID) {
+				addOrigin(normalizedOrigin)
 			}
 		}
 	}
@@ -776,7 +817,7 @@ func (s *Server) resolveWebAuthnRP(r *http.Request) (string, []string) {
 		addOrigin(proto + "://" + rpID)
 	}
 
-	return rpID, origins
+	return rpID, origins, nil
 }
 
 func (s *Server) envValue(key string) string {
@@ -938,6 +979,11 @@ func hostMatchesRPID(hostname, rpID string) bool {
 		return false
 	}
 	return h == rp || strings.HasSuffix(h, "."+rp)
+}
+
+func isDevLocalhost(hostname string) bool {
+	h := strings.ToLower(strings.TrimSpace(hostname))
+	return h == "localhost" || h == "127.0.0.1"
 }
 
 func containsByteSlice(haystack [][]byte, needle []byte) bool {

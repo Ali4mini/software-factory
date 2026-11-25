@@ -669,7 +669,7 @@ export function App() {
     try {
       await logout();
     } catch {
-      // Logout endpoint is only registered when GitHub OAuth is enabled.
+      // Ignore logout errors while clearing local session state.
     }
     setPrincipal(null);
     setAuthRequired(true);

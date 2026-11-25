@@ -237,6 +237,27 @@ func (a *compiledAuth) sessionEnabled() bool {
 	return a != nil && len(a.sessionSecret) > 0
 }
 
+func (a *compiledAuth) isActiveOperator(actorID string) bool {
+	if a == nil {
+		return false
+	}
+	clean := strings.TrimSpace(actorID)
+	if clean == "" {
+		return false
+	}
+	for _, entry := range a.tokens {
+		if entry.principal.Role == RoleOperator && strings.EqualFold(strings.TrimSpace(entry.principal.ActorID), clean) {
+			return true
+		}
+	}
+	if a.oauth != nil {
+		if _, ok := matchAllowedUser(clean, a.oauth.AllowedUsers); ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *compiledAuth) nowTime() time.Time {
 	if a != nil && a.now != nil {
 		return a.now().UTC()
