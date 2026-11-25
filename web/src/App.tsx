@@ -5,6 +5,7 @@ import {
   Bot,
   ChevronDown,
   Cpu,
+  Fingerprint,
   History,
   KeyRound,
   LogOut,
@@ -33,6 +34,8 @@ import {
   Run,
   SandboxImageStatus,
   SubmitResponse,
+  WebAuthnStatusResponse,
+  beginWebAuthnLogin,
   buildSandboxImage,
   fetchCapacity,
   fetchConfig,
@@ -40,12 +43,20 @@ import {
   fetchMe,
   fetchRuns,
   fetchSandboxStatus,
+  fetchWebAuthnStatus,
+  finishWebAuthnLogin,
   getOperatorToken,
   logout,
   pauseQueue,
   resumeQueue,
   setOperatorToken,
 } from "./api/client";
+import {
+  formatWebAuthnError,
+  isWebAuthnSupported,
+  prepareRequestOptions,
+  serializeAssertionCredential,
+} from "./utils/webauthn";
 import {
   CommandPalette,
   PaletteSectionId,
@@ -208,24 +219,31 @@ interface SignInCardProps {
   tokenInput: string;
   hasStoredToken: boolean;
   submitting: boolean;
+  showWebAuthnButton: boolean;
+  webauthnSubmitting: boolean;
   canClose: boolean;
   onTokenChange: (next: string) => void;
   onSubmit: (e: FormEvent) => void;
+  onWebAuthnSignIn: () => void;
   onClose?: () => void;
 }
 
 function SignInCard({
   title = "Software Factory",
-  subtitle = "Sign in to access the per-project control plane with your operator token or GitHub OAuth session.",
+  subtitle = "Sign in to access the per-project control plane with your passkey, operator token, or GitHub OAuth session.",
   authError,
   tokenInput,
   hasStoredToken,
   submitting,
+  showWebAuthnButton,
+  webauthnSubmitting,
   canClose,
   onTokenChange,
   onSubmit,
+  onWebAuthnSignIn,
   onClose,
 }: SignInCardProps) {
+  const busy = submitting || webauthnSubmitting;
   return (
     <div className="w-full max-w-md rounded-xl border border-[#26262A] bg-[#131316] p-6">
       <div className="flex items-start justify-between gap-3">
@@ -268,7 +286,31 @@ function SignInCard({
         </div>
       )}
 
-      <form onSubmit={onSubmit} className="mt-4 space-y-3.5">
+      {showWebAuthnButton && (
+        <>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onWebAuthnSignIn}
+            className="mt-4 flex w-full items-center justify-center gap-2 rounded-lg bg-[#B4F224] px-4 py-2 text-xs font-semibold text-[#0A0A0B] transition-colors hover:bg-[#c6fa47] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Fingerprint className="h-4 w-4" />
+            <span>
+              {webauthnSubmitting
+                ? "Verifying passkey..."
+                : "Sign in with Passkey / Security Key"}
+            </span>
+          </button>
+
+          <div className="my-4 flex items-center gap-3 text-[11px] text-[#52525B]">
+            <div className="h-px flex-1 bg-[#26262A]" />
+            <span className="font-mono uppercase">or</span>
+            <div className="h-px flex-1 bg-[#26262A]" />
+          </div>
+        </>
+      )}
+
+      <form onSubmit={onSubmit} className={`${showWebAuthnButton ? "" : "mt-4 "}space-y-3.5`}>
         <div>
           <label
             htmlFor="operator-token-input"
@@ -293,8 +335,12 @@ function SignInCard({
 
         <button
           type="submit"
-          disabled={submitting}
-          className="w-full rounded-lg bg-[#B4F224] px-4 py-2 text-xs font-semibold text-[#0A0A0B] transition-colors hover:bg-[#c6fa47] disabled:cursor-not-allowed disabled:opacity-50"
+          disabled={busy}
+          className={`w-full rounded-lg px-4 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+            showWebAuthnButton
+              ? "border border-[#26262A] bg-[#0E0E10] text-[#EDEDED] hover:border-[#3F3F46] hover:bg-[#18181B]"
+              : "bg-[#B4F224] text-[#0A0A0B] hover:bg-[#c6fa47]"
+          }`}
         >
           {submitting ? "Verifying token..." : "Sign in with Token"}
         </button>
@@ -328,6 +374,9 @@ export function App() {
   const [tokenInput, setTokenInput] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [webauthnStatus, setWebauthnStatus] =
+    useState<WebAuthnStatusResponse | null>(null);
+  const [webauthnSubmitting, setWebauthnSubmitting] = useState(false);
 
   const [capacity, setCapacity] = useState<CapacityResponse | null>(null);
   const [configData, setConfigData] = useState<ConfigResponse | null>(null);
@@ -466,6 +515,27 @@ export function App() {
     void refreshSnapshot();
   }, [refreshSnapshot]);
 
+  useEffect(() => {
+    if (!authRequired && !authModalOpen) {
+      return;
+    }
+    let cancelled = false;
+    void fetchWebAuthnStatus()
+      .then((next) => {
+        if (!cancelled) {
+          setWebauthnStatus(next);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setWebauthnStatus(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authRequired, authModalOpen]);
+
   // Global Cmd+K / Ctrl+K shortcut for Command Palette
   useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
@@ -558,6 +628,40 @@ export function App() {
     }
   };
 
+  const handleWebAuthnSignIn = async () => {
+    if (webauthnSubmitting) {
+      return;
+    }
+    setWebauthnSubmitting(true);
+    setAuthError(null);
+    try {
+      const beginRes = await beginWebAuthnLogin();
+      const requestOptions = prepareRequestOptions(beginRes.options);
+      const cred = await navigator.credentials.get(requestOptions);
+      if (!cred) {
+        throw new Error("No passkey credential was returned by the browser.");
+      }
+      const serialized = serializeAssertionCredential(
+        cred as PublicKeyCredential
+      );
+      const finishRes = await finishWebAuthnLogin({
+        challenge_id: beginRes.challenge_id,
+        credential: serialized,
+      });
+      setPrincipal(finishRes.principal);
+      setAuthRequired(false);
+      setAuthModalOpen(false);
+      setTokenInput("");
+      await refreshSnapshot();
+    } catch (err) {
+      setAuthError(
+        err instanceof APIError ? err.message : formatWebAuthnError(err)
+      );
+    } finally {
+      setWebauthnSubmitting(false);
+    }
+  };
+
   const handleSignOut = async () => {
     setOperatorMenuOpen(false);
     setOperatorToken(null);
@@ -635,6 +739,11 @@ export function App() {
 
   const QueueIcon = queueBadge.Icon;
   const hasStoredToken = Boolean(getOperatorToken());
+  const showWebAuthnButton = Boolean(
+    webauthnStatus?.enabled &&
+      webauthnStatus?.has_credentials &&
+      isWebAuthnSupported()
+  );
 
   const handleSelectNav = (section: NavSection) => {
     setActiveSection(section);
@@ -703,9 +812,12 @@ export function App() {
           tokenInput={tokenInput}
           hasStoredToken={hasStoredToken}
           submitting={authSubmitting}
+          showWebAuthnButton={showWebAuthnButton}
+          webauthnSubmitting={webauthnSubmitting}
           canClose={false}
           onTokenChange={setTokenInput}
           onSubmit={(e) => void handleTokenSubmit(e)}
+          onWebAuthnSignIn={() => void handleWebAuthnSignIn()}
         />
       </div>
     );
@@ -1208,9 +1320,12 @@ export function App() {
             tokenInput={tokenInput}
             hasStoredToken={hasStoredToken}
             submitting={authSubmitting}
+            showWebAuthnButton={showWebAuthnButton}
+            webauthnSubmitting={webauthnSubmitting}
             canClose={!authRequired}
             onTokenChange={setTokenInput}
             onSubmit={(e) => void handleTokenSubmit(e)}
+            onWebAuthnSignIn={() => void handleWebAuthnSignIn()}
             onClose={() => setAuthModalOpen(false)}
           />
         </div>

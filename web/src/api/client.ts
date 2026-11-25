@@ -6,6 +6,55 @@ export interface Principal {
   role: string;
 }
 
+export interface WebAuthnStatusResponse {
+  enabled: boolean;
+  has_credentials: boolean;
+}
+
+export interface WebAuthnCredentialInfo {
+  id: string;
+  actor_id: string;
+  label: string;
+  transports: string[];
+  backup_eligible: boolean;
+  backup_state: boolean;
+  created_at: string;
+  last_used_at?: string;
+}
+
+export interface WebAuthnCredentialsResponse {
+  credentials: WebAuthnCredentialInfo[];
+}
+
+export interface WebAuthnBeginResponse {
+  challenge_id: string;
+  options: Record<string, unknown>;
+}
+
+export interface WebAuthnRegisterBeginRequest {
+  label?: string;
+  authenticator_attachment?: "platform" | "cross-platform";
+}
+
+export interface WebAuthnRegisterFinishRequest {
+  challenge_id: string;
+  label?: string;
+  credential: Record<string, unknown>;
+}
+
+export interface WebAuthnLoginBeginRequest {
+  actor_id?: string;
+}
+
+export interface WebAuthnLoginFinishRequest {
+  challenge_id: string;
+  credential: Record<string, unknown>;
+}
+
+export interface WebAuthnLoginFinishResponse {
+  principal: Principal;
+}
+
 export interface SQLiteHealth {
   ok: boolean;
   error?: string;
@@ -842,6 +891,71 @@ export class FactoryAPIClient {
       method: "POST",
     });
   }
+
+  fetchWebAuthnStatus(): Promise<WebAuthnStatusResponse> {
+    return this.request<WebAuthnStatusResponse>("/api/v1/auth/webauthn/status");
+  }
+
+  beginWebAuthnLogin(
+    payload?: WebAuthnLoginBeginRequest
+  ): Promise<WebAuthnBeginResponse> {
+    return this.request<WebAuthnBeginResponse>(
+      "/api/v1/auth/webauthn/login/begin",
+      {
+        method: "POST",
+        body: JSON.stringify(payload ?? {}),
+      }
+    );
+  }
+
+  finishWebAuthnLogin(
+    payload: WebAuthnLoginFinishRequest
+  ): Promise<WebAuthnLoginFinishResponse> {
+    return this.request<WebAuthnLoginFinishResponse>(
+      "/api/v1/auth/webauthn/login/finish",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  }
+
+  fetchWebAuthnCredentials(): Promise<WebAuthnCredentialsResponse> {
+    return this.request<WebAuthnCredentialsResponse>(
+      "/api/v1/auth/webauthn/credentials"
+    );
+  }
+
+  beginWebAuthnRegister(
+    payload?: WebAuthnRegisterBeginRequest
+  ): Promise<WebAuthnBeginResponse> {
+    return this.request<WebAuthnBeginResponse>(
+      "/api/v1/auth/webauthn/register/begin",
+      {
+        method: "POST",
+        body: JSON.stringify(payload ?? {}),
+      }
+    );
+  }
+
+  finishWebAuthnRegister(
+    payload: WebAuthnRegisterFinishRequest
+  ): Promise<WebAuthnCredentialInfo> {
+    return this.request<WebAuthnCredentialInfo>(
+      "/api/v1/auth/webauthn/register/finish",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  }
+
+  deleteWebAuthnCredential(id: string): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(
+      `/api/v1/auth/webauthn/credentials/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    );
+  }
 }
 
 async function parseAPIError(response: Response): Promise<APIError> {
@@ -923,3 +1037,16 @@ export const fetchRetro = () => defaultAPIClient.fetchRetro();
 export const triggerRetro = (mode?: "scan" | "apply") =>
   defaultAPIClient.triggerRetro(mode);
 export const logout = () => defaultAPIClient.logout();
+export const fetchWebAuthnStatus = () => defaultAPIClient.fetchWebAuthnStatus();
+export const beginWebAuthnLogin = (payload?: WebAuthnLoginBeginRequest) =>
+  defaultAPIClient.beginWebAuthnLogin(payload);
+export const finishWebAuthnLogin = (payload: WebAuthnLoginFinishRequest) =>
+  defaultAPIClient.finishWebAuthnLogin(payload);
+export const fetchWebAuthnCredentials = () =>
+  defaultAPIClient.fetchWebAuthnCredentials();
+export const beginWebAuthnRegister = (payload?: WebAuthnRegisterBeginRequest) =>
+  defaultAPIClient.beginWebAuthnRegister(payload);
+export const finishWebAuthnRegister = (payload: WebAuthnRegisterFinishRequest) =>
+  defaultAPIClient.finishWebAuthnRegister(payload);
+export const deleteWebAuthnCredential = (id: string) =>
+  defaultAPIClient.deleteWebAuthnCredential(id);
