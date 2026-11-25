@@ -276,6 +276,13 @@ func runServe(args []string, stderr io.Writer) error {
 			env    []string
 		}{name: "retro", binary: "factory-plugin-retro"})
 	}
+	if isBuiltinChatPlugin(cfg.Chat.Plugin) {
+		builtinPlugins = append(builtinPlugins, struct {
+			name   string
+			binary string
+			env    []string
+		}{name: "chat", binary: "factory-plugin-chat"})
+	}
 	for _, bp := range builtinPlugins {
 		host.RegisterBuiltin(bp.name, filepath.Join(*pluginsDir, bp.binary), bp.env)
 	}
@@ -823,6 +830,13 @@ func isBuiltinRetroPlugin(configured string) bool {
 	trimmed = strings.TrimPrefix(trimmed, "builtin://")
 	trimmed = strings.TrimPrefix(trimmed, "builtin/")
 	return trimmed == "" || trimmed == "retro"
+}
+
+func isBuiltinChatPlugin(configured string) bool {
+	trimmed := strings.TrimSpace(configured)
+	trimmed = strings.TrimPrefix(trimmed, "builtin://")
+	trimmed = strings.TrimPrefix(trimmed, "builtin/")
+	return trimmed == "" || trimmed == "chat"
 }
 
 func serveLifecycle(

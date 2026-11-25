@@ -32,6 +32,7 @@ type Config struct {
 	Crew        CrewConfig        `yaml:"crew" json:"crew"`
 	RiskPolicy  RiskPolicy        `yaml:"risk_policy" json:"risk_policy"`
 	Retro       RetroConfig       `yaml:"retro" json:"retro"`
+	Chat        ChatConfig        `yaml:"chat,omitempty" json:"chat,omitempty"`
 	Preemption  PreemptionConfig  `yaml:"preemption" json:"preemption"`
 	Plugins     []PluginDecl      `yaml:"plugins" json:"plugins"`
 }
@@ -163,6 +164,16 @@ type RetroConfig struct {
 	MaxPRsPerWeek   int      `yaml:"max_prs_per_week" json:"max_prs_per_week"`
 	MinOccurrences  int      `yaml:"min_occurrences" json:"min_occurrences"`
 	CoreRepo        string   `yaml:"core_repo" json:"core_repo"`
+}
+
+// ChatConfig defines optional operator chatbot plugin, harness, and model settings.
+type ChatConfig struct {
+	Enabled         bool     `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Plugin          string   `yaml:"plugin,omitempty" json:"plugin,omitempty"`
+	Harness         string   `yaml:"harness,omitempty" json:"harness,omitempty"`
+	Model           string   `yaml:"model,omitempty" json:"model,omitempty"`
+	ReasoningEffort string   `yaml:"reasoning_effort,omitempty" json:"reasoning_effort,omitempty"`
+	HarnessArgs     []string `yaml:"harness_args,omitempty" json:"harness_args,omitempty"`
 }
 
 // PreemptionConfig defines host resource and CI preemption thresholds.
@@ -324,6 +335,7 @@ func (c *Config) Clone() *Config {
 	cp.RiskPolicy.Labels = slices.Clone(c.RiskPolicy.Labels)
 	cp.Preemption.CIProcessPatterns = slices.Clone(c.Preemption.CIProcessPatterns)
 	cp.Preemption.CILockFiles = slices.Clone(c.Preemption.CILockFiles)
+	cp.Chat.HarnessArgs = slices.Clone(c.Chat.HarnessArgs)
 	if c.Plugins != nil {
 		cp.Plugins = make([]PluginDecl, len(c.Plugins))
 		for i, pl := range c.Plugins {
