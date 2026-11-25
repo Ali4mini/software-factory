@@ -168,12 +168,12 @@ func TestComposeConfig_NestedHostPortPublishesOntoContainer8080(t *testing.T) {
 	}{
 		{
 			name: "default nested port",
-			env:  "FACTORY_GITHUB_TOKEN=test-token\n",
+			env:  "",
 			want: "127.0.0.1:8080:8080",
 		},
 		{
 			name: "FACTORY_CORE_PORT moves only the host side",
-			env:  "FACTORY_GITHUB_TOKEN=test-token\nFACTORY_CORE_PORT=8888\n",
+			env:  "FACTORY_CORE_PORT=8888\n",
 			want: "127.0.0.1:8888:8080",
 		},
 	} {

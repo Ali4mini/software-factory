@@ -58,9 +58,7 @@ You have two options (both can coexist):
   Cursor crew roles (`harness: cursor`) authenticate with `CURSOR_API_KEY` on `core`. The key is forwarded into the sandbox for that run only; enable API access on the paid Cursor account. Browser login (`agent login`) is the fallback: sign in on the host and mount the Cursor auth directory read-only the same way as Codex/Claude (`sandbox.oauth_mount_path`, typically `~/.cursor`). Both paths draw from the same weekly Cursor-models pool as the interactive editor.
 
 ### 1.4 Shared GitHub Bot Account & Repo Protection
-- Create a dedicated GitHub bot account (e.g., `myagency-factory-bot`) or a fine-grained PAT with:
-  - **Repository permissions:** Contents (R/W), Issues (R/W), Pull Requests (R/W), Metadata (Read).
-- Add the bot to each onboarded repository.
+- Optionally configure a dedicated GitHub bot identity (`FACTORY_GITHUB_BOT_LOGIN`, e.g., `myagency-factory-bot`) and add it to each onboarded repository if needed.
 - On each repository's `main` branch, enable **Branch Protection**:
   - Require pull requests before merging.
   - Require your CI status checks to pass.
@@ -185,8 +183,7 @@ FACTORY_DASHBOARD_PORT=8201
 # REQUIRED for Docker-outside-of-Docker (must be the exact host path to ./state)
 FACTORY_HOST_STATE_DIR=/srv/factories/my-app/state
 
-# GitHub bot credentials
-FACTORY_GITHUB_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx
+# GitHub bot login (optional)
 FACTORY_GITHUB_BOT_LOGIN=myagency-factory-bot
 
 # Operator & Hermes/Overview bearer tokens (single-line JSON)
@@ -243,7 +240,7 @@ docker restart factory-overview
 
 ## Backup and restore
 
-Each factory's memory is the stamped directory on the host. The archive contains `factory.yaml`, `docker-compose.yml`, `README.md`, `.devcontainer`, a consistent copy of `state/factory.db` (run history, queue, and audit log), and `state/artifacts`. It does not contain the rest of `state/` (sandbox workspaces), Docker images, or the project git repos. **Never put `.env` in the archive** — the bot token and operator tokens stay in the password manager. The backup container mounts only `factory.yaml`, `state/`, compose, and `.devcontainer`, so it cannot read `.env`.
+Each factory's memory is the stamped directory on the host. The archive contains `factory.yaml`, `docker-compose.yml`, `README.md`, `.devcontainer`, a consistent copy of `state/factory.db` (run history, queue, and audit log), and `state/artifacts`. It does not contain the rest of `state/` (sandbox workspaces), Docker images, or the project git repos. **Never put `.env` in the archive** — API keys and operator tokens stay in the password manager. The backup container mounts only `factory.yaml`, `state/`, compose, and `.devcontainer`, so it cannot read `.env`.
 
 The snapshot uses SQLite's online backup API, so it is consistent while `core` is running. Daily retention is 14 days.
 

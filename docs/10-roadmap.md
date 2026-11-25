@@ -13,7 +13,7 @@ launch.
   subscriptions with `--model` tier escalation) and pragmatic sandbox boundary
   (Git/GitHub/project secrets strictly outside the devcontainer).
 - Built-in dogfooded Go plugins in `plugins/` (GitHub source/sink using
-  outbound ETag polling + repo-scoped bot PAT, default planner/coder/reviewer/
+  outbound ETag polling, default planner/coder/reviewer/
   release).
 - Flexible verify contract wired (`build`, `test`, `lint` + custom checks).
 - **Exit test:** label an issue on a throwaway repo → non-risky change passes

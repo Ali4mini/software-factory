@@ -26,7 +26,7 @@ plugin, not core.
 
 ## Sandbox & secret boundary
 
-- **Git, GitHub PATs, and project secrets never enter the devcontainer.** The
+- **Git, GitHub credentials, and project secrets never enter the devcontainer.** The
   core clones the repo and checks out the working branch into a per-run
   workspace volume before launching the devcontainer, and pushes branches /
   opens or merges PRs from outside the sandbox after steps complete.
@@ -90,8 +90,8 @@ Each project runs its own **Docker Compose stack**:
   devcontainers, mounted SQLite state volume, per-project env secrets).
 - Separate web frontend container (or static bundle served by core) exposed
   only over the private VPN.
-- Dedicated **GitHub bot user account** with **one repo-scoped fine-grained
-  PAT** per project stack.
+- Optional **GitHub bot user login** (`FACTORY_GITHUB_BOT_LOGIN`) per project
+  stack.
 
 Upgrading a project = bumping the core image or plugin versions in its lockfile
 by PR. Projects may lag behind each other on purpose; the core never

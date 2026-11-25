@@ -593,10 +593,10 @@ describe("Phase 4 Control-Plane Dashboard Pages", () => {
             hooks: ["on_run_finished"],
             permissions: {
               network: ["api.github.com"],
-              secrets: ["FACTORY_GITHUB_TOKEN"],
+              secrets: [],
               filesystem: "none",
             },
-            health: { ok: true, detail: "authenticated" },
+            health: { ok: true, detail: "ready" },
           },
           {
             name: "metrics-widget",
@@ -625,7 +625,7 @@ describe("Phase 4 Control-Plane Dashboard Pages", () => {
     expect(screen.getByText("metrics-widget")).toBeInTheDocument();
     expect(screen.getByText("OK")).toBeInTheDocument();
     expect(screen.getByText("Degraded")).toBeInTheDocument();
-    expect(screen.getByText("FACTORY_GITHUB_TOKEN")).toBeInTheDocument();
+    expect(screen.getByText("WIDGET_API_KEY")).toBeInTheDocument();
     expect(screen.getByText("api.github.com")).toBeInTheDocument();
     expect(screen.getByText("sha256:deadbeef")).toBeInTheDocument();
   });

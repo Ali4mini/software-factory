@@ -17,8 +17,7 @@ The image bundles OpenJDK 17, Android SDK `cmdline-tools`, `platform-tools`, `pl
 Create a `.env` file alongside `docker-compose.yml` (never commit secrets):
 
 ```bash
-# Repo-scoped fine-grained GitHub PAT for the dedicated factory bot account
-FACTORY_GITHUB_TOKEN=github_pat_...
+# Dedicated factory bot GitHub login (optional)
 FACTORY_GITHUB_BOT_LOGIN=factory-bot-{{.ProjectName}}
 
 # Host address published for the core API. The process inside the container
@@ -52,7 +51,6 @@ Set `CURSOR_API_KEY` in `.env`, or mount an `agent login` directory. Example cre
 factory doctor \
   --repo {{.Repo}} \
   --default-branch {{if .DefaultBranch}}{{.DefaultBranch}}{{else}}main{{end}} \
-  --bot-token "$FACTORY_GITHUB_TOKEN" \
   --hermes-token "$HERMES_READONLY_GITHUB_TOKEN" \
   --checkout-path /path/to/ro-checkout
 ```
@@ -62,7 +60,7 @@ factory doctor \
 `docker-compose.yml` provisions a persistent named Docker volume `gradle_cache` (`factory-{{.ProjectName}}-gradle-cache`) mounted at `/cache/gradle` (`GRADLE_USER_HOME`):
 
 - **Fast incremental builds:** Downloaded Gradle distributions, dependency artifacts, and build cache entries persist across ephemeral sandbox runs.
-- **Secret isolation:** The `gradle_cache` volume is strictly separate from `./state` (`/data`) and any host OAuth mounts (`/run/factory-oauth-ro`), so GitHub PATs and OAuth/API credentials never enter the shared build cache.
+- **Secret isolation:** The `gradle_cache` volume is strictly separate from `./state` (`/data`) and any host OAuth mounts (`/run/factory-oauth-ro`), so host secrets and OAuth/API credentials never enter the shared build cache.
 - **Dashboard isolation:** The `dashboard` service is bound only to `${FACTORY_VPN_BIND_ADDR:-127.0.0.1}:${FACTORY_DASHBOARD_PORT:-8081}` and receives no tokens or Docker socket access.
 
 ## 5. Deterministic Verification & Risk Policy

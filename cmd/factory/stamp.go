@@ -448,7 +448,6 @@ func renderStampDotEnv(projectName, bindHost string, corePort, dashboardPort int
 	fmt.Fprintf(&b, "FACTORY_VPN_BIND_ADDR=%s\n", bindHost)
 	fmt.Fprintf(&b, "FACTORY_DASHBOARD_PORT=%d\n\n", dashboardPort)
 	b.WriteString("# Required secrets (uncomment and configure before starting):\n")
-	b.WriteString("# FACTORY_GITHUB_TOKEN=github_pat_...\n")
 	fmt.Fprintf(&b, "# FACTORY_GITHUB_BOT_LOGIN=factory-bot-%s\n", projectName)
 	fmt.Fprintf(&b, "# FACTORY_OPERATORS_JSON='{\"<vpn-op-token>\":{\"actor_id\":\"operator\",\"role\":\"operator\"},\"<hermes-token>\":{\"actor_id\":\"hermes:%s\",\"role\":\"operator\"}}'\n", projectName)
 	return b.String()

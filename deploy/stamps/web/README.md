@@ -9,8 +9,7 @@ Stamped project factory for **{{.Repo}}** (default branch: `{{if .DefaultBranch}
 Create a `.env` file alongside `docker-compose.yml` (never commit secrets):
 
 ```bash
-# Repo-scoped fine-grained GitHub PAT for the dedicated factory bot account
-FACTORY_GITHUB_TOKEN=github_pat_...
+# Dedicated factory bot GitHub login (optional)
 FACTORY_GITHUB_BOT_LOGIN=factory-bot-{{.ProjectName}}
 
 # Host address published for the core API. The process inside the container
@@ -39,7 +38,6 @@ Set `CURSOR_API_KEY` in `.env` (preferred) or mount an `agent login` directory. 
 
 Before starting the stack or connecting a remote Hermes front door, verify:
 
-- Bot PAT has pull/push access on `{{.Repo}}`
 - Branch protection is enabled on `{{if .DefaultBranch}}{{.DefaultBranch}}{{else}}main{{end}}`
 - Any Hermes GitHub token is strictly read-only
 - Any local Hermes repo checkout is mounted read-only
@@ -48,7 +46,6 @@ Before starting the stack or connecting a remote Hermes front door, verify:
 factory doctor \
   --repo {{.Repo}} \
   --default-branch {{if .DefaultBranch}}{{.DefaultBranch}}{{else}}main{{end}} \
-  --bot-token "$FACTORY_GITHUB_TOKEN" \
   --hermes-token "$HERMES_READONLY_GITHUB_TOKEN" \
   --checkout-path /path/to/ro-checkout
 ```
