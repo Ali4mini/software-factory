@@ -327,15 +327,15 @@ type ServiceDeps struct {
 // prompt preparation via plugins/chat, streaming harness execution, output
 // parsing, and message/citation persistence.
 type Service struct {
-	store          *store.Store
-	cfg            *config.Config
-	cfgProvider    func() *config.Config
-	plugins        PluginCaller
-	runner         HarnessRunner
-	chatPlugin     string
-	workDir        string
-	proxyBaseURL   string
-	logger         *slog.Logger
+	store        *store.Store
+	cfg          *config.Config
+	cfgProvider  func() *config.Config
+	plugins      PluginCaller
+	runner       HarnessRunner
+	chatPlugin   string
+	workDir      string
+	proxyBaseURL string
+	logger       *slog.Logger
 }
 
 // NewService constructs a chat Service.
@@ -367,10 +367,11 @@ func NewService(deps ServiceDeps) *Service {
 
 // SendMessageRequest describes an incoming operator chat turn.
 type SendMessageRequest struct {
-	SessionID string
-	ActorID   string
-	Content   string
-	OnChunk   StreamCallback
+	SessionID     string
+	ActorID       string
+	Content       string
+	OnUserMessage func(*store.ChatMessage)
+	OnChunk       StreamCallback
 }
 
 // SendMessageResult returns the updated session and persisted user/assistant messages.
@@ -425,6 +426,9 @@ func (s *Service) SendMessage(ctx context.Context, req SendMessageRequest) (*Sen
 	})
 	if err != nil {
 		return nil, fmt.Errorf("chat: persist user message: %w", err)
+	}
+	if req.OnUserMessage != nil {
+		req.OnUserMessage(userMsg)
 	}
 
 	cfg := s.effectiveConfig()

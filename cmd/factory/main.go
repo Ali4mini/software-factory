@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/Ali4mini/software-factory/internal/api"
+	"github.com/Ali4mini/software-factory/internal/chat"
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/gitsign"
 	"github.com/Ali4mini/software-factory/internal/harness"
@@ -513,6 +514,24 @@ func runServe(args []string, stderr io.Writer) error {
 		logger:       logger,
 	}
 
+	var chatCfgMu sync.RWMutex
+	currentChatCfg := cfg
+	var chatSvc *chat.Service
+	if cfg.Chat.Enabled {
+		chatSvc = chat.NewService(chat.ServiceDeps{
+			Store:  st,
+			Config: cfg,
+			ConfigProvider: func() *config.Config {
+				chatCfgMu.RLock()
+				defer chatCfgMu.RUnlock()
+				return currentChatCfg
+			},
+			Plugins:      host,
+			ProxyBaseURL: llmProxyURL,
+			Logger:       logger,
+		})
+	}
+
 	apiSrv := api.NewServer(api.ServerDeps{
 		Config:             cfg,
 		ConfigPath:         *configPath,
@@ -523,6 +542,7 @@ func runServe(args []string, stderr io.Writer) error {
 		VerifyGate:         verifyGate,
 		Preemption:         preemptMonitor,
 		Plugins:            host,
+		Chat:               chatSvc,
 		RetroRunner:        retroExec,
 		SandboxChecker:     sandboxMgr,
 		SandboxBuilder:     sandboxMgr,
@@ -536,6 +556,9 @@ func runServe(args []string, stderr io.Writer) error {
 			preemptMonitor.SetConfig(updated.Preemption)
 			retroExec.SetConfig(updated)
 			poller.SetConfig(updated)
+			chatCfgMu.Lock()
+			currentChatCfg = updated
+			chatCfgMu.Unlock()
 		},
 		Version: Version,
 		Logger:  logger,
