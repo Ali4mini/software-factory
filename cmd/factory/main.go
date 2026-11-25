@@ -122,12 +122,12 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  submit   Create a backing GitHub issue and enqueue a factory run")
 	_, _ = fmt.Fprintln(w, "  status   Show factory runs or details for a specific run ID")
 	_, _ = fmt.Fprintln(w, "  watch    Stream live SSE events for a run until completion")
-	_, _ = fmt.Fprintln(w, "  doctor   Verify GitHub bot/Hermes permissions, branch protection, and checkout isolation")
+	_, _ = fmt.Fprintln(w, "  doctor   Verify Hermes permissions, branch protection, and checkout isolation")
 	_, _ = fmt.Fprintln(w, "  plugin   Install, update, and test external plugins in factory.lock")
 	_, _ = fmt.Fprintln(w, "  retro    Trigger or inspect scheduled retrospective analysis and PRs")
 	_, _ = fmt.Fprintln(w, "  bench    Replay historical runs offline to benchmark candidate models per role")
 	_, _ = fmt.Fprintln(w, "  stamp    Generate a per-project factory.yaml, docker-compose.yml, and README")
-	_, _ = fmt.Fprintln(w, "  onboard  Automate end-to-end project onboarding (detect repo, labels, stamp, .env, permissions, logins, doctor)")
+	_, _ = fmt.Fprintln(w, "  onboard  Automate end-to-end project onboarding (detect repo, labels, stamp, .env, logins, doctor)")
 	_, _ = fmt.Fprintln(w, "  backup   Snapshot factory.yaml, compose, .devcontainer, state/factory.db, and state/artifacts (never .env or workspaces)")
 	_, _ = fmt.Fprintln(w, "  restore  Restore a factory snapshot into a clean directory")
 	_, _ = fmt.Fprintln(w, "  version  Print the factory binary version")
@@ -246,9 +246,6 @@ func runServe(args []string, stderr io.Writer) error {
 
 	ghEnv := []string{
 		"FACTORY_GITHUB_REPO=" + cfg.Project.Repo,
-	}
-	if tok := strings.TrimSpace(os.Getenv("FACTORY_GITHUB_TOKEN")); tok != "" {
-		ghEnv = append(ghEnv, "FACTORY_GITHUB_TOKEN="+tok)
 	}
 	if apiURL := strings.TrimSpace(os.Getenv("FACTORY_GITHUB_API_URL")); apiURL != "" {
 		ghEnv = append(ghEnv, "FACTORY_GITHUB_API_URL="+apiURL)
@@ -426,7 +423,6 @@ func runServe(args []string, stderr io.Writer) error {
 		Plugins:        host,
 		Harnesses:      harness.NewDefaultRegistry(),
 		ArtifactDir:    artifactsDir,
-		GitHubToken:    strings.TrimSpace(os.Getenv("FACTORY_GITHUB_TOKEN")),
 		GitHubPlugin:   "github",
 		MCPBridge:      bridge,
 		ToolBinaryPath: toolBinaryPath,
@@ -472,7 +468,6 @@ func runServe(args []string, stderr io.Writer) error {
 		Sandbox:      sbRunner,
 		Harnesses:    harness.NewDefaultRegistry(),
 		ArtifactDir:  artifactsDir,
-		GitHubToken:  strings.TrimSpace(os.Getenv("FACTORY_GITHUB_TOKEN")),
 		GitHubPlugin: "github",
 		Logger:       logger,
 	})

@@ -63,9 +63,7 @@ type Options struct {
 	Image         string
 	ProtectBranch bool
 	GitHubAPIURL  string
-	TokenEnv      string
-	Token         string
-	// APITimeout bounds network/API/doctor operations AFTER interactive token prompting completes.
+	// APITimeout bounds network/API/doctor operations.
 	// Defaults to 60s when zero and the caller context has no deadline.
 	APITimeout time.Duration
 
@@ -73,8 +71,6 @@ type Options struct {
 	HTTPClient            *http.Client
 	PortProber            *ports.Prober
 	LookupEnv             func(string) (string, bool)
-	PromptToken           func(promptOut io.Writer, repo string) (string, error)
-	PromptOut             io.Writer
 	DoctorInsideContainer *bool
 }
 
@@ -126,13 +122,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 
 	existingEnv, _ := ports.ParseDotEnv(filepath.Join(report.OutDir, ".env"))
 
-	// Resolve GitHub token BEFORE starting any API timeout so interactive PAT creation/pasting never expires.
-	token, tokenErr := resolveToken(opts, existingEnv, lookupEnv, report.Repo)
-	if tokenErr != nil {
-		return report, fmt.Errorf("resolve GitHub token: %w", tokenErr)
-	}
-
-	// Bound network/API and doctor calls after interactive token resolution.
+	// Bound network/API and doctor calls.
 	apiCtx := ctx
 	var apiCancel context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -148,10 +138,10 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	oauthMount := resolveOAuthMount(opts.OAuthMount, report.OutDir, existingEnv, lookupEnv)
 	report.OAuthMount = oauthMount
 
-	gh := NewGitHubClient(opts.GitHubAPIURL, token, opts.HTTPClient)
+	gh := NewGitHubClient(opts.GitHubAPIURL, "", opts.HTTPClient)
 
 	// Step 1: Detect default branch and stack template from GitHub API.
-	// If GetRepo fails, abort before stamping guessed files or writing an unverified token into .env.
+	// If GetRepo fails, abort before stamping guessed files or writing .env.
 	repoInfo, _, repoErr := gh.GetRepo(apiCtx, owner, repoName)
 	if repoErr != nil {
 		report.Checks = append(report.Checks, CheckItem{
@@ -194,11 +184,19 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	// Step 2: Create the three required labels idempotently.
 	labelRes, labelErr := gh.EnsureLabels(apiCtx, owner, repoName)
 	if labelErr != nil {
-		report.Checks = append(report.Checks, CheckItem{
-			Name:   "github_labels",
-			Status: StatusFail,
-			Detail: fmt.Sprintf("failed to ensure required labels on %s: %v", report.Repo, labelErr),
-		})
+		if isAuthRequiredError(labelErr) {
+			report.Checks = append(report.Checks, CheckItem{
+				Name:   "github_labels",
+				Status: StatusWarn,
+				Detail: fmt.Sprintf("skipped ensuring required labels on %s (GitHub authentication required: %v)", report.Repo, labelErr),
+			})
+		} else {
+			report.Checks = append(report.Checks, CheckItem{
+				Name:   "github_labels",
+				Status: StatusFail,
+				Detail: fmt.Sprintf("failed to ensure required labels on %s: %v", report.Repo, labelErr),
+			})
+		}
 	} else {
 		report.Checks = append(report.Checks, CheckItem{
 			Name:   "github_labels",
@@ -260,7 +258,6 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 			BindHost:      stampRes.BindHost,
 			CorePort:      stampRes.CorePort,
 			DashboardPort: stampRes.DashboardPort,
-			GitHubToken:   token,
 			BotLogin:      botLogin,
 			OperatorsJSON: operatorsJSON,
 			OAuthMount:    oauthMount,
@@ -286,34 +283,26 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		}
 	}
 
-	// Step 5: Verify token permissions against the repo.
-	permRes := gh.VerifyTokenPermissions(apiCtx, owner, repoName, labelRes.IssuesWriteVerified)
-	if permRes.OK {
-		report.Checks = append(report.Checks, CheckItem{
-			Name:   "token_permissions",
-			Status: StatusPass,
-			Detail: permRes.Detail,
-		})
-	} else {
-		report.Checks = append(report.Checks, CheckItem{
-			Name:   "token_permissions",
-			Status: StatusFail,
-			Detail: permRes.Detail,
-		})
-	}
-
-	// Step 6: Check shared logins folder (warn on missing logins, never silently skip).
+	// Step 5: Check shared logins folder (warn on missing logins, never silently skip).
 	report.Checks = append(report.Checks, CheckSharedLogins(oauthMount)...)
 
-	// Step 7: Optionally enable branch protection ONLY when --protect-branch is explicitly passed.
+	// Step 6: Optionally enable branch protection ONLY when --protect-branch is explicitly passed.
 	if opts.ProtectBranch {
 		bpRes, bpErr := gh.EnableBranchProtection(apiCtx, owner, repoName, report.DefaultBranch)
 		if bpErr != nil {
-			report.Checks = append(report.Checks, CheckItem{
-				Name:   "branch_protection_setup",
-				Status: StatusFail,
-				Detail: bpErr.Error(),
-			})
+			if isAuthRequiredError(bpErr) {
+				report.Checks = append(report.Checks, CheckItem{
+					Name:   "branch_protection_setup",
+					Status: StatusWarn,
+					Detail: fmt.Sprintf("skipped enabling branch protection on %s:%s (GitHub authentication required: %v)", report.Repo, report.DefaultBranch, bpErr),
+				})
+			} else {
+				report.Checks = append(report.Checks, CheckItem{
+					Name:   "branch_protection_setup",
+					Status: StatusFail,
+					Detail: bpErr.Error(),
+				})
+			}
 		} else {
 			report.Checks = append(report.Checks, CheckItem{
 				Name:   "branch_protection_setup",
@@ -323,11 +312,10 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		}
 	}
 
-	// Step 8: Run doctor checks automatically and append to the unified checklist.
+	// Step 7: Run doctor checks automatically and append to the unified checklist.
 	doctorReport := hermes.RunDoctor(apiCtx, hermes.DoctorInput{
 		Repo:            report.Repo,
 		DefaultBranch:   report.DefaultBranch,
-		BotToken:        token,
 		GitHubAPIURL:    opts.GitHubAPIURL,
 		HTTPClient:      opts.HTTPClient,
 		OAuthMountPath:  oauthMount,
@@ -399,30 +387,6 @@ func FormatChecklist(w io.Writer, report Report) {
 	} else {
 		_, _ = fmt.Fprintf(w, "Result: ACTION REQUIRED (%d passed, %d warnings, %d failed)\n", passed, warned, failed)
 	}
-}
-
-func resolveToken(opts Options, existingEnv map[string]string, lookupEnv func(string) (string, bool), repo string) (string, error) {
-	if tok := strings.TrimSpace(opts.Token); tok != "" {
-		return tok, nil
-	}
-	if envName := strings.TrimSpace(opts.TokenEnv); envName != "" {
-		if val, ok := lookupEnv(envName); ok && strings.TrimSpace(val) != "" {
-			return strings.TrimSpace(val), nil
-		}
-	}
-	for _, name := range []string{"FACTORY_GITHUB_TOKEN", "GITHUB_TOKEN"} {
-		if val, ok := lookupEnv(name); ok && strings.TrimSpace(val) != "" {
-			return strings.TrimSpace(val), nil
-		}
-	}
-	if existingTok := strings.TrimSpace(existingEnv["FACTORY_GITHUB_TOKEN"]); existingTok != "" {
-		return existingTok, nil
-	}
-	promptFn := opts.PromptToken
-	if promptFn == nil {
-		promptFn = PromptHiddenToken
-	}
-	return promptFn(opts.PromptOut, repo)
 }
 
 func resolveOAuthMount(explicit, outDir string, existingEnv map[string]string, lookupEnv func(string) (string, bool)) string {

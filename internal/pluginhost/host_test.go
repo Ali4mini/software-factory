@@ -86,7 +86,7 @@ func TestHelperProcess(t *testing.T) {
 				Provides: provides,
 				Permissions: Permissions{
 					Network:    []string{"api.github.com"},
-					Secrets:    []string{"FACTORY_GITHUB_TOKEN"},
+					Secrets:    []string{"PLUGIN_API_TOKEN"},
 					Filesystem: "none",
 				},
 				Hooks: hooks,

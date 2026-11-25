@@ -169,19 +169,14 @@ func dispatchRPC(ctx context.Context, client *GitHubClient, method string, rawPa
 			},
 			Permissions: pluginhost.Permissions{
 				Network:    []string{"api.github.com"},
-				Secrets:    []string{"FACTORY_GITHUB_TOKEN"},
 				Filesystem: "none",
 			},
 		}, nil
 
 	case pluginhost.MethodPluginHealth:
-		detail := "ready"
-		if client.Token == "" {
-			detail = "ready (FACTORY_GITHUB_TOKEN not set)"
-		}
 		return pluginhost.HealthStatus{
 			OK:     true,
-			Detail: detail,
+			Detail: "ready",
 		}, nil
 
 	case pluginhost.MethodSourcePoll:

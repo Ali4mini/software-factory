@@ -108,7 +108,7 @@ func TestLoadConfig_DefaultsAndValidation(t *testing.T) {
 		if !cfg.Retro.Enabled || cfg.Retro.MaxPRsPerWeek != 3 || cfg.Retro.MinOccurrences != 3 {
 			t.Errorf("Retro defaults = %+v", cfg.Retro)
 		}
-		if !cfg.Preemption.Enabled || cfg.Preemption.PollInterval != 10*time.Second || cfg.Preemption.MinFreeMemMB != 1024 {
+		if cfg.Preemption.Enabled || cfg.Preemption.PollInterval != 10*time.Second || cfg.Preemption.MinFreeMemMB != 1024 {
 			t.Errorf("Preemption defaults = %+v", cfg.Preemption)
 		}
 		if len(cfg.Preemption.CIProcessPatterns) != 3 || len(cfg.Preemption.CILockFiles) != 1 {

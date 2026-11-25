@@ -503,7 +503,6 @@ func TestPluginRPC_ManifestAndPollOverStdio(t *testing.T) {
 	t.Cleanup(func() { _ = host.Close() })
 
 	host.RegisterBuiltin("github", binPath, []string{
-		"FACTORY_GITHUB_TOKEN=stdio-token",
 		"FACTORY_GITHUB_REPO=acme/app",
 		"FACTORY_GITHUB_API_URL=" + srv.URL,
 	})
@@ -520,6 +519,9 @@ func TestPluginRPC_ManifestAndPollOverStdio(t *testing.T) {
 	if m.Name != "github" || m.API != "^1" {
 		t.Fatalf("unexpected manifest identity: %+v", m)
 	}
+	if len(m.Permissions.Secrets) != 0 {
+		t.Fatalf("expected no declared secrets in github manifest, got %v", m.Permissions.Secrets)
+	}
 	if got := host.PluginsWithCapability("source"); !reflect.DeepEqual(got, []string{"github"}) {
 		t.Fatalf("PluginsWithCapability(source) = %v, want [github]", got)
 	}
@@ -529,8 +531,8 @@ func TestPluginRPC_ManifestAndPollOverStdio(t *testing.T) {
 
 	// Verify plugin.health
 	health := host.Health(ctx)
-	if !health["github"].OK {
-		t.Fatalf("plugin.health OK=false: %+v", health["github"])
+	if !health["github"].OK || health["github"].Detail != "ready" {
+		t.Fatalf("plugin.health = %+v, want OK=true Detail=ready", health["github"])
 	}
 
 	// Verify source.poll over stdio (200 -> 304)

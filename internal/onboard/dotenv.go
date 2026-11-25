@@ -17,7 +17,6 @@ type DotEnvConfig struct {
 	BindHost      string
 	CorePort      int
 	DashboardPort int
-	GitHubToken   string
 	BotLogin      string
 	OperatorsJSON string
 	OAuthMount    string
@@ -80,7 +79,6 @@ func WriteOrUpdateDotEnv(outDir string, cfg DotEnvConfig) (DotEnvResult, error) 
 	}
 
 	coreAddr := ports.FormatHostPort(bindHost, corePort)
-	token := firstNonEmpty(cfg.GitHubToken, existing["FACTORY_GITHUB_TOKEN"])
 	botLogin := firstNonEmpty(cfg.BotLogin, existing["FACTORY_GITHUB_BOT_LOGIN"], "factory-bot-"+projectName)
 	operatorsJSON := firstNonEmpty(cfg.OperatorsJSON, existing["FACTORY_OPERATORS_JSON"], "{}")
 	oauthMount := firstNonEmpty(cfg.OAuthMount, existing["FACTORY_OAUTH_MOUNT"])
@@ -91,7 +89,6 @@ func WriteOrUpdateDotEnv(outDir string, cfg DotEnvConfig) (DotEnvResult, error) 
 		"FACTORY_CORE_PORT":        strconv.Itoa(corePort),
 		"FACTORY_VPN_BIND_ADDR":    bindHost,
 		"FACTORY_DASHBOARD_PORT":   strconv.Itoa(dashPort),
-		"FACTORY_GITHUB_TOKEN":     token,
 		"FACTORY_GITHUB_BOT_LOGIN": botLogin,
 		"FACTORY_OPERATORS_JSON":   operatorsJSON,
 	}
@@ -99,9 +96,12 @@ func WriteOrUpdateDotEnv(outDir string, cfg DotEnvConfig) (DotEnvResult, error) 
 		managed["FACTORY_OAUTH_MOUNT"] = oauthMount
 	}
 
-	// Preserve any extra user-defined keys from existing .env.
+	// Preserve any extra user-defined keys from existing .env (explicitly dropping legacy FACTORY_GITHUB_TOKEN).
 	var extraKeys []string
 	for k := range existing {
+		if k == "FACTORY_GITHUB_TOKEN" {
+			continue
+		}
 		if _, isManaged := managed[k]; !isManaged {
 			extraKeys = append(extraKeys, k)
 		}
@@ -182,7 +182,6 @@ func renderOnboardDotEnv(projectName string, managed, existing map[string]string
 	}
 	b.WriteString("\n")
 
-	fmt.Fprintf(&b, "FACTORY_GITHUB_TOKEN=%s\n", managed["FACTORY_GITHUB_TOKEN"])
 	fmt.Fprintf(&b, "FACTORY_GITHUB_BOT_LOGIN=%s\n", managed["FACTORY_GITHUB_BOT_LOGIN"])
 	fmt.Fprintf(&b, "FACTORY_OPERATORS_JSON=%s\n", formatDotEnvValue(managed["FACTORY_OPERATORS_JSON"]))
 

@@ -106,7 +106,6 @@ crew:
 	var stdout, stderr bytes.Buffer
 	err := runDoctor([]string{
 		"--config", cfgPath,
-		"--bot-token", "ghp_test",
 		"--github-api-url", ghSrv.URL,
 		"--json",
 	}, &stdout, &stderr)

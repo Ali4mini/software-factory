@@ -5,7 +5,7 @@ amended entries stay for history and are marked.
 
 ## D18 — Sandbox boundary, remote Hermes profiles & VPN dashboard (2026-11-22)
 **Decision:**
-- **Pragmatic Phase 0 sandbox:** Git, GitHub PATs, and project secrets stay
+- **Pragmatic Phase 0 sandbox:** Git, GitHub credentials, and project secrets stay
   strictly outside the devcontainer (core clones workspace beforehand and
   pushes/opens/merges PRs afterward). Claude Code / Codex CLI run inside the
   devcontainer with a mounted read-only OAuth credential file (copied to tmpfs
@@ -88,9 +88,8 @@ review gate alongside deterministic verify checks.
 
 ## D11 — Risk-based auto-merge & outbound GitHub polling (2026-11-22)
 **Decision:** GitHub issues remain the canonical inbox (`1 issue = 1 run = 1
-PR`), driven by a dedicated GitHub bot account with one repo-scoped
-fine-grained PAT per project and **outbound GitHub API polling with conditional
-ETags** (webhooks optional later). Non-risky PRs **auto-merge** automatically
+PR`), driven by a dedicated GitHub bot identity (optional) and **outbound
+GitHub API polling with conditional ETags** (webhooks optional later). Non-risky PRs **auto-merge** automatically
 once verify/CI checks and independent agentic review pass. Only changes
 matching `risk_policy` in `factory.yaml` (sensitive file globs, task/feature
 labels, diff thresholds, factory config/harness files) require human review and

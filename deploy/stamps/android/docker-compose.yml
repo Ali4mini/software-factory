@@ -31,7 +31,6 @@ services:
       - {{.OAuthMountPath}}:/run/factory-oauth-ro:ro
 {{- end }}
     environment:
-      FACTORY_GITHUB_TOKEN: "${FACTORY_GITHUB_TOKEN:?FACTORY_GITHUB_TOKEN is required}"
       FACTORY_OPERATORS_JSON: "${FACTORY_OPERATORS_JSON:-{}}"
       FACTORY_BIND_ADDR: ":8080"
       FACTORY_HOST_BIND_ADDR: "${FACTORY_VPN_BIND_ADDR:-127.0.0.1}:${FACTORY_CORE_PORT:-8080}"

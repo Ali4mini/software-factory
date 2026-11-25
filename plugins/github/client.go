@@ -167,7 +167,7 @@ type AddLabelResult struct {
 	OK bool `json:"ok"`
 }
 
-// GitHubClient interacts with the GitHub REST API v3 using a repo-scoped bot PAT.
+// GitHubClient interacts with the GitHub REST API v3.
 type GitHubClient struct {
 	BaseURL    string
 	Token      string
@@ -198,7 +198,7 @@ func NewGitHubClient(baseURL, token, repo string, httpClient *http.Client) *GitH
 func NewGitHubClientFromEnv() *GitHubClient {
 	return NewGitHubClient(
 		os.Getenv("FACTORY_GITHUB_API_URL"),
-		os.Getenv("FACTORY_GITHUB_TOKEN"),
+		"",
 		os.Getenv("FACTORY_GITHUB_REPO"),
 		nil,
 	)

@@ -363,6 +363,6 @@ Every stamped project runs an isolated Compose project (`factory-<project>`):
   - `./state:/data` (SQLite WAL DB + run artifacts + workspaces)
   - `/var/run/docker.sock:/var/run/docker.sock` (spawns sibling devcontainers and scoped external plugin containers)
   - Optional Phase 0/1 read-only OAuth credential dir (mounted `:ro` into host-managed path, never writable by sandboxes)
-  - Env vars: `FACTORY_GITHUB_TOKEN` (repo-scoped fine-grained PAT for bot account), `FACTORY_OPERATORS_JSON` (VPN operator tokens → actor IDs), `FACTORY_BIND_ADDR` (private VPN IP/port).
+  - Env vars: `FACTORY_OPERATORS_JSON` (VPN operator tokens → actor IDs), `FACTORY_BIND_ADDR` (private VPN IP/port), `FACTORY_GITHUB_BOT_LOGIN` (optional bot login).
 - **`dashboard` service (Phase 4):** Static web SPA container proxying `/api/v1/*` to `core:8080`, bound only to private VPN interface.
 - **Sibling devcontainers:** Created by `core` with `--cpus`, `--memory`, `--blkio-weight`, label `factory.project=<name>`, label `factory.run=<id>`, workspace bind-mounted at `/workspace`, **zero GitHub/project secrets** in environment or mounts. Destroyed unconditionally on step completion, cancellation, or preemption.

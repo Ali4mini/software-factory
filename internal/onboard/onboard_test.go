@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,7 +11,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/ports"
@@ -275,7 +273,6 @@ func TestOnboardEndToEndFreshRepo(t *testing.T) {
 
 			outDir := filepath.Join(t.TempDir(), "myproj")
 			loginsDir := createLoginsDir(t, true, true, true)
-			secretToken := "github_pat_super_secret_do_not_echo_12345"
 			insideContainer := false
 
 			report, err := Run(context.Background(), Options{
@@ -288,12 +285,7 @@ func TestOnboardEndToEndFreshRepo(t *testing.T) {
 				HTTPClient:            srv.Client(),
 				PortProber:            testPortProber(),
 				DoctorInsideContainer: &insideContainer,
-				LookupEnv: func(key string) (string, bool) {
-					if key == "GITHUB_TOKEN" {
-						return secretToken, true
-					}
-					return "", false
-				},
+				LookupEnv:             func(string) (string, bool) { return "", false },
 			})
 			if err != nil {
 				t.Fatalf("Run returned error: %v", err)
@@ -332,7 +324,7 @@ func TestOnboardEndToEndFreshRepo(t *testing.T) {
 				t.Fatalf("factory.yaml oauth_mount_path = %q, want %q", cfg.Sandbox.OAuthMountPath, loginsDir)
 			}
 
-			// Verify .env permissions are strictly 0600 and contain prefilled values + token.
+			// Verify .env permissions are strictly 0600, contain prefilled values, and omit FACTORY_GITHUB_TOKEN.
 			envPath := filepath.Join(outDir, ".env")
 			info, err := os.Stat(envPath)
 			if err != nil {
@@ -345,18 +337,11 @@ func TestOnboardEndToEndFreshRepo(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parse .env: %v", err)
 			}
-			if envVals["FACTORY_GITHUB_TOKEN"] != secretToken {
-				t.Fatalf("FACTORY_GITHUB_TOKEN mismatch")
+			if _, hasTok := envVals["FACTORY_GITHUB_TOKEN"]; hasTok {
+				t.Fatalf("unexpected FACTORY_GITHUB_TOKEN in .env")
 			}
 			if envVals["FACTORY_GITHUB_BOT_LOGIN"] != "factory-bot-myproj" {
 				t.Fatalf("FACTORY_GITHUB_BOT_LOGIN = %q, want factory-bot-myproj", envVals["FACTORY_GITHUB_BOT_LOGIN"])
-			}
-
-			// Verify formatted checklist never echoes the token.
-			var checklist bytes.Buffer
-			FormatChecklist(&checklist, report)
-			if strings.Contains(checklist.String(), secretToken) {
-				t.Fatalf("secret token leaked into checklist output!")
 			}
 		})
 	}
@@ -374,10 +359,9 @@ func TestOnboardIdempotency(t *testing.T) {
 
 	outDir := filepath.Join(t.TempDir(), "idem")
 	loginsDir := createLoginsDir(t, true, true, true)
-	secretToken := "github_pat_idempotent_token"
 	insideContainer := false
 
-	// First run with token in env.
+	// First run.
 	rep1, err := Run(context.Background(), Options{
 		Repo:                  "acme/app",
 		Project:               "idem",
@@ -387,18 +371,13 @@ func TestOnboardIdempotency(t *testing.T) {
 		HTTPClient:            srv.Client(),
 		PortProber:            testPortProber(),
 		DoctorInsideContainer: &insideContainer,
-		LookupEnv: func(key string) (string, bool) {
-			if key == "GITHUB_TOKEN" {
-				return secretToken, true
-			}
-			return "", false
-		},
+		LookupEnv:             func(string) (string, bool) { return "", false },
 	})
 	if err != nil || !rep1.OK {
 		t.Fatalf("first Run failed: err=%v ok=%v", err, rep1.OK)
 	}
 
-	// Add a custom sentinel comment to factory.yaml and custom var to .env to ensure re-run preserves both.
+	// Add a custom sentinel comment to factory.yaml, a custom var, and a legacy FACTORY_GITHUB_TOKEN to .env.
 	factoryYAMLPath := filepath.Join(outDir, "factory.yaml")
 	rawYAML, err := os.ReadFile(factoryYAMLPath)
 	if err != nil {
@@ -414,12 +393,11 @@ func TestOnboardIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(envPath, append(rawEnv, []byte("\nCUSTOM_EXTRA_KEY=keepme\n")...), 0o600); err != nil {
+	if err := os.WriteFile(envPath, append(rawEnv, []byte("\nCUSTOM_EXTRA_KEY=keepme\nFACTORY_GITHUB_TOKEN=legacy_pat_should_be_dropped\n")...), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// Second run: no token in env (must reuse from .env), labels already exist.
-	promptCalled := false
+	// Second run: labels already exist, legacy FACTORY_GITHUB_TOKEN must be dropped.
 	rep2, err := Run(context.Background(), Options{
 		Repo:                  "acme/app",
 		Project:               "idem",
@@ -430,18 +408,11 @@ func TestOnboardIdempotency(t *testing.T) {
 		PortProber:            testPortProber(),
 		DoctorInsideContainer: &insideContainer,
 		LookupEnv:             func(string) (string, bool) { return "", false },
-		PromptToken: func(io.Writer, string) (string, error) {
-			promptCalled = true
-			return "", nil
-		},
 	})
 	if err != nil || !rep2.OK {
 		var buf bytes.Buffer
 		FormatChecklist(&buf, rep2)
 		t.Fatalf("second Run failed: err=%v ok=%v\n%s", err, rep2.OK, buf.String())
-	}
-	if promptCalled {
-		t.Fatalf("expected second Run to reuse token from .env without prompting")
 	}
 	if state.labelCreateCalls != 3 {
 		t.Fatalf("expected no additional label creates on re-run, got %d total", state.labelCreateCalls)
@@ -456,7 +427,7 @@ func TestOnboardIdempotency(t *testing.T) {
 		t.Fatalf("re-run clobbered existing factory.yaml")
 	}
 
-	// Verify .env kept mode 0600, secret token, ports, and custom key.
+	// Verify .env kept mode 0600, ports, and custom key, while dropping FACTORY_GITHUB_TOKEN.
 	info, err := os.Stat(envPath)
 	if err != nil {
 		t.Fatal(err)
@@ -468,116 +439,14 @@ func TestOnboardIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if envVals["FACTORY_GITHUB_TOKEN"] != secretToken {
-		t.Fatalf("token lost on re-run")
+	if _, hasTok := envVals["FACTORY_GITHUB_TOKEN"]; hasTok {
+		t.Fatalf("legacy FACTORY_GITHUB_TOKEN was preserved on re-run, want dropped")
 	}
 	if envVals["CUSTOM_EXTRA_KEY"] != "keepme" {
 		t.Fatalf("CUSTOM_EXTRA_KEY = %q, want keepme", envVals["CUSTOM_EXTRA_KEY"])
 	}
 	if rep2.CoreBindAddr != rep1.CoreBindAddr || rep2.DashboardAddr != rep1.DashboardAddr {
 		t.Fatalf("ports drifted on re-run: (%s, %s) -> (%s, %s)", rep1.CoreBindAddr, rep1.DashboardAddr, rep2.CoreBindAddr, rep2.DashboardAddr)
-	}
-}
-
-func TestOnboardMissingTokenPermissions(t *testing.T) {
-	cases := []struct {
-		name        string
-		mutateState func(*mockGitHubState)
-		wantMissing string
-	}{
-		{
-			name: "missing_contents_write",
-			mutateState: func(s *mockGitHubState) {
-				s.permissions = RepoPermissions{Pull: true, Push: false}
-			},
-			wantMissing: "contents:write",
-		},
-		{
-			name: "missing_contents_write_blob_probe",
-			mutateState: func(s *mockGitHubState) {
-				s.permissions = RepoPermissions{Pull: true, Push: true}
-				s.forbidContentsWrite = true
-			},
-			wantMissing: "contents:write",
-		},
-		{
-			name: "unexpected_500_probe_fails",
-			mutateState: func(s *mockGitHubState) {
-				s.failPullsWriteStatus = http.StatusInternalServerError
-			},
-			wantMissing: "pull-requests:write (HTTP 500)",
-		},
-		{
-			name: "missing_issues_read",
-			mutateState: func(s *mockGitHubState) {
-				s.forbidIssuesRead = true
-			},
-			wantMissing: "issues:read",
-		},
-		{
-			name: "missing_issues_write",
-			mutateState: func(s *mockGitHubState) {
-				s.forbidIssuesWrite = true
-			},
-			wantMissing: "issues:write",
-		},
-		{
-			name: "missing_pulls_read",
-			mutateState: func(s *mockGitHubState) {
-				s.forbidPullsRead = true
-			},
-			wantMissing: "pull-requests:read",
-		},
-		{
-			name: "missing_pulls_write",
-			mutateState: func(s *mockGitHubState) {
-				s.forbidPullsWrite = true
-			},
-			wantMissing: "pull-requests:write",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			state := &mockGitHubState{
-				defaultBranch:   "main",
-				rootFiles:       []ContentEntry{{Name: "package.json", Type: "file"}},
-				permissions:     RepoPermissions{Pull: true, Push: true},
-				branchProtected: true,
-			}
-			tc.mutateState(state)
-			srv := newMockGitHubServer(t, state)
-			defer srv.Close()
-
-			insideContainer := false
-			report, err := Run(context.Background(), Options{
-				Repo:                  "acme/app",
-				Project:               "permtest",
-				OutDir:                filepath.Join(t.TempDir(), "permtest"),
-				OAuthMount:            createLoginsDir(t, true, true, true),
-				GitHubAPIURL:          srv.URL,
-				HTTPClient:            srv.Client(),
-				PortProber:            testPortProber(),
-				DoctorInsideContainer: &insideContainer,
-				Token:                 "tok-test",
-			})
-			if err != nil {
-				t.Fatalf("Run error: %v", err)
-			}
-			if report.OK {
-				t.Fatalf("expected report.OK=false when %s is missing", tc.wantMissing)
-			}
-			chk, ok := findCheck(report, "token_permissions")
-			if !ok {
-				t.Fatalf("missing token_permissions check item")
-			}
-			if chk.Status != StatusFail {
-				t.Fatalf("token_permissions status = %s, want FAIL", chk.Status)
-			}
-			if !strings.Contains(chk.Detail, tc.wantMissing) {
-				t.Fatalf("token_permissions detail %q does not name missing permission %q", chk.Detail, tc.wantMissing)
-			}
-		})
 	}
 }
 
@@ -603,7 +472,6 @@ func TestOnboardSharedLoginsWarnings(t *testing.T) {
 		HTTPClient:            srv.Client(),
 		PortProber:            testPortProber(),
 		DoctorInsideContainer: &insideContainer,
-		Token:                 "tok-test",
 	})
 	if err != nil {
 		t.Fatalf("Run error: %v", err)
@@ -632,7 +500,6 @@ func TestOnboardSharedLoginsWarnings(t *testing.T) {
 		HTTPClient:            srv.Client(),
 		PortProber:            testPortProber(),
 		DoctorInsideContainer: &insideContainer,
-		Token:                 "tok-test",
 	})
 	if err != nil {
 		t.Fatalf("Run error: %v", err)
@@ -671,7 +538,6 @@ func TestOnboardProtectBranchOptInOnly(t *testing.T) {
 		HTTPClient:            srv.Client(),
 		PortProber:            testPortProber(),
 		DoctorInsideContainer: &insideContainer,
-		Token:                 "tok-test",
 		ProtectBranch:         false,
 	})
 	if err != nil {
@@ -694,7 +560,6 @@ func TestOnboardProtectBranchOptInOnly(t *testing.T) {
 		HTTPClient:            srv.Client(),
 		PortProber:            testPortProber(),
 		DoctorInsideContainer: &insideContainer,
-		Token:                 "tok-test",
 		ProtectBranch:         true,
 	})
 	if err != nil {
@@ -717,7 +582,6 @@ func TestOnboardProtectBranchOptInOnly(t *testing.T) {
 		HTTPClient:            srv.Client(),
 		PortProber:            testPortProber(),
 		DoctorInsideContainer: &insideContainer,
-		Token:                 "tok-test",
 		ProtectBranch:         true,
 	})
 	if err != nil || !rep3.OK {
@@ -751,7 +615,6 @@ func TestOnboardMultiProjectSiblingPorts(t *testing.T) {
 		HTTPClient:            srv.Client(),
 		PortProber:            testPortProber(),
 		DoctorInsideContainer: &insideContainer,
-		Token:                 "tok-alpha",
 	})
 	if err != nil || !rep1.OK {
 		t.Fatalf("alpha onboard failed: err=%v ok=%v", err, rep1.OK)
@@ -766,7 +629,6 @@ func TestOnboardMultiProjectSiblingPorts(t *testing.T) {
 		HTTPClient:            srv.Client(),
 		PortProber:            testPortProber(),
 		DoctorInsideContainer: &insideContainer,
-		Token:                 "tok-beta",
 	})
 	if err != nil || !rep2.OK {
 		t.Fatalf("beta onboard failed: err=%v ok=%v", err, rep2.OK)
@@ -783,26 +645,6 @@ func TestOnboardMultiProjectSiblingPorts(t *testing.T) {
 	}
 	if rep2.CoreBindAddr != "127.0.0.1:8082" || rep2.DashboardAddr != "127.0.0.1:8083" {
 		t.Fatalf("beta ports = (%s, %s), want (127.0.0.1:8082, 127.0.0.1:8083)", rep2.CoreBindAddr, rep2.DashboardAddr)
-	}
-}
-
-func TestPrintTokenInstructions(t *testing.T) {
-	var buf bytes.Buffer
-	PrintTokenInstructions(&buf, "acme/app")
-	out := buf.String()
-
-	required := []string{
-		GitHubFineGrainedPATURL,
-		"Contents: Read and write",
-		"Issues: Read and write",
-		"Pull requests: Read and write",
-		"Metadata: Read-only",
-		"acme/app",
-	}
-	for _, want := range required {
-		if !strings.Contains(out, want) {
-			t.Fatalf("token instructions missing %q:\n%s", want, out)
-		}
 	}
 }
 
@@ -824,7 +666,6 @@ func TestOnboardGetRepoFailureAbortsCleanly(t *testing.T) {
 		HTTPClient:            srv.Client(),
 		PortProber:            testPortProber(),
 		DoctorInsideContainer: &insideContainer,
-		Token:                 "bad-token",
 	})
 	if err != nil {
 		t.Fatalf("expected nil fatal error with FAIL checklist, got: %v", err)
@@ -840,40 +681,6 @@ func TestOnboardGetRepoFailureAbortsCleanly(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(outDir, ".env")); !os.IsNotExist(statErr) {
 		t.Fatalf("expected .env NOT to be written when GetRepo fails")
-	}
-}
-
-func TestOnboardPromptNotBoundedByAPITimeout(t *testing.T) {
-	state := &mockGitHubState{
-		defaultBranch:   "main",
-		rootFiles:       []ContentEntry{{Name: "package.json", Type: "file"}},
-		permissions:     RepoPermissions{Pull: true, Push: true},
-		branchProtected: true,
-	}
-	srv := newMockGitHubServer(t, state)
-	defer srv.Close()
-
-	outDir := filepath.Join(t.TempDir(), "slowprompt")
-	insideContainer := false
-	report, err := Run(context.Background(), Options{
-		Repo:                  "acme/app",
-		Project:               "slowprompt",
-		OutDir:                outDir,
-		OAuthMount:            createLoginsDir(t, true, true, true),
-		GitHubAPIURL:          srv.URL,
-		HTTPClient:            srv.Client(),
-		PortProber:            testPortProber(),
-		DoctorInsideContainer: &insideContainer,
-		APITimeout:            100 * time.Millisecond,
-		LookupEnv:             func(string) (string, bool) { return "", false },
-		PromptToken: func(io.Writer, string) (string, error) {
-			// Exceeds APITimeout — must NOT cause context deadline exceeded for API calls.
-			time.Sleep(150 * time.Millisecond)
-			return "tok-after-slow-prompt", nil
-		},
-	})
-	if err != nil || !report.OK {
-		t.Fatalf("expected success after slow prompt, got err=%v ok=%v checks=%+v", err, report.OK, report.Checks)
 	}
 }
 
@@ -904,7 +711,6 @@ func TestOnboardDotEnvAtomicExplicitBindHostAndQuoting(t *testing.T) {
 		HTTPClient:            srv.Client(),
 		PortProber:            testPortProber(),
 		DoctorInsideContainer: &insideContainer,
-		Token:                 "tok-bind",
 	})
 	if err != nil || !rep1.OK {
 		t.Fatalf("first Run failed: err=%v ok=%v", err, rep1.OK)
@@ -927,7 +733,6 @@ func TestOnboardDotEnvAtomicExplicitBindHostAndQuoting(t *testing.T) {
 		HTTPClient:            srv.Client(),
 		PortProber:            testPortProber(),
 		DoctorInsideContainer: &insideContainer,
-		Token:                 "tok-bind",
 	})
 	if err != nil || !rep2.OK {
 		t.Fatalf("second Run with explicit --bind-host failed: err=%v ok=%v", err, rep2.OK)
@@ -996,7 +801,6 @@ func TestOnboardStampFailureSkipsDotEnv(t *testing.T) {
 		HTTPClient:            srv.Client(),
 		PortProber:            testPortProber(),
 		DoctorInsideContainer: &insideContainer,
-		Token:                 "tok-broken",
 	})
 	if err != nil {
 		t.Fatalf("Run error: %v", err)
@@ -1009,5 +813,37 @@ func TestOnboardStampFailureSkipsDotEnv(t *testing.T) {
 	}
 	if chk, ok := findCheck(report, "dotenv_file"); !ok || chk.Status != StatusFail || !strings.Contains(chk.Detail, "skipped") {
 		t.Fatalf("expected dotenv_file FAIL skipped, got %+v", chk)
+	}
+}
+
+func TestOnboardUnauthenticatedGracefulWarn(t *testing.T) {
+	state := &mockGitHubState{
+		defaultBranch:     "main",
+		rootFiles:         []ContentEntry{{Name: "package.json", Type: "file"}},
+		forbidIssuesWrite: true,
+		branchProtected:   true,
+	}
+	srv := newMockGitHubServer(t, state)
+	defer srv.Close()
+
+	insideContainer := false
+	report, err := Run(context.Background(), Options{
+		Repo:                  "acme/app",
+		Project:               "unauth",
+		OutDir:                filepath.Join(t.TempDir(), "unauth"),
+		OAuthMount:            createLoginsDir(t, true, true, true),
+		GitHubAPIURL:          srv.URL,
+		HTTPClient:            srv.Client(),
+		PortProber:            testPortProber(),
+		DoctorInsideContainer: &insideContainer,
+	})
+	if err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if !report.OK {
+		t.Fatalf("expected report.OK=true when EnsureLabels hits 403 unauthenticated, got %+v", report.Checks)
+	}
+	if chk, ok := findCheck(report, "github_labels"); !ok || chk.Status != StatusWarn {
+		t.Fatalf("expected github_labels WARN, got %+v", chk)
 	}
 }

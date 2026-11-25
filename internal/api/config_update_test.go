@@ -187,7 +187,7 @@ func TestPutConfig_UpdatesEditableSectionsPersistsAndAudits(t *testing.T) {
 			{
 				"name": "github",
 				"source": "builtin://github",
-				"config": {"token": "${FACTORY_GITHUB_TOKEN}", "retries": 5}
+				"config": {"token": "${PLUGIN_API_TOKEN}", "retries": 5}
 			}
 		]
 	}`

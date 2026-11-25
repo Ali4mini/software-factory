@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,22 +16,14 @@ import (
 
 func TestCLIOnboardEndToEndAndJSON(t *testing.T) {
 	origProber := onboardPortProber
-	origPrompt := onboardPromptToken
 	t.Cleanup(func() {
 		onboardPortProber = origProber
-		onboardPromptToken = origPrompt
 	})
 
 	onboardPortProber = func() *ports.Prober {
 		return &ports.Prober{
 			ListenCheck: func(host string, port int) error { return nil },
 		}
-	}
-
-	secretToken := "github_pat_cli_secret_98765"
-	onboardPromptToken = func(w io.Writer, repo string) (string, error) {
-		onboard.PrintTokenInstructions(w, repo)
-		return secretToken, nil
 	}
 
 	labels := map[string]bool{}
@@ -84,9 +75,6 @@ func TestCLIOnboardEndToEndAndJSON(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Ensure env vars don't bypass the hidden prompt path.
-	t.Setenv("FACTORY_GITHUB_TOKEN", "")
-	t.Setenv("GITHUB_TOKEN", "")
 	t.Setenv("FACTORY_HOST_BIND_ADDR", "")
 
 	outDir := filepath.Join(t.TempDir(), "demo")
@@ -108,13 +96,6 @@ func TestCLIOnboardEndToEndAndJSON(t *testing.T) {
 		t.Fatalf("runCLI exited with %d\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
 	}
 
-	// Verify PAT instructions went to stderr and token never leaked to stdout or stderr.
-	if !strings.Contains(stderr.String(), onboard.GitHubFineGrainedPATURL) {
-		t.Fatalf("expected PAT URL in stderr prompt instructions, got:\n%s", stderr.String())
-	}
-	if strings.Contains(stdout.String(), secretToken) || strings.Contains(stderr.String(), secretToken) {
-		t.Fatalf("secret token leaked to stdout or stderr!")
-	}
 	if !strings.Contains(stdout.String(), "Result: READY") {
 		t.Fatalf("expected Result: READY in stdout:\n%s", stdout.String())
 	}

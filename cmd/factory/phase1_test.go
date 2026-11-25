@@ -255,7 +255,6 @@ func TestCLI_DoctorExitsNonZeroOnFailedCheck(t *testing.T) {
 		"doctor",
 		"--repo", "acme/pilot",
 		"--default-branch", "main",
-		"--bot-token", "bot-good",
 		"--hermes-token", "hermes-bad",
 		"--github-api-url", ghMock.URL,
 		"--check-ports=false",
@@ -273,7 +272,6 @@ func TestCLI_DoctorExitsNonZeroOnFailedCheck(t *testing.T) {
 		"doctor",
 		"--repo", "acme/pilot",
 		"--default-branch", "main",
-		"--bot-token", "bot-good",
 		"--hermes-token", "hermes-ro",
 		"--github-api-url", ghMock.URL,
 		"--check-ports=false",
@@ -331,7 +329,6 @@ crew:
 	code := runCLI([]string{
 		"doctor",
 		"--config", cfgPath,
-		"--bot-token", "bot-good",
 		"--github-api-url", ghMock.URL,
 	}, &stdout, &stderr)
 	if code != 1 {
@@ -350,7 +347,6 @@ crew:
 	passCode := runCLI([]string{
 		"doctor",
 		"--config", cfgPath,
-		"--bot-token", "bot-good",
 		"--github-api-url", ghMock.URL,
 	}, &stdout, &stderr)
 	if passCode != 0 {

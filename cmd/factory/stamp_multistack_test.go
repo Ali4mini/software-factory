@@ -383,3 +383,35 @@ func TestStamp_AllTemplatesUseTwoTierSolReasoningEffortShape(t *testing.T) {
 		})
 	}
 }
+
+func TestStamp_AllTemplatesExcludeGitHubPAT(t *testing.T) {
+	for _, tmpl := range []string{"web", "android", "cpp"} {
+		t.Run(tmpl, func(t *testing.T) {
+			outDir := filepath.Join(t.TempDir(), "stamped-"+tmpl)
+			var stdout, stderr bytes.Buffer
+			code := runCLI([]string{
+				"stamp",
+				"--template", tmpl,
+				"--project", "pilot-" + tmpl,
+				"--repo", "acme/pilot-" + tmpl,
+				"--out", outDir,
+			}, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("stamp %s exited %d, stderr=%s", tmpl, code, stderr.String())
+			}
+
+			for _, rel := range []string{"docker-compose.yml", ".env", "README.md"} {
+				raw, err := os.ReadFile(filepath.Join(outDir, rel))
+				if err != nil {
+					t.Fatalf("read %s/%s: %v", tmpl, rel, err)
+				}
+				content := string(raw)
+				for _, forbidden := range []string{"FACTORY_GITHUB_TOKEN", "github_pat_", "--bot-token"} {
+					if strings.Contains(content, forbidden) {
+						t.Fatalf("%s/%s must not contain %q:\n%s", tmpl, rel, forbidden, content)
+					}
+				}
+			}
+		})
+	}
+}

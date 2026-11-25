@@ -40,8 +40,8 @@ func TestDoctor_FailsIfHermesTokenHasPushPermission(t *testing.T) {
 				http.Error(w, `{"message":"Bad credentials"}`, http.StatusUnauthorized)
 			}
 		case "/repos/acme/web-app/branches/main/protection":
-			if auth != "Bearer bot-tok" {
-				http.Error(w, `{"message":"Forbidden"}`, http.StatusForbidden)
+			if auth != "" {
+				http.Error(w, `{"message":"Unexpected authorization"}`, http.StatusBadRequest)
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -56,7 +56,6 @@ func TestDoctor_FailsIfHermesTokenHasPushPermission(t *testing.T) {
 	report := RunDoctor(context.Background(), DoctorInput{
 		Repo:          "acme/web-app",
 		DefaultBranch: "main",
-		BotToken:      "bot-tok",
 		HermesToken:   "hermes-writable-tok",
 		GitHubAPIURL:  ghMock.URL,
 	})
@@ -126,7 +125,6 @@ func TestDoctor_PassesWhenHermesROAndBranchProtected(t *testing.T) {
 	report := RunDoctor(context.Background(), DoctorInput{
 		Repo:              "acme/web-app",
 		DefaultBranch:     "main",
-		BotToken:          "bot-tok",
 		HermesToken:       "hermes-ro-tok",
 		LocalCheckoutPath: roDir,
 		GitHubAPIURL:      ghMock.URL,
@@ -135,8 +133,8 @@ func TestDoctor_PassesWhenHermesROAndBranchProtected(t *testing.T) {
 	if !report.OK {
 		t.Fatalf("expected doctor report to PASS, got %+v", report)
 	}
-	if len(report.Checks) != 4 {
-		t.Fatalf("expected 4 checks, got %d: %+v", len(report.Checks), report.Checks)
+	if len(report.Checks) != 3 {
+		t.Fatalf("expected 3 checks, got %d: %+v", len(report.Checks), report.Checks)
 	}
 
 	// Verify writable checkout directory fails loudly (and leaves no probe file behind).
@@ -147,7 +145,6 @@ func TestDoctor_PassesWhenHermesROAndBranchProtected(t *testing.T) {
 	rwReport := RunDoctor(context.Background(), DoctorInput{
 		Repo:              "acme/web-app",
 		DefaultBranch:     "main",
-		BotToken:          "bot-tok",
 		HermesToken:       "hermes-ro-tok",
 		LocalCheckoutPath: rwDir,
 		GitHubAPIURL:      ghMock.URL,
@@ -191,7 +188,6 @@ func TestDoctor_FailureModes(t *testing.T) {
 		report := RunDoctor(context.Background(), DoctorInput{
 			Repo:          "acme/web-app",
 			DefaultBranch: "main",
-			BotToken:      "bot-ro",
 			HermesToken:   "hermes-admin",
 			GitHubAPIURL:  ghMock.URL,
 		})
@@ -202,6 +198,35 @@ func TestDoctor_FailureModes(t *testing.T) {
 			if chk.Passed {
 				t.Fatalf("expected all checks to fail, but %s passed: %+v", chk.Name, chk)
 			}
+		}
+	})
+
+	t.Run("skips branch protection gracefully when unauthenticated (401/403)", func(t *testing.T) {
+		var gotAuth string
+		var called bool
+		ghMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			gotAuth = r.Header.Get("Authorization")
+			http.Error(w, `{"message":"Requires authentication"}`, http.StatusUnauthorized)
+		}))
+		defer ghMock.Close()
+
+		report := RunDoctor(context.Background(), DoctorInput{
+			Repo:          "acme/web-app",
+			DefaultBranch: "main",
+			GitHubAPIURL:  ghMock.URL,
+		})
+		if !called {
+			t.Fatal("expected mock GitHub server to be called")
+		}
+		if gotAuth != "" {
+			t.Fatalf("expected empty Authorization header, got %q", gotAuth)
+		}
+		if !report.OK {
+			t.Fatalf("expected report OK when branch protection returns 401 unauthenticated, got %+v", report)
+		}
+		if len(report.Checks) != 1 || report.Checks[0].Name != "branch_protection" || !strings.Contains(report.Checks[0].Detail, "skipped") {
+			t.Fatalf("expected skipped branch_protection check, got %+v", report.Checks)
 		}
 	})
 }
@@ -337,7 +362,6 @@ func TestDoctor_GitCommitSigningCheck(t *testing.T) {
 		report := RunDoctor(context.Background(), DoctorInput{
 			Repo:          "acme/web-app",
 			DefaultBranch: "main",
-			BotToken:      "bot-rw",
 			GitHubAPIURL:  ghMock.URL,
 			GitSigning: config.GitSigningConfig{
 				Enabled: true,
@@ -373,7 +397,6 @@ func TestDoctor_GitCommitSigningCheck(t *testing.T) {
 		report := RunDoctor(context.Background(), DoctorInput{
 			Repo:          "acme/web-app",
 			DefaultBranch: "main",
-			BotToken:      "bot-rw",
 			GitHubAPIURL:  ghMock.URL,
 			GitSigning: config.GitSigningConfig{
 				Enabled:  true,
