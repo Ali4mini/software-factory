@@ -548,10 +548,19 @@ func TestService_SendMessage_UsesMostRecentHistoryTurns(t *testing.T) {
 
 func TestSanitizeReadOnlyCmdArgsAndExtractStreamText(t *testing.T) {
 	cleaned := sanitizeReadOnlyCmdArgs([]string{
-		"codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--force", "--json", "-",
+		"codex", "exec",
+		"--dangerously-bypass-approvals-and-sandbox",
+		"--dangerously-skip-permissions",
+		"--force",
+		"--trust",
+		"--json", "-",
 	})
 	for _, a := range cleaned {
-		if a == "--dangerously-bypass-approvals-and-sandbox" || a == "--force" {
+		switch a {
+		case "--dangerously-bypass-approvals-and-sandbox",
+			"--dangerously-skip-permissions",
+			"--force",
+			"--trust":
 			t.Fatalf("unsafe flag %q was not stripped: %v", a, cleaned)
 		}
 	}
@@ -566,6 +575,11 @@ func TestSanitizeReadOnlyCmdArgsAndExtractStreamText(t *testing.T) {
 		wantFrame bool
 	}{
 		{"plain text", "Hello operator\n", "", false},
+		{"json array open", "[\n", "", true},
+		{"json array close", "]\n", "", true},
+		{"multiline json open", "{\n", "", true},
+		{"multiline json field", `  "type": "assistant",` + "\n", "", true},
+		{"multiline json close", "},\n", "", true},
 		{"codex metadata frame", `{"type":"thread.started","thread_id":"t1"}` + "\n", "", true},
 		{"codex agent message", `{"type":"item.completed","item":{"type":"agent_message","text":"All good"}}` + "\n", "All good", true},
 		{"claude delta", `{"type":"content_block_delta","delta":{"type":"text_delta","text":"chunk"}}` + "\n", "chunk", true},

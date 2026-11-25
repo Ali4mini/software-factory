@@ -594,8 +594,11 @@ func sanitizeReadOnlyCmdArgs(args []string) []string {
 	}
 	out := make([]string, 0, len(args))
 	for _, a := range args {
-		trimmed := strings.TrimSpace(a)
-		if trimmed == "--dangerously-bypass-approvals-and-sandbox" || trimmed == "--force" {
+		switch strings.TrimSpace(a) {
+		case "--dangerously-bypass-approvals-and-sandbox",
+			"--dangerously-skip-permissions",
+			"--force",
+			"--trust":
 			continue
 		}
 		out = append(out, a)
@@ -604,17 +607,28 @@ func sanitizeReadOnlyCmdArgs(args []string) []string {
 }
 
 // extractStreamText inspects a single stdout line from a harness CLI. If the
-// line is a JSON/NDJSON protocol frame, it returns (extractedText, true) where
-// extractedText may be empty for non-content metadata frames. Plain text lines
-// return ("", false) so the caller can emit the raw line as-is.
+// line is a JSON/NDJSON protocol frame or structural multi-line JSON line, it
+// returns (extractedText, true) where extractedText may be empty for
+// non-content metadata frames. Plain text lines return ("", false) so the
+// caller can emit the raw line as-is.
 func extractStreamText(line string) (string, bool) {
 	trimmed := strings.TrimSpace(line)
-	if trimmed == "" || trimmed[0] != '{' {
+	if trimmed == "" {
+		return "", false
+	}
+	if trimmed[0] == '[' || trimmed == "]" || trimmed == "]," || trimmed == "}" || trimmed == "}," {
+		return "", true
+	}
+	if trimmed[0] == '"' && strings.Contains(trimmed, `":`) {
+		return "", true
+	}
+	if trimmed[0] != '{' {
 		return "", false
 	}
 	var obj map[string]any
 	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
-		return "", false
+		// Opening brace of a multi-line JSON object or partial JSON frame.
+		return "", true
 	}
 
 	// 1. Streaming delta objects: {"delta": "..."} or {"delta": {"text": "..."}}
