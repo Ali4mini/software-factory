@@ -56,6 +56,7 @@ func (s *Server) registerChatRoutes() {
 	s.mux.Handle("GET /api/v1/chat/sessions", guard(s.handleListChatSessions))
 	s.mux.Handle("POST /api/v1/chat/sessions", guard(s.handleCreateChatSession))
 	s.mux.Handle("GET /api/v1/chat/sessions/{id}", guard(s.handleGetChatSession))
+	s.mux.Handle("GET /api/v1/chat/sessions/{id}/messages", guard(s.handleGetChatSession))
 	s.mux.Handle("DELETE /api/v1/chat/sessions/{id}", guard(s.handleDeleteChatSession))
 	s.mux.Handle("POST /api/v1/chat/sessions/{id}/messages", guard(s.handlePostChatMessage))
 }

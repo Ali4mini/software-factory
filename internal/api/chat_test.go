@@ -153,6 +153,7 @@ func TestChatEndpoints_AuthAndRoleEnforcement(t *testing.T) {
 		{"GET", "/api/v1/chat/sessions"},
 		{"POST", "/api/v1/chat/sessions"},
 		{"GET", "/api/v1/chat/sessions/chat-1"},
+		{"GET", "/api/v1/chat/sessions/chat-1/messages"},
 		{"DELETE", "/api/v1/chat/sessions/chat-1"},
 		{"POST", "/api/v1/chat/sessions/chat-1/messages"},
 	}
@@ -233,10 +234,10 @@ func TestChatSessions_CRUDAndOwnership(t *testing.T) {
 		t.Errorf("bob DELETE alice session status = %d, want 403", rec.Code)
 	}
 
-	// Owner GET detail.
-	rec = doChatReq(t, h, "GET", "/api/v1/chat/sessions/"+s1.ID, "op-a-tok", nil)
+	// Owner GET detail via /messages.
+	rec = doChatReq(t, h, "GET", "/api/v1/chat/sessions/"+s1.ID+"/messages", "op-a-tok", nil)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("alice GET session status = %d", rec.Code)
+		t.Fatalf("alice GET session messages status = %d", rec.Code)
 	}
 	var detail ChatSessionDetailResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
@@ -251,8 +252,8 @@ func TestChatSessions_CRUDAndOwnership(t *testing.T) {
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("alice DELETE session status = %d, want 204", rec.Code)
 	}
-	if rec := doChatReq(t, h, "GET", "/api/v1/chat/sessions/"+s1.ID, "op-a-tok", nil); rec.Code != http.StatusNotFound {
-		t.Fatalf("GET deleted session status = %d, want 404", rec.Code)
+	if rec := doChatReq(t, h, "GET", "/api/v1/chat/sessions/"+s1.ID+"/messages", "op-a-tok", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("GET deleted session messages status = %d, want 404", rec.Code)
 	}
 }
 
@@ -348,10 +349,10 @@ func TestChatMessages_SSEStreamingAndPersistence(t *testing.T) {
 		t.Fatalf("unexpected citations: %+v", assistantMsg.Citations)
 	}
 
-	// Verify persisted messages via GET /api/v1/chat/sessions/{id}.
-	rec := doChatReq(t, srv.Handler(), "GET", "/api/v1/chat/sessions/"+sess.ID, "op-a-tok", nil)
+	// Verify persisted messages via GET /api/v1/chat/sessions/{id}/messages.
+	rec := doChatReq(t, srv.Handler(), "GET", "/api/v1/chat/sessions/"+sess.ID+"/messages", "op-a-tok", nil)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET session detail status = %d", rec.Code)
+		t.Fatalf("GET session messages status = %d", rec.Code)
 	}
 	var detail ChatSessionDetailResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
