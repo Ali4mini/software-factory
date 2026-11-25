@@ -348,6 +348,16 @@ func NewServer(deps ServerDeps) *Server {
 	if authCfg.GitHubOAuth == nil {
 		authCfg.GitHubOAuth = loadGitHubOAuthFromEnv()
 	}
+	if len(authCfg.SessionSecret) == 0 {
+		if envSecret := strings.TrimSpace(os.Getenv("FACTORY_SESSION_SECRET")); envSecret != "" {
+			authCfg.SessionSecret = []byte(envSecret)
+		} else if envSecret := strings.TrimSpace(os.Getenv("FACTORY_GITHUB_OAUTH_SESSION_SECRET")); envSecret != "" {
+			authCfg.SessionSecret = []byte(envSecret)
+		}
+	}
+	if deps.Store != nil {
+		authCfg.EnableSession = true
+	}
 	compiledAuth := compileAuthConfig(authCfg)
 
 	initialConcurrency := deps.DefaultConcurrency
@@ -441,8 +451,11 @@ func (s *Server) registerPhase4Routes() {
 	if s.auth != nil && s.auth.githubOAuthEnabled() {
 		s.mux.HandleFunc("GET /api/v1/auth/github/login", s.handleGitHubLogin)
 		s.mux.HandleFunc("GET /api/v1/auth/github/callback", s.handleGitHubCallback)
+	}
+	if s.auth != nil && s.auth.sessionEnabled() {
 		s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 	}
+	s.registerWebAuthnRoutes()
 }
 
 // Handle registers an additional route on the server mux (extension hook for Phases 1–4).

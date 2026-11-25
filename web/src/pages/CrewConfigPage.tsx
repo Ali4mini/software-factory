@@ -41,6 +41,7 @@ import {
   updateConfig,
   updateKnob,
 } from "../api/client";
+import { SecurityKeysPanel } from "../components/SecurityKeysPanel";
 
 const HARNESS_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "claude-code", label: "Claude Code (claude-code)" },
@@ -2733,6 +2734,9 @@ export function CrewConfigPage({
           </div>
         </section>
       )}
+
+      {/* PASSKEYS & SECURITY KEYS */}
+      {showSettings && <SecurityKeysPanel principal={principal} />}
 
       {/* HARD EXCEPTION — STRICTLY READ-ONLY RISK POLICY */}
       {showSettings && cfg && (

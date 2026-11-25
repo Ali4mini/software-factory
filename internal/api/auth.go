@@ -88,11 +88,17 @@ type GitHubOAuthConfig struct {
 	Now             func() time.Time
 }
 
-// AuthConfig configures static per-user Bearer tokens and optional GitHub OAuth session auth.
+// AuthConfig configures static per-user Bearer tokens, optional GitHub OAuth session auth,
+// and signed session cookies (shared by GitHub OAuth and WebAuthn passkeys).
 type AuthConfig struct {
 	Operators     map[string]Operator
 	OperatorsJSON string
 	GitHubOAuth   *GitHubOAuthConfig
+	SessionSecret []byte
+	SessionTTL    time.Duration
+	CookieSecure  bool
+	Now           func() time.Time
+	EnableSession bool
 	Logger        *slog.Logger
 }
 
@@ -105,6 +111,9 @@ type compiledAuth struct {
 	tokens        []principalTokenEntry
 	oauth         *GitHubOAuthConfig
 	sessionSecret []byte
+	sessionTTL    time.Duration
+	cookieSecure  bool
+	now           func() time.Time
 	logger        *slog.Logger
 }
 
@@ -141,8 +150,17 @@ func compileAuthConfig(cfg AuthConfig) *compiledAuth {
 		}
 	}
 
-	var oauthCfg *GitHubOAuthConfig
-	var sessionSecret []byte
+	sessionTTL := cfg.SessionTTL
+	if sessionTTL <= 0 {
+		sessionTTL = defaultSessionTTL
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	cookieSecure := cfg.CookieSecure
+
+	var oauthCandidate *GitHubOAuthConfig
 	if cfg.GitHubOAuth != nil &&
 		strings.TrimSpace(cfg.GitHubOAuth.ClientID) != "" &&
 		strings.TrimSpace(cfg.GitHubOAuth.ClientSecret) != "" {
@@ -162,37 +180,96 @@ func compileAuthConfig(cfg AuthConfig) *compiledAuth {
 			cp.HTTPClient = &http.Client{Timeout: oauthHTTPTimeout}
 		}
 		if cp.SessionTTL <= 0 {
-			cp.SessionTTL = defaultSessionTTL
+			cp.SessionTTL = sessionTTL
 		}
 		if cp.Now == nil {
-			cp.Now = func() time.Time { return time.Now().UTC() }
+			cp.Now = nowFn
 		}
-		if len(cp.SessionSecret) > 0 {
-			sessionSecret = append([]byte(nil), cp.SessionSecret...)
-			cp.SessionSecret = sessionSecret
-			oauthCfg = &cp
+		sessionTTL = cp.SessionTTL
+		nowFn = cp.Now
+		if cp.CookieSecure || strings.HasPrefix(strings.ToLower(cp.BaseURL), "https://") {
+			cookieSecure = true
+		}
+		oauthCandidate = &cp
+	}
+
+	var sessionSecret []byte
+	switch {
+	case oauthCandidate != nil && len(oauthCandidate.SessionSecret) > 0:
+		sessionSecret = append([]byte(nil), oauthCandidate.SessionSecret...)
+	case len(cfg.SessionSecret) > 0:
+		sessionSecret = append([]byte(nil), cfg.SessionSecret...)
+	case cfg.EnableSession || oauthCandidate != nil:
+		generated := make([]byte, 32)
+		if _, err := rand.Read(generated); err != nil {
+			logger.Error("failed to generate random session secret; disabling session cookies", "error", err)
 		} else {
-			generated := make([]byte, 32)
-			if _, err := rand.Read(generated); err != nil {
-				logger.Error("failed to generate random GitHub OAuth session secret; disabling GitHub OAuth", "error", err)
-			} else {
-				sessionSecret = generated
-				cp.SessionSecret = sessionSecret
-				oauthCfg = &cp
-			}
+			sessionSecret = generated
 		}
+	}
+
+	var oauthCfg *GitHubOAuthConfig
+	if oauthCandidate != nil && len(sessionSecret) > 0 {
+		oauthCandidate.SessionSecret = sessionSecret
+		oauthCfg = oauthCandidate
 	}
 
 	return &compiledAuth{
 		tokens:        entries,
 		oauth:         oauthCfg,
 		sessionSecret: sessionSecret,
+		sessionTTL:    sessionTTL,
+		cookieSecure:  cookieSecure,
+		now:           nowFn,
 		logger:        logger,
 	}
 }
 
 func (a *compiledAuth) githubOAuthEnabled() bool {
 	return a != nil && a.oauth != nil
+}
+
+func (a *compiledAuth) authConfigured() bool {
+	return a != nil && (len(a.tokens) > 0 || a.githubOAuthEnabled())
+}
+
+func (a *compiledAuth) sessionEnabled() bool {
+	return a != nil && len(a.sessionSecret) > 0
+}
+
+func (a *compiledAuth) isActiveOperator(actorID string) bool {
+	if a == nil {
+		return false
+	}
+	clean := strings.TrimSpace(actorID)
+	if clean == "" {
+		return false
+	}
+	for _, entry := range a.tokens {
+		if entry.principal.Role == RoleOperator && strings.EqualFold(strings.TrimSpace(entry.principal.ActorID), clean) {
+			return true
+		}
+	}
+	if a.oauth != nil {
+		if _, ok := matchAllowedUser(clean, a.oauth.AllowedUsers); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *compiledAuth) nowTime() time.Time {
+	if a != nil && a.now != nil {
+		return a.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (a *compiledAuth) effectiveSessionTTL() time.Duration {
+	if a != nil && a.sessionTTL > 0 {
+		return a.sessionTTL
+	}
+	return defaultSessionTTL
 }
 
 func (a *compiledAuth) authenticateBearer(candidate string) (Principal, bool) {
@@ -228,9 +305,9 @@ func (a *compiledAuth) authenticateRequest(r *http.Request) (Principal, bool) {
 		}
 		return a.authenticateBearer(token)
 	}
-	if a.oauth != nil && len(a.sessionSecret) > 0 {
+	if len(a.sessionSecret) > 0 {
 		if cookie, err := r.Cookie(sessionCookieName); err == nil && strings.TrimSpace(cookie.Value) != "" {
-			if payload, ok := verifySessionToken(cookie.Value, a.sessionSecret, a.oauth.Now()); ok {
+			if payload, ok := verifySessionToken(cookie.Value, a.sessionSecret, a.nowTime()); ok {
 				return principalFromValues(payload.ActorID, payload.Role, true), true
 			}
 		}
@@ -239,7 +316,7 @@ func (a *compiledAuth) authenticateRequest(r *http.Request) (Principal, bool) {
 }
 
 // AuthMiddleware authenticates requests using either a static Bearer token or a signed
-// GitHub OAuth session cookie, attaching both Principal and Operator to the request context.
+// session cookie (GitHub OAuth or WebAuthn), attaching both Principal and Operator to the request context.
 func AuthMiddleware(auth AuthConfig) func(http.Handler) http.Handler {
 	compiled := compileAuthConfig(auth)
 	return compiled.middleware()
@@ -524,39 +601,69 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := oauth.Now().UTC()
-	exp := now.Add(oauth.SessionTTL)
-	signedToken, err := signSessionToken(sessionPayload{
-		ActorID: matchedActor,
-		Role:    RoleOperator,
-		Exp:     exp.Unix(),
-	}, s.auth.sessionSecret)
-	if err != nil {
+	if err := s.issueSessionCookie(w, r, matchedActor, RoleOperator); err != nil {
 		s.logger.Error("failed to sign session cookie", "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to create session")
 		return
 	}
+	http.Redirect(w, r, "/", http.StatusFound)
+}
 
+// WebAuthnEnabled reports whether WebAuthn passkey authentication is enabled
+// (requires an initialized store and at least one configured authentication provider).
+func (s *Server) WebAuthnEnabled() bool {
+	return s != nil && s.store != nil && s.auth != nil && s.auth.authConfigured()
+}
+
+func (s *Server) issueSessionCookie(w http.ResponseWriter, r *http.Request, actorID, role string) error {
+	if s.auth == nil || len(s.auth.sessionSecret) == 0 {
+		return errors.New("session secret not configured")
+	}
+	now := s.auth.nowTime()
+	ttl := s.auth.effectiveSessionTTL()
+	exp := now.Add(ttl)
+	signedToken, err := signSessionToken(sessionPayload{
+		ActorID: actorID,
+		Role:    role,
+		Exp:     exp.Unix(),
+	}, s.auth.sessionSecret)
+	if err != nil {
+		return err
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    signedToken,
 		Path:     "/",
 		Expires:  exp,
-		MaxAge:   int(oauth.SessionTTL.Seconds()),
+		MaxAge:   int(ttl.Seconds()),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   isCookieSecure(oauth, r),
+		Secure:   s.isSessionCookieSecure(r),
 	})
-	http.Redirect(w, r, "/", http.StatusFound)
+	return nil
+}
+
+func (s *Server) isSessionCookieSecure(r *http.Request) bool {
+	if s.auth != nil {
+		if s.auth.cookieSecure {
+			return true
+		}
+		if s.auth.oauth != nil && isCookieSecure(s.auth.oauth, r) {
+			return true
+		}
+	}
+	if r != nil {
+		if r.TLS != nil {
+			return true
+		}
+		if strings.EqualFold(firstCommaValue(r.Header.Get("X-Forwarded-Proto")), "https") {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	secure := false
-	if s.auth != nil && s.auth.oauth != nil {
-		secure = isCookieSecure(s.auth.oauth, r)
-	} else {
-		secure = r.TLS != nil
-	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    "",
@@ -565,7 +672,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   -1,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   secure,
+		Secure:   s.isSessionCookieSecure(r),
 	})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
