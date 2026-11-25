@@ -648,6 +648,7 @@ export function App() {
         challenge_id: beginRes.challenge_id,
         credential: serialized,
       });
+      setOperatorToken(null);
       setPrincipal(finishRes.principal);
       setAuthRequired(false);
       setAuthModalOpen(false);

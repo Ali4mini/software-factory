@@ -66,6 +66,9 @@ export function SecurityKeysPanel({ principal }: SecurityKeysPanelProps) {
     principal.role === "admin";
   const webauthnSupported = isWebAuthnSupported();
 
+  const actorId = principal?.actor_id;
+  const actorRole = principal?.role;
+
   const loadPanel = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -103,7 +106,7 @@ export function SecurityKeysPanel({ principal }: SecurityKeysPanelProps) {
     } finally {
       setLoading(false);
     }
-  }, [isOperator]);
+  }, [isOperator, actorId, actorRole]);
 
   useEffect(() => {
     void loadPanel();

@@ -69,12 +69,13 @@ export function prepareCreationOptions(
   rawOptions: Record<string, unknown>
 ): CredentialCreationOptions {
   const pk = unwrapPublicKey(rawOptions);
+  const { excludeCredentials: rawExclude, ...restPk } = pk;
   const user = (pk.user ?? {}) as Record<string, unknown>;
-  const excludeCredentials = convertDescriptorList(pk.excludeCredentials);
+  const excludeCredentials = convertDescriptorList(rawExclude);
 
   return {
     publicKey: {
-      ...(pk as unknown as PublicKeyCredentialCreationOptions),
+      ...(restPk as unknown as PublicKeyCredentialCreationOptions),
       challenge: toBufferSource(pk.challenge),
       user: {
         ...(user as unknown as PublicKeyCredentialUserEntity),
@@ -89,11 +90,12 @@ export function prepareRequestOptions(
   rawOptions: Record<string, unknown>
 ): CredentialRequestOptions {
   const pk = unwrapPublicKey(rawOptions);
-  const allowCredentials = convertDescriptorList(pk.allowCredentials);
+  const { allowCredentials: rawAllow, ...restPk } = pk;
+  const allowCredentials = convertDescriptorList(rawAllow);
 
   return {
     publicKey: {
-      ...(pk as unknown as PublicKeyCredentialRequestOptions),
+      ...(restPk as unknown as PublicKeyCredentialRequestOptions),
       challenge: toBufferSource(pk.challenge),
       ...(allowCredentials ? { allowCredentials } : {}),
     },

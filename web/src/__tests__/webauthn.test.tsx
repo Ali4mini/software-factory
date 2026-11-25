@@ -2,7 +2,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import App from "../App";
 import { SecurityKeysPanel } from "../components/SecurityKeysPanel";
-import { Principal, setOperatorToken } from "../api/client";
+import { OPERATOR_TOKEN_STORAGE_KEY, Principal, getOperatorToken, setOperatorToken } from "../api/client";
 import {
   base64urlToUint8Array,
   formatWebAuthnError,
@@ -101,6 +101,26 @@ describe("WebAuthn utilities & UI", () => {
     });
     expect(request.publicKey?.challenge).toBeInstanceOf(Uint8Array);
     expect(request.publicKey?.allowCredentials?.[0].id).toBeInstanceOf(Uint8Array);
+
+    const creationWithNullExclude = prepareCreationOptions({
+      publicKey: {
+        challenge: encoded,
+        rp: { id: "localhost", name: "Software Factory" },
+        user: { id: "YWxpcmV6YQ", name: "alireza", displayName: "alireza" },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        excludeCredentials: null,
+      },
+    });
+    expect("excludeCredentials" in (creationWithNullExclude.publicKey ?? {})).toBe(false);
+
+    const requestWithNullAllow = prepareRequestOptions({
+      publicKey: {
+        challenge: encoded,
+        rpId: "localhost",
+        allowCredentials: null,
+      },
+    });
+    expect("allowCredentials" in (requestWithNullAllow.publicKey ?? {})).toBe(false);
 
     const rawId = new Uint8Array([1, 2, 3]).buffer;
     const clientDataJSON = new Uint8Array([4, 5]).buffer;
@@ -385,5 +405,120 @@ describe("WebAuthn utilities & UI", () => {
 
     expect(await screen.findByTestId("operator-identity")).toHaveTextContent("alireza");
     expect(getMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears stale localStorage bearer token on passkey sign-in before refreshing snapshot", async () => {
+    window.localStorage.setItem(OPERATOR_TOKEN_STORAGE_KEY, "stale-expired-token");
+    setOperatorToken("stale-expired-token");
+
+    const getMock = vi.fn().mockResolvedValue({
+      id: "Y3JlZC0x",
+      rawId: new Uint8Array([1, 2, 3]).buffer,
+      type: "public-key",
+      getClientExtensionResults: () => ({}),
+      response: {
+        clientDataJSON: new Uint8Array([4, 5]).buffer,
+        authenticatorData: new Uint8Array([6, 7]).buffer,
+        signature: new Uint8Array([8, 9]).buffer,
+      },
+    });
+    installWebAuthnMocks({ get: getMock });
+
+    let sessionIssued = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const authHeader = headers["Authorization"] ?? headers["authorization"];
+
+      if (url === "/api/v1/auth/webauthn/status") {
+        return Promise.resolve(jsonResponse({ enabled: true, has_credentials: true }));
+      }
+      if (url === "/api/v1/auth/webauthn/login/begin" && method === "POST") {
+        return Promise.resolve(
+          jsonResponse({
+            challenge_id: "login-ch-stale",
+            options: {
+              publicKey: {
+                challenge: "AQID",
+                rpId: "localhost",
+              },
+            },
+          })
+        );
+      }
+      if (url === "/api/v1/auth/webauthn/login/finish" && method === "POST") {
+        sessionIssued = true;
+        return Promise.resolve(jsonResponse({ principal: OPERATOR_PRINCIPAL }));
+      }
+      if (authHeader === "Bearer stale-expired-token") {
+        return Promise.resolve(jsonResponse({ error: "invalid bearer token" }, 401));
+      }
+      if (!sessionIssued) {
+        return Promise.resolve(jsonResponse({ error: "unauthorized" }, 401));
+      }
+
+      if (url === "/api/v1/me") {
+        return Promise.resolve(jsonResponse(OPERATOR_PRINCIPAL));
+      }
+      if (url === "/api/v1/capacity") {
+        return Promise.resolve(
+          jsonResponse({
+            project: "demo",
+            tenant_caps: { cpu_limit: "2.0", memory_limit: "4g", io_weight: 100 },
+            active_runs: 0,
+            active_run_ids: [],
+            queue_paused: false,
+            preemption: {
+              admitting: true,
+              preempted: false,
+              load_avg_ratio: 0.1,
+              free_mem_mb: 4096,
+              healthy_streak: 3,
+              checked_at: "2026-11-25T10:00:00Z",
+            },
+          })
+        );
+      }
+      if (url.startsWith("/api/v1/runs")) {
+        return Promise.resolve(jsonResponse({ runs: [] }));
+      }
+      if (url === "/api/v1/config") {
+        return Promise.resolve(jsonResponse({ read_only: true, config: null, lock: null }));
+      }
+      if (url === "/api/v1/health") {
+        return Promise.resolve(
+          jsonResponse({ ok: true, status: "ok", sqlite: { ok: true }, plugins: {} })
+        );
+      }
+      if (url === "/api/v1/sandbox/status") {
+        return Promise.resolve(
+          jsonResponse({ configured: false, ready: true, can_build: false })
+        );
+      }
+      if (url.startsWith("/api/v1/widgets")) {
+        return Promise.resolve(jsonResponse({ widgets: [] }));
+      }
+      if (url.startsWith("/api/v1/events/stream")) {
+        return Promise.resolve(
+          new Response(makeSSEStream(), {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          })
+        );
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+
+    render(<App />);
+
+    const passkeyBtn = await screen.findByRole("button", {
+      name: /Sign in with Passkey \/ Security Key/i,
+    });
+    fireEvent.click(passkeyBtn);
+
+    expect(await screen.findByTestId("operator-identity")).toHaveTextContent("alireza");
+    expect(getOperatorToken()).toBeNull();
+    expect(window.localStorage.getItem(OPERATOR_TOKEN_STORAGE_KEY)).toBeNull();
   });
 });
