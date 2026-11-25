@@ -82,10 +82,11 @@ type ProjectConfig struct {
 }
 
 // SandboxConfig defines resource caps and execution backend settings for run steps.
-// Backend defaults to "docker" (isolated sibling devcontainers). Setting backend: "host"
-// executes commands directly on the host inside the run's isolated git worktree, which
-// trades container filesystem/process/cgroup isolation for lower overhead on trusted repos.
+// Mode defaults to "container" (isolated sibling devcontainers; legacy Backend: "docker").
+// Setting mode: "host" (or backend: "host") executes commands directly on the host
+// inside the run's isolated git worktree without creating any container.
 type SandboxConfig struct {
+	Mode            string        `yaml:"mode,omitempty" json:"mode,omitempty"`
 	Backend         string        `yaml:"backend,omitempty" json:"backend,omitempty"`
 	DevcontainerDir string        `yaml:"devcontainer_dir" json:"devcontainer_dir"`
 	Image           string        `yaml:"image,omitempty" json:"image,omitempty"`
@@ -97,6 +98,21 @@ type SandboxConfig struct {
 	WorkDir         string        `yaml:"work_dir" json:"work_dir"`
 	StepTimeout     time.Duration `yaml:"step_timeout" json:"step_timeout"`
 	OAuthMountPath  string        `yaml:"oauth_mount_path,omitempty" json:"oauth_mount_path,omitempty"`
+}
+
+// EffectiveMode returns the resolved sandbox execution mode: "host" or "container".
+// SandboxConfig.Mode takes precedence over legacy SandboxConfig.Backend.
+func (s SandboxConfig) EffectiveMode() string {
+	switch strings.ToLower(strings.TrimSpace(s.Mode)) {
+	case "host":
+		return "host"
+	case "container", "docker":
+		return "container"
+	}
+	if strings.EqualFold(strings.TrimSpace(s.Backend), "host") {
+		return "host"
+	}
+	return "container"
 }
 
 // VerifyCustomCheck defines an optional custom deterministic verification command.
@@ -449,6 +465,11 @@ func (c *Config) Validate() error {
 		return err
 	}
 
+	switch strings.ToLower(strings.TrimSpace(c.Sandbox.Mode)) {
+	case "", "container", "host":
+	default:
+		return fmt.Errorf("sandbox.mode must be one of container|host, got %q", c.Sandbox.Mode)
+	}
 	switch strings.ToLower(strings.TrimSpace(c.Sandbox.Backend)) {
 	case "", "docker", "host":
 	default:

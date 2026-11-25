@@ -103,9 +103,10 @@ type Run struct {
 	CurrentStep      string     `json:"current_step"`
 	CurrentTier      int        `json:"current_tier"`
 	AttemptCount     int        `json:"attempt_count"`
-	RiskLevel        string     `json:"risk_level"`
-	RiskReasons      []string   `json:"risk_reasons"`
+	RiskLevel           string     `json:"risk_level"`
+	RiskReasons         []string   `json:"risk_reasons"`
 	ParentRunID         string     `json:"parent_run_id,omitempty"`
+	SandboxMode         string     `json:"sandbox_mode,omitempty"`
 	TokensIn            int        `json:"tokens_in,omitempty"`
 	TokensOut           int        `json:"tokens_out,omitempty"`
 	CacheReadTokens     int        `json:"cache_read_tokens,omitempty"`
@@ -321,9 +322,9 @@ func (s *Store) CreateRun(ctx context.Context, run Run) error {
 		INSERT INTO runs (
 			id, issue_number, issue_title, issue_url, branch,
 			pr_number, pr_url, status, current_step, current_tier,
-			attempt_count, risk_level, risk_reasons_json, parent_run_id,
+			attempt_count, risk_level, risk_reasons_json, parent_run_id, sandbox_mode,
 			created_at, updated_at, finished_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		run.ID,
 		run.IssueNumber,
 		run.IssueTitle,
@@ -338,6 +339,7 @@ func (s *Store) CreateRun(ctx context.Context, run Run) error {
 		run.RiskLevel,
 		reasonsJSON,
 		nullString(run.ParentRunID),
+		run.SandboxMode,
 		formatTime(run.CreatedAt),
 		formatTime(run.UpdatedAt),
 		formatNullTime(run.FinishedAt),
@@ -354,7 +356,7 @@ func (s *Store) CreateRun(ctx context.Context, run Run) error {
 const runSelectWithTotalsQuery = `
 	SELECT runs.id, runs.issue_number, runs.issue_title, runs.issue_url, runs.branch,
 		runs.pr_number, runs.pr_url, runs.status, runs.current_step, runs.current_tier,
-		runs.attempt_count, runs.risk_level, runs.risk_reasons_json, runs.parent_run_id,
+		runs.attempt_count, runs.risk_level, runs.risk_reasons_json, runs.parent_run_id, runs.sandbox_mode,
 		COALESCE(step_totals.tokens_in, 0), COALESCE(step_totals.tokens_out, 0),
 		COALESCE(step_totals.cache_read_tokens, 0), COALESCE(step_totals.cache_creation_tokens, 0),
 		COALESCE(step_totals.cache_hits, 0), COALESCE(step_totals.estimated_cost_usd, 0.0),
@@ -470,6 +472,7 @@ func (s *Store) UpdateRun(ctx context.Context, run Run) error {
 			risk_level = ?,
 			risk_reasons_json = ?,
 			parent_run_id = ?,
+			sandbox_mode = ?,
 			updated_at = ?,
 			finished_at = ?
 		WHERE id = ?`,
@@ -485,6 +488,7 @@ func (s *Store) UpdateRun(ctx context.Context, run Run) error {
 		run.RiskLevel,
 		reasonsJSON,
 		nullString(run.ParentRunID),
+		run.SandboxMode,
 		formatTime(time.Now()),
 		formatNullTime(run.FinishedAt),
 		run.ID,
@@ -1131,6 +1135,7 @@ func scanRun(row rowScanner) (Run, error) {
 		&r.RiskLevel,
 		&reasonsJSON,
 		&parentRunID,
+		&r.SandboxMode,
 		&r.TokensIn,
 		&r.TokensOut,
 		&r.CacheReadTokens,

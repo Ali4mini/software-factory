@@ -511,12 +511,14 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 	}
 	run.AttemptCount++
 	run.Status = "running"
+	run.SandboxMode = cfg.Sandbox.EffectiveMode()
 	if err := e.persistRun(ctx, run, activeStep, cleanup, fmt.Sprintf("mark run %s running", run.ID)); err != nil {
 		return err
 	}
 	e.appendEvent(ctx, run.ID, "", "run_started", "system", "engine", map[string]any{
-		"attempt": run.AttemptCount,
-		"branch":  run.Branch,
+		"attempt":      run.AttemptCount,
+		"branch":       run.Branch,
+		"sandbox_mode": run.SandboxMode,
 	})
 
 	workspaceDir, err := e.sandbox.PrepareWorkspace(

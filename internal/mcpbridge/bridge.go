@@ -145,6 +145,18 @@ func (b *Bridge) WithHostMode(toolBinaryPath string) *Bridge {
 	return b
 }
 
+// SetHostMode dynamically toggles host-mode MCP path generation.
+func (b *Bridge) SetHostMode(enabled bool, toolBinaryPath string) {
+	b.hostMode = enabled
+	if enabled {
+		if trimmed := strings.TrimSpace(toolBinaryPath); trimmed != "" {
+			b.containerToolBinaryPath = trimmed
+		}
+	} else {
+		b.containerToolBinaryPath = "/usr/local/bin/factory-tool"
+	}
+}
+
 // RunBridgeHandle represents an active per-run Unix socket bridge and generated MCP config file.
 type RunBridgeHandle struct {
 	RunID         string

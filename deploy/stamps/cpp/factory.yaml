@@ -10,6 +10,7 @@ project:
   risky_label: "factory:needs-human"
 
 sandbox:
+  mode: "host"
   devcontainer_dir: ".devcontainer"
   image: "factory-{{.ProjectName}}-cpp-sandbox:latest"
   cpu_limit: "4.0"

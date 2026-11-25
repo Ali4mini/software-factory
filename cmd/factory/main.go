@@ -219,18 +219,16 @@ func runServe(args []string, stderr io.Writer) error {
 		}
 	}()
 
-	sandboxBackend := strings.ToLower(strings.TrimSpace(cfg.Sandbox.Backend))
-	if sandboxBackend == "" {
-		sandboxBackend = "docker"
-	}
-	needsDocker := sandboxBackend != "host" || (lockfile != nil && len(lockfile.Plugins) > 0)
+	sandboxMode := cfg.Sandbox.EffectiveMode()
+	needsDocker := sandboxMode != "host" || (lockfile != nil && len(lockfile.Plugins) > 0)
 
 	var dockerCli sandbox.DockerAPI
-	if needsDocker {
-		dockerCli, err = sandbox.NewDockerClient()
-		if err != nil {
-			return fmt.Errorf("initialize docker client: %w", err)
+	dockerCli, dockerErr := sandbox.NewDockerClient()
+	if dockerErr != nil {
+		if needsDocker {
+			return fmt.Errorf("initialize docker client: %w", dockerErr)
 		}
+		dockerCli = nil
 	}
 
 	host := pluginhost.NewHost().WithLogger(logger)
@@ -297,26 +295,22 @@ func runServe(args []string, stderr io.Writer) error {
 		}
 	}()
 
-	type factorySandbox interface {
-		statemachine.SandboxRunner
-		retro.SandboxBackend
-		queue.OrphanSweeper
-		SetConfig(config.SandboxConfig)
-	}
-	var sbRunner factorySandbox
-	if sandboxBackend == "host" {
-		logger.Warn("using host-worktree sandbox backend (no container filesystem/process/cgroup isolation; use only for trusted repos)",
-			"project", cfg.Project.Name,
-			"workspaces_dir", workspacesDir,
-		)
-		sbRunner = sandbox.NewHostRunner(cfg.Sandbox, workspacesDir).
-			WithProject(cfg.Project.Name)
-	} else {
-		sbRunner = sandbox.NewRunner(dockerCli, cfg.Sandbox, workspacesDir).
+	hostRunner := sandbox.NewHostRunner(cfg.Sandbox, workspacesDir).
+		WithProject(cfg.Project.Name)
+	var containerRunner *sandbox.Runner
+	if dockerCli != nil {
+		containerRunner = sandbox.NewRunner(dockerCli, cfg.Sandbox, workspacesDir).
 			WithProject(cfg.Project.Name).
 			WithStateDirs(*stateDir, os.Getenv("FACTORY_HOST_STATE_DIR")).
 			WithGitSigning(cfg.Git.Signing)
 	}
+	if sandboxMode == "host" {
+		logger.Warn("using host-worktree sandbox mode (no container isolation)",
+			"project", cfg.Project.Name,
+			"workspaces_dir", workspacesDir,
+		)
+	}
+	sbRunner := sandbox.NewSwitchableRunner(cfg.Sandbox, hostRunner, containerRunner)
 
 	initialConcurrency, err := resolveInitialConcurrency(cfg, *concurrency, concurrencyExplicit)
 	if err != nil {
@@ -355,7 +349,7 @@ func runServe(args []string, stderr io.Writer) error {
 		}
 	})
 	toolBinaryPath := resolveToolBinaryPath(*pluginsDir, os.Getenv("FACTORY_TOOL_BINARY"))
-	if sandboxBackend == "host" {
+	if sandboxMode == "host" {
 		bridge.WithHostMode(toolBinaryPath)
 	}
 
@@ -531,6 +525,7 @@ func runServe(args []string, stderr io.Writer) error {
 		OnConfigUpdated: func(updated *config.Config) {
 			engine.SetConfig(updated)
 			sbRunner.SetConfig(updated.Sandbox)
+			bridge.SetHostMode(updated.Sandbox.EffectiveMode() == "host", toolBinaryPath)
 			preemptMonitor.SetConfig(updated.Preemption)
 			retroExec.SetConfig(updated)
 			poller.SetConfig(updated)

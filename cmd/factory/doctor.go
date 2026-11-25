@@ -90,9 +90,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 		if resolvedSandboxImage == "" {
 			resolvedSandboxImage = resolveConfigSandboxImage(cfgFile, cfg)
 		}
-		if b := strings.ToLower(strings.TrimSpace(cfg.Sandbox.Backend)); b != "" {
-			sandboxBackend = b
-		}
+		sandboxBackend = cfg.Sandbox.EffectiveMode()
 		if configUsesHarness(cfg, "antigravity") {
 			antigravityRequired = true
 		}

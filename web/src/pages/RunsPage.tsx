@@ -879,6 +879,14 @@ export function RunsPage({
                       <span className="font-mono text-[10px] tabular-nums text-[#52525B]">
                         T{run.current_tier} · #{run.attempt_count}
                       </span>
+                      {run.sandbox_mode && (
+                        <span
+                          className="rounded border border-[#26262A] bg-[#131316] px-1.5 py-0.5 font-mono text-[10px] text-[#A1A1AA]"
+                          title={`Executed in ${run.sandbox_mode} mode`}
+                        >
+                          {run.sandbox_mode}
+                        </span>
+                      )}
                     </div>
                     {run.risk_reasons && run.risk_reasons.length > 0 && (
                       <div className="flex flex-wrap gap-1 pt-0.5">

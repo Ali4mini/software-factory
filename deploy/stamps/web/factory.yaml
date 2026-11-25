@@ -17,9 +17,9 @@ concurrency:
   max_slots: 32
 
 sandbox:
-  # backend: "docker" (default, isolated sibling devcontainers) or "host" (runs directly in
-  # the isolated git worktree on the host — lower overhead for trusted repos, no container isolation).
-  backend: "docker"
+  # mode: "host" (default, runs directly in the isolated git worktree on the host — no container)
+  # or "container" (isolated sibling devcontainers).
+  mode: "host"
   devcontainer_dir: ".devcontainer"
   image: "{{.SandboxImage}}"
 {{- if .Toolchains }}

@@ -41,6 +41,7 @@ export interface HealthResponse {
   ok: boolean;
   status: string;
   version?: string;
+  sandbox_mode?: string;
   sqlite: SQLiteHealth;
   plugins: Record<string, PluginHealthStatus>;
   sandbox_image?: SandboxImageStatus;
@@ -62,6 +63,7 @@ export interface Run {
   risk_level: string;
   risk_reasons: string[];
   parent_run_id?: string;
+  sandbox_mode?: string;
   tokens_in?: number;
   tokens_out?: number;
   estimated_cost_usd?: number;
@@ -242,6 +244,7 @@ export interface ConcurrencyConfig {
 }
 
 export interface SandboxConfig {
+  mode?: string;
   backend?: string;
   devcontainer_dir: string;
   image?: string;

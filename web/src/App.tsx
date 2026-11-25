@@ -936,6 +936,27 @@ export function App() {
               <span>Queue: {queueBadge.label}</span>
             </div>
 
+            {/* Active Sandbox Mode Pill */}
+            {health?.sandbox_mode && (
+              <div
+                data-testid="sandbox-mode-badge"
+                title={
+                  health.sandbox_mode === "host"
+                    ? "Runs execute directly in the host git worktree (no container)"
+                    : "Runs execute inside isolated sandbox containers"
+                }
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] font-medium ${
+                  health.sandbox_mode === "host"
+                    ? "border-[#26262A] bg-[#18181B] text-[#EDEDED]"
+                    : "border-[#26262A] bg-[#131316] text-[#A1A1AA]"
+                }`}
+              >
+                <span>
+                  Sandbox: {health.sandbox_mode === "host" ? "Host" : "Container"}
+                </span>
+              </div>
+            )}
+
             {/* Operator Menu / Sign In */}
             {principal ? (
               <div ref={operatorMenuRef} className="relative">
@@ -1090,13 +1111,15 @@ export function App() {
         {/* Main Content Slot */}
         <main className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
           <div className="mx-auto max-w-[1440px] space-y-5">
-            <SandboxImageBanner
-              status={sandboxStatus}
-              principal={principal}
-              building={sandboxBuilding}
-              buildError={sandboxBuildError}
-              onBuildNow={() => void handleBuildSandbox()}
-            />
+            {health?.sandbox_mode !== "host" && (
+              <SandboxImageBanner
+                status={sandboxStatus}
+                principal={principal}
+                building={sandboxBuilding}
+                buildError={sandboxBuildError}
+                onBuildNow={() => void handleBuildSandbox()}
+              />
+            )}
 
             {snapshotError && (
               <div className="rounded-xl border border-[#F87171]/35 bg-[#F87171]/10 px-4 py-3 text-xs text-[#F87171]">

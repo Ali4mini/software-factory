@@ -2065,23 +2065,28 @@ export function CrewConfigPage({
                       <select
                         id="cfg-sandbox-backend"
                         disabled={!canEdit}
-                        value={draft.sandbox.backend || "docker"}
-                        onChange={(e) =>
+                        value={
+                          draft.sandbox.mode ||
+                          (draft.sandbox.backend === "host" ? "host" : "container")
+                        }
+                        onChange={(e) => {
+                          const mode = e.target.value;
                           setDraft({
                             ...draft,
                             sandbox: {
                               ...draft.sandbox,
-                              backend: e.target.value,
+                              mode,
+                              backend: mode === "host" ? "host" : "docker",
                             },
-                          })
-                        }
+                          });
+                        }}
                         className={inputClasses}
                       >
-                        <option value="docker">
-                          Docker sandbox (isolated container per step)
+                        <option value="container">
+                          container — isolated container per step
                         </option>
                         <option value="host">
-                          Host (no container sandbox — run directly on host)
+                          host — sandbox off (run directly on host worktree)
                         </option>
                       </select>
                     </div>

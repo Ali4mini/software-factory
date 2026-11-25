@@ -719,6 +719,14 @@ export function RunDetailPage({
                 )}
                 <span>Risk: {run.risk_level || "low"}</span>
               </span>
+              {run.sandbox_mode && (
+                <span
+                  data-testid="run-sandbox-mode-badge"
+                  className="inline-flex items-center gap-1 rounded-full border border-[#26262A] bg-[#18181B] px-2.5 py-0.5 font-mono text-[11px] font-medium text-[#A1A1AA]"
+                >
+                  <span>Mode: {run.sandbox_mode}</span>
+                </span>
+              )}
             </div>
 
             <h2 className="text-lg font-semibold tracking-tight text-[#EDEDED]">

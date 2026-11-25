@@ -189,6 +189,7 @@ type HealthResponse struct {
 	OK           bool                               `json:"ok"`
 	Status       string                             `json:"status"`
 	Version      string                             `json:"version,omitempty"`
+	SandboxMode  string                             `json:"sandbox_mode,omitempty"`
 	SQLite       SQLiteHealth                       `json:"sqlite"`
 	Plugins      map[string]pluginhost.HealthStatus `json:"plugins"`
 	SandboxImage *SandboxImageStatus                `json:"sandbox_image,omitempty"`
@@ -534,10 +535,16 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	sandboxMode := "container"
+	if cfg := s.currentConfig(); cfg != nil {
+		sandboxMode = cfg.Sandbox.EffectiveMode()
+	}
+
 	writeJSON(w, httpCode, HealthResponse{
 		OK:           overallOK,
 		Status:       statusText,
 		Version:      s.version,
+		SandboxMode:  sandboxMode,
 		SQLite:       sqlHealth,
 		Plugins:      pluginHealth,
 		SandboxImage: s.currentSandboxImageStatus(ctx),

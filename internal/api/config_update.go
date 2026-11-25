@@ -64,6 +64,7 @@ func (d *flexDuration) UnmarshalJSON(data []byte) error {
 }
 
 type sandboxConfigJSON struct {
+	Mode            string       `json:"mode,omitempty"`
 	Backend         string       `json:"backend,omitempty"`
 	DevcontainerDir string       `json:"devcontainer_dir"`
 	Image           string       `json:"image,omitempty"`
@@ -75,12 +76,28 @@ type sandboxConfigJSON struct {
 	OAuthMountPath  string       `json:"oauth_mount_path,omitempty"`
 }
 
-func (sc sandboxConfigJSON) toConfig(fallbackBackend string) config.SandboxConfig {
-	backend := strings.TrimSpace(sc.Backend)
-	if backend == "" {
-		backend = fallbackBackend
+func (sc sandboxConfigJSON) toConfig(fallback config.SandboxConfig) config.SandboxConfig {
+	mode := strings.ToLower(strings.TrimSpace(sc.Mode))
+	backend := strings.ToLower(strings.TrimSpace(sc.Backend))
+	switch {
+	case mode == "host":
+		backend = "host"
+	case mode == "container":
+		backend = "docker"
+	case mode != "":
+		// Preserve invalid value so Validate() returns the expected error.
+	case backend == "host":
+		mode = "host"
+	case backend == "docker":
+		mode = "container"
+	case backend != "":
+		// Preserve invalid value so Validate() returns the expected error.
+	default:
+		mode = fallback.Mode
+		backend = fallback.Backend
 	}
 	return config.SandboxConfig{
+		Mode:            mode,
 		Backend:         backend,
 		DevcontainerDir: sc.DevcontainerDir,
 		Image:           sc.Image,
@@ -192,7 +209,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		candidate.Project = *req.Project
 	}
 	if req.Sandbox != nil {
-		candidate.Sandbox = req.Sandbox.toConfig(oldCfg.Sandbox.Backend)
+		candidate.Sandbox = req.Sandbox.toConfig(oldCfg.Sandbox)
 	}
 	if req.Verify != nil {
 		v := *req.Verify
