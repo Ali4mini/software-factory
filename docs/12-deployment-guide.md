@@ -200,7 +200,7 @@ CURSOR_API_KEY=
 cd "${DIR}"
 docker compose up -d
 
-# Verify GitHub permissions, branch protection, and container health
+# Verify branch protection and container health
 docker compose exec core factory doctor --config /etc/factory/factory.yaml
 curl -s http://127.0.0.1:8101/api/v1/health
 ```

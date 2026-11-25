@@ -167,7 +167,7 @@ type AddLabelResult struct {
 	OK bool `json:"ok"`
 }
 
-// GitHubClient interacts with the GitHub REST API v3 using a repo-scoped bot PAT.
+// GitHubClient interacts with the GitHub REST API v3.
 type GitHubClient struct {
 	BaseURL    string
 	Token      string

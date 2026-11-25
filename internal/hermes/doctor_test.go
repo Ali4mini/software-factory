@@ -40,8 +40,8 @@ func TestDoctor_FailsIfHermesTokenHasPushPermission(t *testing.T) {
 				http.Error(w, `{"message":"Bad credentials"}`, http.StatusUnauthorized)
 			}
 		case "/repos/acme/web-app/branches/main/protection":
-			if auth != "Bearer bot-tok" {
-				http.Error(w, `{"message":"Forbidden"}`, http.StatusForbidden)
+			if auth != "" {
+				http.Error(w, `{"message":"Unexpected authorization"}`, http.StatusBadRequest)
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -202,7 +202,11 @@ func TestDoctor_FailureModes(t *testing.T) {
 	})
 
 	t.Run("skips branch protection gracefully when unauthenticated (401/403)", func(t *testing.T) {
+		var gotAuth string
+		var called bool
 		ghMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			gotAuth = r.Header.Get("Authorization")
 			http.Error(w, `{"message":"Requires authentication"}`, http.StatusUnauthorized)
 		}))
 		defer ghMock.Close()
@@ -212,6 +216,12 @@ func TestDoctor_FailureModes(t *testing.T) {
 			DefaultBranch: "main",
 			GitHubAPIURL:  ghMock.URL,
 		})
+		if !called {
+			t.Fatal("expected mock GitHub server to be called")
+		}
+		if gotAuth != "" {
+			t.Fatalf("expected empty Authorization header, got %q", gotAuth)
+		}
 		if !report.OK {
 			t.Fatalf("expected report OK when branch protection returns 401 unauthenticated, got %+v", report)
 		}

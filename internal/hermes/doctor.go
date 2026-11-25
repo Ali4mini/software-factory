@@ -674,7 +674,9 @@ func doGitHubGET(ctx context.Context, client *http.Client, endpoint, token strin
 		return 0, nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("Authorization", "Bearer "+token)
+	if strings.TrimSpace(token) != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	req.Header.Set("X-GitHub-Api-Version", githubAPIVersion)
 	req.Header.Set("User-Agent", doctorUserAgent)
 
