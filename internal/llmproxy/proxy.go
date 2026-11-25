@@ -38,15 +38,40 @@ type Budget struct {
 	MaxCostUSD float64
 }
 
-// UsageStats holds accumulated token and cost accounting for a run.
+// UsageStats holds accumulated token, cache, and cost accounting for a run.
 type UsageStats struct {
-	RunID            string  `json:"run_id"`
-	TokensIn         int64   `json:"tokens_in"`
-	TokensOut        int64   `json:"tokens_out"`
-	TotalTokens      int64   `json:"total_tokens"`
-	EstimatedCostUSD float64 `json:"estimated_cost_usd"`
-	RequestCount     int64   `json:"request_count"`
+	RunID               string  `json:"run_id"`
+	TokensIn            int64   `json:"tokens_in"`
+	TokensOut           int64   `json:"tokens_out"`
+	CacheReadTokens     int64   `json:"cache_read_tokens"`
+	CacheCreationTokens int64   `json:"cache_creation_tokens"`
+	CacheHitCount       int64   `json:"cache_hit_count"`
+	TotalTokens         int64   `json:"total_tokens"`
+	EstimatedCostUSD    float64 `json:"estimated_cost_usd"`
+	RequestCount        int64   `json:"request_count"`
+	ErrorCount          int64   `json:"error_count"`
 }
+
+// RequestLog captures per-request telemetry for an LLM proxy call.
+type RequestLog struct {
+	RunID               string    `json:"run_id"`
+	Provider            string    `json:"provider"`
+	Model               string    `json:"model,omitempty"`
+	Path                string    `json:"path"`
+	StatusCode          int       `json:"status_code"`
+	TokensIn            int64     `json:"tokens_in"`
+	TokensOut           int64     `json:"tokens_out"`
+	CacheReadTokens     int64     `json:"cache_read_tokens"`
+	CacheCreationTokens int64     `json:"cache_creation_tokens"`
+	CacheHit            bool      `json:"cache_hit"`
+	EstimatedCostUSD    float64   `json:"estimated_cost_usd"`
+	DurationMS          int64     `json:"duration_ms"`
+	Error               string    `json:"error,omitempty"`
+	CreatedAt           time.Time `json:"created_at"`
+}
+
+// RequestLogger receives a RequestLog for each proxied LLM request.
+type RequestLogger func(RequestLog)
 
 type resolvedProvider struct {
 	name            string
@@ -69,20 +94,30 @@ type runToken struct {
 type requestContextKey struct{}
 
 type requestTarget struct {
-	runID    string
-	provider resolvedProvider
-	restPath string
+	runID     string
+	provider  resolvedProvider
+	restPath  string
+	startedAt time.Time
 }
 
 // Proxy is a factory-side HTTP reverse proxy that scopes per-run ephemeral tokens,
 // enforces SSRF allowlists, injects real provider API keys, enforces budgets,
 // and accounts for token/USD usage across JSON and streaming SSE responses.
 type Proxy struct {
-	mu           sync.RWMutex
-	providers    map[string]resolvedProvider
-	tokens       map[string]*runToken
-	usage        map[string]*UsageStats
-	reverseProxy *httputil.ReverseProxy
+	mu            sync.RWMutex
+	providers     map[string]resolvedProvider
+	tokens        map[string]*runToken
+	usage         map[string]*UsageStats
+	requestLogger RequestLogger
+	reverseProxy  *httputil.ReverseProxy
+}
+
+// WithRequestLogger configures a callback invoked for every proxied LLM request.
+func (p *Proxy) WithRequestLogger(fn RequestLogger) *Proxy {
+	p.mu.Lock()
+	p.requestLogger = fn
+	p.mu.Unlock()
+	return p
 }
 
 // NewProxy constructs a Proxy configured with the given allowlisted providers.
@@ -195,12 +230,47 @@ func NewProxy(providers map[string]ProviderConfig) *Proxy {
 			}
 			ct := strings.ToLower(resp.Header.Get("Content-Type"))
 			isSSE := strings.Contains(ct, "text/event-stream")
-			resp.Body = newUsageCaptureReader(resp.Body, isSSE, func(inTokens, outTokens, totalTokens int64) {
-				p.recordUsage(target.runID, target.provider, inTokens, outTokens, totalTokens)
+			resp.Body = newUsageCaptureReader(resp.Body, isSSE, func(parsed parsedUsage) {
+				cost := p.recordUsage(target.runID, target.provider, parsed, resp.StatusCode)
+				errMsg := ""
+				if resp.StatusCode >= 400 {
+					errMsg = parsed.errorMsg
+					if errMsg == "" {
+						errMsg = http.StatusText(resp.StatusCode)
+					}
+				}
+				p.emitRequestLog(RequestLog{
+					RunID:               target.runID,
+					Provider:            target.provider.name,
+					Model:               parsed.model,
+					Path:                target.restPath,
+					StatusCode:          resp.StatusCode,
+					TokensIn:            parsed.inTokens,
+					TokensOut:           parsed.outTokens,
+					CacheReadTokens:     parsed.cacheReadTokens,
+					CacheCreationTokens: parsed.cacheCreationTokens,
+					CacheHit:            parsed.cacheReadTokens > 0,
+					EstimatedCostUSD:    cost,
+					DurationMS:          time.Since(target.startedAt).Milliseconds(),
+					Error:               errMsg,
+					CreatedAt:           time.Now().UTC(),
+				})
 			})
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if target, ok := r.Context().Value(requestContextKey{}).(requestTarget); ok {
+				p.recordError(target.runID)
+				p.emitRequestLog(RequestLog{
+					RunID:      target.runID,
+					Provider:   target.provider.name,
+					Path:       target.restPath,
+					StatusCode: http.StatusBadGateway,
+					DurationMS: time.Since(target.startedAt).Milliseconds(),
+					Error:      err.Error(),
+					CreatedAt:  time.Now().UTC(),
+				})
+			}
 			writeJSONError(w, http.StatusBadGateway, "upstream request failed")
 		},
 	}
@@ -276,14 +346,24 @@ func (p *Proxy) Handler() http.Handler {
 		}
 
 		if p.isBudgetExceeded(entry.runID, entry.budget) {
+			p.recordError(entry.runID)
+			p.emitRequestLog(RequestLog{
+				RunID:      entry.runID,
+				Provider:   prov.name,
+				Path:       restPath,
+				StatusCode: http.StatusTooManyRequests,
+				Error:      "budget exceeded",
+				CreatedAt:  time.Now().UTC(),
+			})
 			writeJSONError(w, http.StatusTooManyRequests, "budget exceeded")
 			return
 		}
 
 		ctx := context.WithValue(r.Context(), requestContextKey{}, requestTarget{
-			runID:    entry.runID,
-			provider: prov,
-			restPath: restPath,
+			runID:     entry.runID,
+			provider:  prov,
+			restPath:  restPath,
+			startedAt: time.Now(),
 		})
 		p.reverseProxy.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -333,13 +413,34 @@ func (p *Proxy) isBudgetExceeded(runID string, budget Budget) bool {
 	return false
 }
 
-func (p *Proxy) recordUsage(runID string, prov resolvedProvider, inTokens, outTokens, reportedTotal int64) {
-	total := inTokens + outTokens
-	if total == 0 && reportedTotal > 0 {
-		total = reportedTotal
+func (p *Proxy) emitRequestLog(entry RequestLog) {
+	p.mu.RLock()
+	fn := p.requestLogger
+	p.mu.RUnlock()
+	if fn != nil {
+		fn(entry)
 	}
-	cost := (float64(inTokens)/1_000_000.0)*prov.inputCostPer1M +
-		(float64(outTokens)/1_000_000.0)*prov.outputCostPer1M
+}
+
+func (p *Proxy) recordError(runID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st, ok := p.usage[runID]
+	if !ok {
+		st = &UsageStats{RunID: runID}
+		p.usage[runID] = st
+	}
+	st.RequestCount++
+	st.ErrorCount++
+}
+
+func (p *Proxy) recordUsage(runID string, prov resolvedProvider, u parsedUsage, statusCode int) float64 {
+	total := u.inTokens + u.outTokens
+	if total == 0 && u.totalTokens > 0 {
+		total = u.totalTokens
+	}
+	cost := (float64(u.inTokens)/1_000_000.0)*prov.inputCostPer1M +
+		(float64(u.outTokens)/1_000_000.0)*prov.outputCostPer1M
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -348,11 +449,20 @@ func (p *Proxy) recordUsage(runID string, prov resolvedProvider, inTokens, outTo
 		st = &UsageStats{RunID: runID}
 		p.usage[runID] = st
 	}
-	st.TokensIn += inTokens
-	st.TokensOut += outTokens
+	st.TokensIn += u.inTokens
+	st.TokensOut += u.outTokens
+	st.CacheReadTokens += u.cacheReadTokens
+	st.CacheCreationTokens += u.cacheCreationTokens
+	if u.cacheReadTokens > 0 {
+		st.CacheHitCount++
+	}
 	st.TotalTokens += total
 	st.EstimatedCostUSD += cost
 	st.RequestCount++
+	if statusCode >= 400 {
+		st.ErrorCount++
+	}
+	return cost
 }
 
 func (p *Proxy) parseProviderRoute(r *http.Request) (resolvedProvider, string, bool) {
@@ -460,10 +570,20 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
+type parsedUsage struct {
+	inTokens            int64
+	outTokens           int64
+	totalTokens         int64
+	cacheReadTokens     int64
+	cacheCreationTokens int64
+	model               string
+	errorMsg            string
+}
+
 type usageCaptureReader struct {
 	inner      io.ReadCloser
 	isSSE      bool
-	onFinalize func(inTokens, outTokens, totalTokens int64)
+	onFinalize func(parsedUsage)
 
 	once sync.Once
 
@@ -474,12 +594,10 @@ type usageCaptureReader struct {
 	// SSE incremental line parsing
 	lineBuf      bytes.Buffer
 	lineOverflow bool
-	sseIn        int64
-	sseOut       int64
-	sseTotal     int64
+	sseUsage     parsedUsage
 }
 
-func newUsageCaptureReader(inner io.ReadCloser, isSSE bool, onFinalize func(inTokens, outTokens, totalTokens int64)) *usageCaptureReader {
+func newUsageCaptureReader(inner io.ReadCloser, isSSE bool, onFinalize func(parsedUsage)) *usageCaptureReader {
 	return &usageCaptureReader{
 		inner:      inner,
 		isSSE:      isSSE,
@@ -565,15 +683,27 @@ func (u *usageCaptureReader) processSSELine() {
 	if payload == "" || payload == "[DONE]" {
 		return
 	}
-	in, out, total := parseUsageJSON([]byte(payload))
-	if in > u.sseIn {
-		u.sseIn = in
+	parsed := parseUsageJSON([]byte(payload))
+	if parsed.inTokens > u.sseUsage.inTokens {
+		u.sseUsage.inTokens = parsed.inTokens
 	}
-	if out > u.sseOut {
-		u.sseOut = out
+	if parsed.outTokens > u.sseUsage.outTokens {
+		u.sseUsage.outTokens = parsed.outTokens
 	}
-	if total > u.sseTotal {
-		u.sseTotal = total
+	if parsed.totalTokens > u.sseUsage.totalTokens {
+		u.sseUsage.totalTokens = parsed.totalTokens
+	}
+	if parsed.cacheReadTokens > u.sseUsage.cacheReadTokens {
+		u.sseUsage.cacheReadTokens = parsed.cacheReadTokens
+	}
+	if parsed.cacheCreationTokens > u.sseUsage.cacheCreationTokens {
+		u.sseUsage.cacheCreationTokens = parsed.cacheCreationTokens
+	}
+	if parsed.model != "" {
+		u.sseUsage.model = parsed.model
+	}
+	if parsed.errorMsg != "" {
+		u.sseUsage.errorMsg = parsed.errorMsg
 	}
 }
 
@@ -583,51 +713,72 @@ func (u *usageCaptureReader) finalize() {
 			if u.lineBuf.Len() > 0 {
 				u.processSSELine()
 			}
-			u.onFinalize(u.sseIn, u.sseOut, u.sseTotal)
+			u.onFinalize(u.sseUsage)
 			return
 		}
 		if u.truncated {
-			u.onFinalize(0, 0, 0)
+			u.onFinalize(parsedUsage{})
 			return
 		}
 		raw := u.jsonBuf.Bytes()
-		in, out, total := parseUsageJSON(raw)
-		if in == 0 && out == 0 && total == 0 && bytes.Contains(raw, []byte("data:")) {
+		parsed := parseUsageJSON(raw)
+		if parsed.inTokens == 0 && parsed.outTokens == 0 && parsed.totalTokens == 0 && bytes.Contains(raw, []byte("data:")) {
 			// Fallback if upstream sent SSE without text/event-stream content type.
 			u.isSSE = true
 			u.feedSSE(raw)
 			if u.lineBuf.Len() > 0 {
 				u.processSSELine()
 			}
-			in, out, total = u.sseIn, u.sseOut, u.sseTotal
+			parsed = u.sseUsage
 		}
-		u.onFinalize(in, out, total)
+		u.onFinalize(parsed)
 	})
 }
 
 type usagePayload struct {
+	Model   string       `json:"model"`
 	Usage   *usageFields `json:"usage"`
 	Message *struct {
+		Model string       `json:"model"`
 		Usage *usageFields `json:"usage"`
 	} `json:"message"`
+	Error json.RawMessage `json:"error"`
+}
+
+type tokenDetails struct {
+	CachedTokens int64 `json:"cached_tokens"`
 }
 
 type usageFields struct {
-	InputTokens      int64 `json:"input_tokens"`
-	OutputTokens     int64 `json:"output_tokens"`
-	PromptTokens     int64 `json:"prompt_tokens"`
-	CompletionTokens int64 `json:"completion_tokens"`
-	TotalTokens      int64 `json:"total_tokens"`
+	InputTokens              int64         `json:"input_tokens"`
+	OutputTokens             int64         `json:"output_tokens"`
+	PromptTokens             int64         `json:"prompt_tokens"`
+	CompletionTokens         int64         `json:"completion_tokens"`
+	TotalTokens              int64         `json:"total_tokens"`
+	CacheReadInputTokens     int64         `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int64         `json:"cache_creation_input_tokens"`
+	CacheReadTokens          int64         `json:"cache_read_tokens"`
+	CachedTokens             int64         `json:"cached_tokens"`
+	CachedContentTokenCount  int64         `json:"cachedContentTokenCount"`
+	PromptTokensDetails      *tokenDetails `json:"prompt_tokens_details"`
+	InputTokensDetails       *tokenDetails `json:"input_tokens_details"`
 }
 
-func parseUsageJSON(data []byte) (inTokens, outTokens, totalTokens int64) {
+func parseUsageJSON(data []byte) parsedUsage {
 	if len(bytes.TrimSpace(data)) == 0 {
-		return 0, 0, 0
+		return parsedUsage{}
 	}
 	var payload usagePayload
 	if err := json.Unmarshal(data, &payload); err != nil {
-		return 0, 0, 0
+		return parsedUsage{}
 	}
+
+	var out parsedUsage
+	out.model = strings.TrimSpace(payload.Model)
+	if out.model == "" && payload.Message != nil {
+		out.model = strings.TrimSpace(payload.Message.Model)
+	}
+	out.errorMsg = extractErrorText(payload.Error)
 
 	var u *usageFields
 	if payload.Usage != nil {
@@ -636,16 +787,59 @@ func parseUsageJSON(data []byte) (inTokens, outTokens, totalTokens int64) {
 		u = payload.Message.Usage
 	}
 	if u == nil {
-		return 0, 0, 0
+		return out
 	}
 
-	inTokens = u.InputTokens
-	if inTokens == 0 {
-		inTokens = u.PromptTokens
+	out.inTokens = u.InputTokens
+	if out.inTokens == 0 {
+		out.inTokens = u.PromptTokens
 	}
-	outTokens = u.OutputTokens
-	if outTokens == 0 {
-		outTokens = u.CompletionTokens
+	out.outTokens = u.OutputTokens
+	if out.outTokens == 0 {
+		out.outTokens = u.CompletionTokens
 	}
-	return inTokens, outTokens, u.TotalTokens
+	out.totalTokens = u.TotalTokens
+
+	out.cacheReadTokens = u.CacheReadInputTokens
+	if out.cacheReadTokens == 0 {
+		out.cacheReadTokens = u.CacheReadTokens
+	}
+	if out.cacheReadTokens == 0 {
+		out.cacheReadTokens = u.CachedTokens
+	}
+	if out.cacheReadTokens == 0 {
+		out.cacheReadTokens = u.CachedContentTokenCount
+	}
+	if out.cacheReadTokens == 0 && u.PromptTokensDetails != nil {
+		out.cacheReadTokens = u.PromptTokensDetails.CachedTokens
+	}
+	if out.cacheReadTokens == 0 && u.InputTokensDetails != nil {
+		out.cacheReadTokens = u.InputTokensDetails.CachedTokens
+	}
+	out.cacheCreationTokens = u.CacheCreationInputTokens
+	return out
+}
+
+func extractErrorText(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	var obj struct {
+		Message string `json:"message"`
+		Error   string `json:"error"`
+	}
+	if json.Unmarshal(trimmed, &obj) == nil {
+		if strings.TrimSpace(obj.Message) != "" {
+			return strings.TrimSpace(obj.Message)
+		}
+		if strings.TrimSpace(obj.Error) != "" {
+			return strings.TrimSpace(obj.Error)
+		}
+	}
+	return string(trimmed)
 }

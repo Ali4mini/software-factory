@@ -49,25 +49,54 @@ func (a *CodexAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) {
 	}
 	env = withMCPConfigEnv(env, inv)
 
-	args := []string{
-		"codex", "exec",
-		"--dangerously-bypass-approvals-and-sandbox",
-		"--ephemeral",
-		"--ignore-user-config",
-		"--skip-git-repo-check",
-	}
-	if model := strings.TrimSpace(inv.Model); model != "" {
-		args = append(args, "--model", model)
-	}
-	if effort != "" {
-		args = append(args, "-c", "model_reasoning_effort="+effort)
-	}
-	args = append(args, "--json")
-	if workDir := strings.TrimSpace(inv.WorkDir); workDir != "" {
-		args = append(args, "--cd", workDir)
-	}
-	if extra := CompactArgs(inv.HarnessArgs); len(extra) > 0 {
-		args = append(args, extra...)
+	sessionID := strings.TrimSpace(inv.SessionID)
+	var args []string
+	if sessionID != "" {
+		args = []string{
+			"codex", "exec", "resume",
+			"--dangerously-bypass-approvals-and-sandbox",
+			"--ignore-user-config",
+			"--skip-git-repo-check",
+		}
+		if !inv.PersistSession {
+			args = append(args, "--ephemeral")
+		}
+		if model := strings.TrimSpace(inv.Model); model != "" {
+			args = append(args, "--model", model)
+		}
+		if effort != "" {
+			args = append(args, "-c", "model_reasoning_effort="+effort)
+		}
+		args = append(args, "--json")
+		if extra := CompactArgs(inv.HarnessArgs); len(extra) > 0 {
+			args = append(args, extra...)
+		}
+		args = append(args, sessionID)
+	} else {
+		args = []string{
+			"codex", "exec",
+			"--dangerously-bypass-approvals-and-sandbox",
+		}
+		if !inv.PersistSession {
+			args = append(args, "--ephemeral")
+		}
+		args = append(args,
+			"--ignore-user-config",
+			"--skip-git-repo-check",
+		)
+		if model := strings.TrimSpace(inv.Model); model != "" {
+			args = append(args, "--model", model)
+		}
+		if effort != "" {
+			args = append(args, "-c", "model_reasoning_effort="+effort)
+		}
+		args = append(args, "--json")
+		if workDir := strings.TrimSpace(inv.WorkDir); workDir != "" {
+			args = append(args, "--cd", workDir)
+		}
+		if extra := CompactArgs(inv.HarnessArgs); len(extra) > 0 {
+			args = append(args, extra...)
+		}
 	}
 
 	cmd := args
@@ -84,9 +113,32 @@ func (a *CodexAdapter) BuildCommandSpec(inv Invocation) (CommandSpec, error) {
 	}, nil
 }
 
+type codexTokenDetails struct {
+	CachedTokens int `json:"cached_tokens"`
+}
+
 type codexUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
+	InputTokens         int                `json:"input_tokens"`
+	OutputTokens        int                `json:"output_tokens"`
+	CachedTokens        int                `json:"cached_tokens"`
+	InputTokensDetails  *codexTokenDetails `json:"input_tokens_details"`
+	PromptTokensDetails *codexTokenDetails `json:"prompt_tokens_details"`
+}
+
+func (u *codexUsage) cachedTokens() int {
+	if u == nil {
+		return 0
+	}
+	if u.CachedTokens > 0 {
+		return u.CachedTokens
+	}
+	if u.InputTokensDetails != nil && u.InputTokensDetails.CachedTokens > 0 {
+		return u.InputTokensDetails.CachedTokens
+	}
+	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens > 0 {
+		return u.PromptTokensDetails.CachedTokens
+	}
+	return 0
 }
 
 type codexContentPart struct {
@@ -109,6 +161,7 @@ type codexResponse struct {
 
 type codexEvent struct {
 	Type         string          `json:"type"`
+	ThreadID     string          `json:"thread_id"`
 	Role         string          `json:"role"`
 	Output       string          `json:"output"`
 	Result       string          `json:"result"`
@@ -168,6 +221,10 @@ func reduceCodexEvents(events []codexEvent) (Result, bool) {
 	hasData := false
 
 	for _, ev := range events {
+		if tid := strings.TrimSpace(ev.ThreadID); tid != "" {
+			res.SessionID = tid
+			hasData = true
+		}
 		if msg := extractCodexEventMessage(ev); msg != "" {
 			res.Output = msg
 			hasData = true
@@ -176,10 +233,18 @@ func reduceCodexEvents(events []codexEvent) (Result, bool) {
 		if ev.Usage != nil {
 			res.TokensIn += ev.Usage.InputTokens
 			res.TokensOut += ev.Usage.OutputTokens
+			if cached := ev.Usage.cachedTokens(); cached > 0 {
+				res.CacheReadTokens += cached
+				res.CacheHits++
+			}
 			hasData = true
 		} else if ev.Response != nil && ev.Response.Usage != nil {
 			res.TokensIn += ev.Response.Usage.InputTokens
 			res.TokensOut += ev.Response.Usage.OutputTokens
+			if cached := ev.Response.Usage.cachedTokens(); cached > 0 {
+				res.CacheReadTokens += cached
+				res.CacheHits++
+			}
 			hasData = true
 		}
 

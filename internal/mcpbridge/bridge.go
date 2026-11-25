@@ -71,12 +71,14 @@ type CallToolRequest struct {
 
 // ToolCalledEvent is emitted via Bridge's event logger for every tool call attempt.
 type ToolCalledEvent struct {
-	RunID      string `json:"run_id"`
-	Plugin     string `json:"plugin"`
-	Tool       string `json:"tool"`
-	Status     string `json:"status"`
-	Error      string `json:"error,omitempty"`
-	DurationMS int64  `json:"duration_ms"`
+	RunID         string `json:"run_id"`
+	Plugin        string `json:"plugin"`
+	Tool          string `json:"tool"`
+	Status        string `json:"status"`
+	Error         string `json:"error,omitempty"`
+	ArgumentsJSON string `json:"arguments_json,omitempty"`
+	ResultPreview string `json:"result_preview,omitempty"`
+	DurationMS    int64  `json:"duration_ms"`
 }
 
 // EventLogger receives bridge events such as "tool_called".
@@ -398,18 +400,56 @@ func (s *runServer) isAllowed(plugin string) bool {
 	return ok
 }
 
-func (s *runServer) emitToolCalled(plugin, tool, status, errMsg string, duration time.Duration) {
+func (s *runServer) emitToolCalled(plugin, tool, status, errMsg, argsJSON, resultPreview string, duration time.Duration) {
 	if s.eventLogger == nil {
 		return
 	}
 	s.eventLogger(EventToolCalled, ToolCalledEvent{
-		RunID:      s.runID,
-		Plugin:     plugin,
-		Tool:       tool,
-		Status:     status,
-		Error:      errMsg,
-		DurationMS: duration.Milliseconds(),
+		RunID:         s.runID,
+		Plugin:        plugin,
+		Tool:          tool,
+		Status:        status,
+		Error:         errMsg,
+		ArgumentsJSON: truncateUTF8(argsJSON, 4096),
+		ResultPreview: truncateUTF8(resultPreview, 2048),
+		DurationMS:    duration.Milliseconds(),
 	})
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && (s[cut]&0xc0) == 0x80 {
+		cut--
+	}
+	return s[:cut]
+}
+
+func extractMCPResultPreview(normalized json.RawMessage) string {
+	trimmed := bytes.TrimSpace(normalized)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	var obj struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if json.Unmarshal(trimmed, &obj) == nil && len(obj.Content) > 0 {
+		var parts []string
+		for _, c := range obj.Content {
+			if t := strings.TrimSpace(c.Text); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		if len(parts) > 0 {
+			return truncateUTF8(strings.Join(parts, "\n"), 2048)
+		}
+	}
+	return truncateUTF8(string(trimmed), 2048)
 }
 
 func (s *runServer) handleListTools(w http.ResponseWriter, r *http.Request) {
@@ -641,7 +681,7 @@ func (s *runServer) dispatchMCP(ctx context.Context, scopedPlugin, method string
 
 		plugin, toolName, resolveErr := s.resolveToolTarget(ctx, scopedPlugin, strings.TrimSpace(p.Plugin), name)
 		if resolveErr != nil {
-			s.emitToolCalled(plugin, toolName, "error", resolveErr.Message, 0)
+			s.emitToolCalled(plugin, toolName, "error", resolveErr.Message, string(p.Arguments), "", 0)
 			return nil, resolveErr
 		}
 
@@ -763,18 +803,19 @@ func (s *runServer) listPluginTools(ctx context.Context, plugin string) ([]ToolD
 func (s *runServer) invokeTool(ctx context.Context, plugin, tool string, rawArgs json.RawMessage) (json.RawMessage, *pluginhost.RPCError) {
 	start := time.Now()
 
+	args := bytes.TrimSpace(rawArgs)
+	if len(args) == 0 || bytes.Equal(args, []byte("null")) {
+		args = json.RawMessage(`{}`)
+	}
+	argsStr := string(args)
+
 	if !s.isAllowed(plugin) {
 		msg := fmt.Sprintf("plugin %q is not enabled for run %s", plugin, s.runID)
-		s.emitToolCalled(plugin, tool, "error", msg, time.Since(start))
+		s.emitToolCalled(plugin, tool, "error", msg, argsStr, "", time.Since(start))
 		return nil, &pluginhost.RPCError{
 			Code:    pluginhost.ErrCodePermissionDenied,
 			Message: msg,
 		}
-	}
-
-	args := bytes.TrimSpace(rawArgs)
-	if len(args) == 0 || bytes.Equal(args, []byte("null")) {
-		args = json.RawMessage(`{}`)
 	}
 
 	params := struct {
@@ -787,7 +828,7 @@ func (s *runServer) invokeTool(ctx context.Context, plugin, tool string, rawArgs
 
 	var rawResult json.RawMessage
 	if err := s.host.Call(ctx, plugin, MethodToolCall, params, &rawResult); err != nil {
-		s.emitToolCalled(plugin, tool, "error", err.Error(), time.Since(start))
+		s.emitToolCalled(plugin, tool, "error", err.Error(), argsStr, "", time.Since(start))
 		var rpcErr *pluginhost.RPCError
 		if errors.As(err, &rpcErr) && rpcErr != nil {
 			return nil, rpcErr
@@ -799,10 +840,15 @@ func (s *runServer) invokeTool(ctx context.Context, plugin, tool string, rawArgs
 	}
 
 	normalized, isToolErr := normalizeMCPToolResult(rawResult)
+	preview := extractMCPResultPreview(normalized)
 	if isToolErr {
-		s.emitToolCalled(plugin, tool, "error", "tool returned isError=true", time.Since(start))
+		errMsg := preview
+		if errMsg == "" {
+			errMsg = "tool returned isError=true"
+		}
+		s.emitToolCalled(plugin, tool, "error", errMsg, argsStr, preview, time.Since(start))
 	} else {
-		s.emitToolCalled(plugin, tool, "ok", "", time.Since(start))
+		s.emitToolCalled(plugin, tool, "ok", "", argsStr, preview, time.Since(start))
 	}
 	return normalized, nil
 }

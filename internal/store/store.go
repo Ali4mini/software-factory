@@ -105,13 +105,16 @@ type Run struct {
 	AttemptCount     int        `json:"attempt_count"`
 	RiskLevel        string     `json:"risk_level"`
 	RiskReasons      []string   `json:"risk_reasons"`
-	ParentRunID      string     `json:"parent_run_id,omitempty"`
-	TokensIn         int        `json:"tokens_in,omitempty"`
-	TokensOut        int        `json:"tokens_out,omitempty"`
-	EstimatedCostUSD float64    `json:"estimated_cost_usd,omitempty"`
-	CreatedAt        time.Time  `json:"created_at"`
-	UpdatedAt        time.Time  `json:"updated_at"`
-	FinishedAt       *time.Time `json:"finished_at,omitempty"`
+	ParentRunID         string     `json:"parent_run_id,omitempty"`
+	TokensIn            int        `json:"tokens_in,omitempty"`
+	TokensOut           int        `json:"tokens_out,omitempty"`
+	CacheReadTokens     int        `json:"cache_read_tokens,omitempty"`
+	CacheCreationTokens int        `json:"cache_creation_tokens,omitempty"`
+	CacheHits           int        `json:"cache_hits,omitempty"`
+	EstimatedCostUSD    float64    `json:"estimated_cost_usd,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
+	FinishedAt          *time.Time `json:"finished_at,omitempty"`
 }
 
 // RunFilter filters runs returned by ListRuns.
@@ -130,11 +133,14 @@ type Step struct {
 	TierIndex        int        `json:"tier_index"`
 	Round            int        `json:"round"`
 	Status           string     `json:"status"`
-	Harness          string     `json:"harness"`
-	Model            string     `json:"model"`
-	TokensIn         int        `json:"tokens_in"`
-	TokensOut        int        `json:"tokens_out"`
-	EstimatedCostUSD float64    `json:"estimated_cost_usd"`
+	Harness             string     `json:"harness"`
+	Model               string     `json:"model"`
+	TokensIn            int        `json:"tokens_in"`
+	TokensOut           int        `json:"tokens_out"`
+	CacheReadTokens     int        `json:"cache_read_tokens,omitempty"`
+	CacheCreationTokens int        `json:"cache_creation_tokens,omitempty"`
+	CacheHits           int        `json:"cache_hits,omitempty"`
+	EstimatedCostUSD    float64    `json:"estimated_cost_usd"`
 	StartedAt        time.Time  `json:"started_at"`
 	FinishedAt       *time.Time `json:"finished_at,omitempty"`
 	SummaryJSON      string     `json:"summary_json"`
@@ -349,13 +355,18 @@ const runSelectWithTotalsQuery = `
 	SELECT runs.id, runs.issue_number, runs.issue_title, runs.issue_url, runs.branch,
 		runs.pr_number, runs.pr_url, runs.status, runs.current_step, runs.current_tier,
 		runs.attempt_count, runs.risk_level, runs.risk_reasons_json, runs.parent_run_id,
-		COALESCE(step_totals.tokens_in, 0), COALESCE(step_totals.tokens_out, 0), COALESCE(step_totals.estimated_cost_usd, 0.0),
+		COALESCE(step_totals.tokens_in, 0), COALESCE(step_totals.tokens_out, 0),
+		COALESCE(step_totals.cache_read_tokens, 0), COALESCE(step_totals.cache_creation_tokens, 0),
+		COALESCE(step_totals.cache_hits, 0), COALESCE(step_totals.estimated_cost_usd, 0.0),
 		runs.created_at, runs.updated_at, runs.finished_at
 	FROM runs
 	LEFT JOIN (
 		SELECT run_id,
 			COALESCE(SUM(tokens_in), 0) AS tokens_in,
 			COALESCE(SUM(tokens_out), 0) AS tokens_out,
+			COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+			COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+			COALESCE(SUM(cache_hits), 0) AS cache_hits,
 			COALESCE(SUM(estimated_cost_usd), 0.0) AS estimated_cost_usd
 		FROM steps
 		GROUP BY run_id
@@ -547,9 +558,9 @@ func (s *Store) SaveStep(ctx context.Context, step Step) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO steps (
 			id, run_id, step_name, tier_index, round, status,
-			harness, model, tokens_in, tokens_out, estimated_cost_usd,
-			started_at, finished_at, summary_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			harness, model, tokens_in, tokens_out, cache_read_tokens, cache_creation_tokens, cache_hits,
+			estimated_cost_usd, started_at, finished_at, summary_json
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			run_id = excluded.run_id,
 			step_name = excluded.step_name,
@@ -560,6 +571,9 @@ func (s *Store) SaveStep(ctx context.Context, step Step) error {
 			model = excluded.model,
 			tokens_in = excluded.tokens_in,
 			tokens_out = excluded.tokens_out,
+			cache_read_tokens = excluded.cache_read_tokens,
+			cache_creation_tokens = excluded.cache_creation_tokens,
+			cache_hits = excluded.cache_hits,
 			estimated_cost_usd = excluded.estimated_cost_usd,
 			started_at = excluded.started_at,
 			finished_at = excluded.finished_at,
@@ -574,6 +588,9 @@ func (s *Store) SaveStep(ctx context.Context, step Step) error {
 		step.Model,
 		step.TokensIn,
 		step.TokensOut,
+		step.CacheReadTokens,
+		step.CacheCreationTokens,
+		step.CacheHits,
 		step.EstimatedCostUSD,
 		formatTime(step.StartedAt),
 		formatNullTime(step.FinishedAt),
@@ -589,8 +606,8 @@ func (s *Store) SaveStep(ctx context.Context, step Step) error {
 func (s *Store) ListSteps(ctx context.Context, runID string) ([]Step, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, run_id, step_name, tier_index, round, status,
-			harness, model, tokens_in, tokens_out, estimated_cost_usd,
-			started_at, finished_at, summary_json
+			harness, model, tokens_in, tokens_out, cache_read_tokens, cache_creation_tokens, cache_hits,
+			estimated_cost_usd, started_at, finished_at, summary_json
 		FROM steps
 		WHERE run_id = ?
 		ORDER BY started_at ASC, id ASC`, runID)
@@ -615,6 +632,9 @@ func (s *Store) ListSteps(ctx context.Context, runID string) ([]Step, error) {
 			&st.Model,
 			&st.TokensIn,
 			&st.TokensOut,
+			&st.CacheReadTokens,
+			&st.CacheCreationTokens,
+			&st.CacheHits,
 			&st.EstimatedCostUSD,
 			&startedAtStr,
 			&finishedAtStr,
@@ -1113,6 +1133,9 @@ func scanRun(row rowScanner) (Run, error) {
 		&parentRunID,
 		&r.TokensIn,
 		&r.TokensOut,
+		&r.CacheReadTokens,
+		&r.CacheCreationTokens,
+		&r.CacheHits,
 		&r.EstimatedCostUSD,
 		&createdAtStr,
 		&updatedAtStr,

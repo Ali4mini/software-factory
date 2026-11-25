@@ -25,6 +25,8 @@ type Invocation struct {
 	BaseURL         string
 	ProxyBaseURL    string
 	Env             map[string]string
+	SessionID       string
+	PersistSession  bool
 }
 
 // CommandSpec bundles a harness CLI command slice with resolved environment variables.
@@ -35,10 +37,14 @@ type CommandSpec struct {
 
 // Result contains the normalized output text and token/cost telemetry from a harness run.
 type Result struct {
-	Output    string
-	TokensIn  int
-	TokensOut int
-	CostUSD   float64
+	Output              string
+	TokensIn            int
+	TokensOut           int
+	CacheReadTokens     int
+	CacheCreationTokens int
+	CacheHits           int
+	CostUSD             float64
+	SessionID           string
 }
 
 // Adapter translates an Invocation into a harness-specific CLI command and
@@ -351,14 +357,25 @@ type streamCost struct {
 	Total float64 `json:"total"`
 }
 
+type streamCache struct {
+	Read  int `json:"read"`
+	Write int `json:"write"`
+}
+
 type streamUsage struct {
-	InputTokens      int         `json:"input_tokens"`
-	OutputTokens     int         `json:"output_tokens"`
-	PromptTokens     int         `json:"prompt_tokens"`
-	CompletionTokens int         `json:"completion_tokens"`
-	Input            int         `json:"input"`
-	Output           int         `json:"output"`
-	Cost             *streamCost `json:"cost"`
+	InputTokens              int          `json:"input_tokens"`
+	OutputTokens             int          `json:"output_tokens"`
+	PromptTokens             int          `json:"prompt_tokens"`
+	CompletionTokens         int          `json:"completion_tokens"`
+	Input                    int          `json:"input"`
+	Output                   int          `json:"output"`
+	CacheRead                int          `json:"cache_read"`
+	CacheWrite               int          `json:"cache_write"`
+	CacheReadTokens          int          `json:"cache_read_tokens"`
+	CacheReadInputTokens     int          `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int          `json:"cache_creation_input_tokens"`
+	Cache                    *streamCache `json:"cache"`
+	Cost                     *streamCost  `json:"cost"`
 }
 
 func (u *streamUsage) inOut() (int, int) {
@@ -380,6 +397,30 @@ func (u *streamUsage) inOut() (int, int) {
 		out = u.Output
 	}
 	return in, out
+}
+
+func (u *streamUsage) cacheTokens() (read, creation int) {
+	if u == nil {
+		return 0, 0
+	}
+	read = u.CacheReadInputTokens
+	if read == 0 {
+		read = u.CacheReadTokens
+	}
+	if read == 0 {
+		read = u.CacheRead
+	}
+	if read == 0 && u.Cache != nil {
+		read = u.Cache.Read
+	}
+	creation = u.CacheCreationInputTokens
+	if creation == 0 {
+		creation = u.CacheWrite
+	}
+	if creation == 0 && u.Cache != nil {
+		creation = u.Cache.Write
+	}
+	return read, creation
 }
 
 type streamPart struct {
@@ -473,13 +514,18 @@ func reduceStreamEvents(events []streamEvent) (Result, bool) {
 			hasData = true
 		}
 
-		in, out, hasUsage := extractStreamUsage(ev)
+		in, out, cacheRead, cacheCreate, hasUsage := extractStreamUsage(ev)
 		if hasUsage {
 			isSummary := ev.Type == "result" || ev.Type == "done" || ev.Type == "final"
 			if isSummary {
 				if !stepTokensSeen {
 					res.TokensIn = in
 					res.TokensOut = out
+					res.CacheReadTokens = cacheRead
+					res.CacheCreationTokens = cacheCreate
+					if cacheRead > 0 && res.CacheHits == 0 {
+						res.CacheHits = 1
+					}
 				} else {
 					if in > res.TokensIn {
 						res.TokensIn = in
@@ -487,10 +533,21 @@ func reduceStreamEvents(events []streamEvent) (Result, bool) {
 					if out > res.TokensOut {
 						res.TokensOut = out
 					}
+					if cacheRead > res.CacheReadTokens {
+						res.CacheReadTokens = cacheRead
+					}
+					if cacheCreate > res.CacheCreationTokens {
+						res.CacheCreationTokens = cacheCreate
+					}
 				}
 			} else {
 				res.TokensIn += in
 				res.TokensOut += out
+				res.CacheReadTokens += cacheRead
+				res.CacheCreationTokens += cacheCreate
+				if cacheRead > 0 {
+					res.CacheHits++
+				}
 				stepTokensSeen = true
 			}
 			hasData = true
@@ -513,18 +570,20 @@ func reduceStreamEvents(events []streamEvent) (Result, bool) {
 	return res, hasData
 }
 
-func extractStreamUsage(ev streamEvent) (int, int, bool) {
+func extractStreamUsage(ev streamEvent) (int, int, int, int, bool) {
 	for _, u := range []*streamUsage{ev.Usage, ev.Tokens} {
 		if u != nil {
 			in, out := u.inOut()
-			return in, out, true
+			cr, cc := u.cacheTokens()
+			return in, out, cr, cc, true
 		}
 	}
 	if ev.Part != nil {
 		for _, u := range []*streamUsage{ev.Part.Usage, ev.Part.Tokens} {
 			if u != nil {
 				in, out := u.inOut()
-				return in, out, true
+				cr, cc := u.cacheTokens()
+				return in, out, cr, cc, true
 			}
 		}
 	}
@@ -537,12 +596,13 @@ func extractStreamUsage(ev streamEvent) (int, int, bool) {
 			for _, u := range []*streamUsage{msgMeta.Usage, msgMeta.Tokens} {
 				if u != nil {
 					in, out := u.inOut()
-					return in, out, true
+					cr, cc := u.cacheTokens()
+					return in, out, cr, cc, true
 				}
 			}
 		}
 	}
-	return 0, 0, false
+	return 0, 0, 0, 0, false
 }
 
 func extractStreamCost(ev streamEvent) (float64, bool) {

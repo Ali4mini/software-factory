@@ -34,17 +34,23 @@ type RPCHandler func(ctx context.Context, params json.RawMessage) (any, error)
 
 // Usage captures normalized token and cost telemetry for an agent run.
 type Usage struct {
-	TokensIn  int     `json:"tokens_in,omitempty"`
-	TokensOut int     `json:"tokens_out,omitempty"`
-	CostUSD   float64 `json:"cost_usd,omitempty"`
+	TokensIn            int     `json:"tokens_in,omitempty"`
+	TokensOut           int     `json:"tokens_out,omitempty"`
+	CacheReadTokens     int     `json:"cache_read_tokens,omitempty"`
+	CacheCreationTokens int     `json:"cache_creation_tokens,omitempty"`
+	CacheHits           int     `json:"cache_hits,omitempty"`
+	CostUSD             float64 `json:"cost_usd,omitempty"`
 }
 
 // UsageFromHarness converts normalized harness telemetry into a pluginhost Usage payload.
 func UsageFromHarness(res harness.Result) Usage {
 	return Usage{
-		TokensIn:  res.TokensIn,
-		TokensOut: res.TokensOut,
-		CostUSD:   res.CostUSD,
+		TokensIn:            res.TokensIn,
+		TokensOut:           res.TokensOut,
+		CacheReadTokens:     res.CacheReadTokens,
+		CacheCreationTokens: res.CacheCreationTokens,
+		CacheHits:           res.CacheHits,
+		CostUSD:             res.CostUSD,
 	}
 }
 
@@ -107,6 +113,7 @@ type AgentRunParams struct {
 	IssueTitle      string             `json:"issue_title,omitempty"`
 	IssueBody       string             `json:"issue_body,omitempty"`
 	HumanAnswers    []string           `json:"human_answers,omitempty"`
+	ResumeSession   bool               `json:"resume_session,omitempty"`
 	SpecMarkdown    string             `json:"spec_markdown,omitempty"`
 	ProjectRules    string             `json:"project_rules,omitempty"`
 	PriorFailure    string             `json:"prior_failure,omitempty"`
@@ -134,16 +141,23 @@ type AgentRunParams struct {
 	Clusters        []RetroCluster     `json:"clusters,omitempty"`
 }
 
+// QuestionOption pairs a clarifying question with optional suggested answers.
+type QuestionOption struct {
+	Question string   `json:"question"`
+	Options  []string `json:"options,omitempty"`
+}
+
 // AgentRunResult is the structured response payload returned by agent.run.
 type AgentRunResult struct {
-	Status           string          `json:"status"` // "done" | "waiting_human" | "needs_human" | "failed"
-	Summary          string          `json:"summary,omitempty"`
-	Prompt           string          `json:"prompt,omitempty"`
-	SpecMarkdown     string          `json:"spec_markdown,omitempty"`
-	RiskFlag         bool            `json:"risk_flag,omitempty"`
-	RiskReason       string          `json:"risk_reason,omitempty"`
-	Questions        []string        `json:"questions,omitempty"`
-	ChildIssues      []ChildIssue    `json:"child_issues,omitempty"`
+	Status           string           `json:"status"` // "done" | "waiting_human" | "needs_human" | "failed"
+	Summary          string           `json:"summary,omitempty"`
+	Prompt           string           `json:"prompt,omitempty"`
+	SpecMarkdown     string           `json:"spec_markdown,omitempty"`
+	RiskFlag         bool             `json:"risk_flag,omitempty"`
+	RiskReason       string           `json:"risk_reason,omitempty"`
+	Questions        []string         `json:"questions,omitempty"`
+	QuestionOptions  []QuestionOption `json:"question_options,omitempty"`
+	ChildIssues      []ChildIssue     `json:"child_issues,omitempty"`
 	BlockingFindings []string        `json:"blocking_findings,omitempty"`
 	Warnings         []string        `json:"warnings,omitempty"`
 	Findings         []ReviewFinding `json:"findings,omitempty"`

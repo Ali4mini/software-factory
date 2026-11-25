@@ -160,7 +160,7 @@ func (a *AntigravityAdapter) ParseOutput(stdout, stderr []byte) (Result, error) 
 	var resultText string
 	var fallbackText string
 	var resultUsage *agyUsage
-	var stepIn, stepOut int
+	var stepIn, stepOut, stepCacheRead, stepCacheHits int
 	hasStepUsage := false
 
 	for _, ev := range events {
@@ -219,6 +219,12 @@ func (a *AntigravityAdapter) ParseOutput(stdout, stderr []byte) (Result, error) 
 				if out > stepOut {
 					stepOut = out
 				}
+				if ev.Usage.CacheReadTokens > stepCacheRead {
+					stepCacheRead = ev.Usage.CacheReadTokens
+				}
+				if ev.Usage.CacheReadTokens > 0 && stepCacheHits == 0 {
+					stepCacheHits = 1
+				}
 				hasStepUsage = true
 			}
 		}
@@ -237,8 +243,14 @@ func (a *AntigravityAdapter) ParseOutput(stdout, stderr []byte) (Result, error) 
 
 	if resultUsage != nil {
 		res.TokensIn, res.TokensOut = resultUsage.inOut()
+		res.CacheReadTokens = resultUsage.CacheReadTokens
+		if resultUsage.CacheReadTokens > 0 {
+			res.CacheHits = 1
+		}
 	} else if hasStepUsage {
 		res.TokensIn, res.TokensOut = stepIn, stepOut
+		res.CacheReadTokens = stepCacheRead
+		res.CacheHits = stepCacheHits
 	}
 
 	// Antigravity runs on the owner's Google AI Pro subscription quota, not per-token API billing.

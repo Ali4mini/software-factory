@@ -371,3 +371,83 @@ func TestAnalyze_HumanRejectionsAndSorting(t *testing.T) {
 func ptrTime(t time.Time) *time.Time {
 	return &t
 }
+
+func TestAnalyzeToolAndLLMErrorSignals(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	for i, runID := range []string{"run-tl-1", "run-tl-2"} {
+		if err := st.CreateRun(ctx, store.Run{
+			ID:          runID,
+			IssueNumber: 900 + i,
+			IssueTitle:  "Tool and LLM error test",
+			IssueURL:    "https://github.com/acme/repo/issues/900",
+			Branch:      "factory/900",
+			Status:      "failed",
+			CurrentStep: "build",
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}); err != nil {
+			t.Fatalf("CreateRun(%s): %v", runID, err)
+		}
+
+		// Successful tool call should NOT cluster.
+		if _, err := st.AppendEvent(ctx, store.Event{
+			RunID:       runID,
+			EventType:   "tool_called",
+			ActorType:   "plugin",
+			ActorID:     "linear",
+			PayloadJSON: `{"plugin":"linear","tool":"get_issue","status":"ok","duration_ms":10}`,
+			CreatedAt:   now,
+		}); err != nil {
+			t.Fatalf("AppendEvent ok tool_called: %v", err)
+		}
+
+		// Recurring tool error SHOULD cluster into tool_error.
+		if _, err := st.AppendEvent(ctx, store.Event{
+			RunID:       runID,
+			EventType:   "tool_called",
+			ActorType:   "plugin",
+			ActorID:     "github",
+			PayloadJSON: `{"plugin":"github","tool":"create_pr","status":"error","error":"422 Unprocessable Entity on run ` + runID + `"}`,
+			CreatedAt:   now,
+		}); err != nil {
+			t.Fatalf("AppendEvent error tool_called: %v", err)
+		}
+
+		// Recurring LLM rate limit SHOULD cluster into llm_error.
+		if _, err := st.AppendEvent(ctx, store.Event{
+			RunID:       runID,
+			EventType:   "llm_rate_limited",
+			ActorType:   "system",
+			ActorID:     "llmproxy",
+			PayloadJSON: `{"provider":"anthropic","model":"claude-sonnet-4-6","status_code":429,"error":"rate limit exceeded"}`,
+			CreatedAt:   now,
+		}); err != nil {
+			t.Fatalf("AppendEvent llm_rate_limited: %v", err)
+		}
+	}
+
+	clusters, err := retro.Analyze(ctx, st, 7*24*time.Hour, 2)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	if len(clusters) != 2 {
+		t.Fatalf("len(clusters) = %d, want 2: %+v", len(clusters), clusters)
+	}
+	cats := map[string]bool{}
+	for _, c := range clusters {
+		cats[c.Category] = true
+		if c.Occurrences != 2 {
+			t.Errorf("cluster %s occurrences = %d, want 2", c.Category, c.Occurrences)
+		}
+	}
+	if !cats[retro.CategoryToolError] || !cats[retro.CategoryLLMError] {
+		t.Fatalf("expected both tool_error and llm_error clusters, got %+v", clusters)
+	}
+}

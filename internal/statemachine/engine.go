@@ -293,6 +293,9 @@ type agentRuntimeOptions struct {
 	mcpConfigPath    string
 	llmProxyURL      string
 	llmProxyToken    string
+	sessionDir       string
+	sessionID        string
+	persistSession   bool
 }
 
 type stepSummary struct {
@@ -300,15 +303,17 @@ type stepSummary struct {
 	FailureReason         string   `json:"failure_reason,omitempty"`
 	QuotaWaiting          bool     `json:"quota_waiting,omitempty"`
 	QuotaHarness          string   `json:"quota_harness,omitempty"`
-	RiskFlag              bool     `json:"risk_flag,omitempty"`
-	RiskReason            string   `json:"risk_reason,omitempty"`
-	Questions             []string `json:"questions,omitempty"`
-	ChildIssues           []int    `json:"child_issues,omitempty"`
+	RiskFlag              bool                        `json:"risk_flag,omitempty"`
+	RiskReason            string                      `json:"risk_reason,omitempty"`
+	Questions             []string                    `json:"questions,omitempty"`
+	QuestionOptions       []pluginhost.QuestionOption `json:"question_options,omitempty"`
+	ChildIssues           []int                       `json:"child_issues,omitempty"`
 	BlockingFindings      []string `json:"blocking_findings,omitempty"`
 	VerifySummary         string   `json:"verify_summary,omitempty"`
 	ReviewSummary         string   `json:"review_summary,omitempty"`
 	PRNumber              int      `json:"pr_number,omitempty"`
 	PRURL                 string   `json:"pr_url,omitempty"`
+	SessionID             string   `json:"session_id,omitempty"`
 	RawOutputArtifactID   string   `json:"raw_output_artifact_id,omitempty"`
 	RawOutputArtifactKind string   `json:"raw_output_artifact_kind,omitempty"`
 	RawOutputArtifactPath string   `json:"raw_output_artifact_path,omitempty"`
@@ -326,9 +331,13 @@ type rawOutputRef struct {
 	Truncated    bool
 	ExitCode     int
 	Captured     bool
+	SessionID    string
 }
 
 func applyRawOutput(sum stepSummary, ref rawOutputRef) stepSummary {
+	if ref.SessionID != "" {
+		sum.SessionID = ref.SessionID
+	}
 	if !ref.Captured {
 		return sum
 	}
@@ -351,6 +360,7 @@ type runContextData struct {
 	specMarkdown       string
 	plannerRiskFlag    bool
 	plannerRiskReason  string
+	plannerSessionID   string
 	reviewCompleted    bool
 	verifySummary      string
 	reviewSummary      string
@@ -458,6 +468,11 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		}
 		if rmErr := e.sandbox.CleanupRun(cleanupCtx, run.ID); rmErr != nil {
 			e.logger.Warn("sandbox cleanup failed", "run_id", run.ID, "error", rmErr)
+		}
+		if !preserveWorkspace && run.Status != "waiting_human" && run.Status != "waiting_quota" && run.Status != "preempted" {
+			if artDir := strings.TrimSpace(e.artifactDir); artDir != "" {
+				_ = os.RemoveAll(filepath.Join(filepath.Dir(filepath.Clean(artDir)), "sessions", run.ID))
+			}
 		}
 	}
 	cleanupOnce := func() { cleanup(false) }
@@ -585,20 +600,38 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			return err
 		}
 
-		planRes, planRaw, err := e.runAgentStep(ctx, run, &specStep, workspaceDir, plannerPlugin, pluginhost.AgentRunParams{
-			RunID:        run.ID,
-			Step:         "spec",
-			WorkspaceDir: workspaceDir,
-			IssueNumber:  run.IssueNumber,
-			IssueTitle:   run.IssueTitle,
-			IssueBody:    rctx.issueBody,
-			HumanAnswers: rctx.humanAnswers,
-			ProjectRules: projectRules,
-			IssueLabels:  rctx.issueLabels,
-			Harness:      plannerHarness,
-			Model:        plannerModel,
-			Round:        1,
-		}, plannerEffort, harnessArgsForSelection(cfg.Crew.Planner, plannerHarness), agentRT)
+		specRT := agentRT
+		if artDir := strings.TrimSpace(e.artifactDir); artDir != "" && plannerHarness == "codex" && !strings.EqualFold(strings.TrimSpace(cfg.Sandbox.Backend), "host") {
+			specRT.sessionDir = filepath.Join(filepath.Dir(filepath.Clean(artDir)), "sessions", run.ID, "spec")
+			specRT.persistSession = true
+			specRT.sessionID = strings.TrimSpace(rctx.plannerSessionID)
+		}
+
+		planParams := pluginhost.AgentRunParams{
+			RunID:         run.ID,
+			Step:          "spec",
+			WorkspaceDir:  workspaceDir,
+			IssueNumber:   run.IssueNumber,
+			IssueTitle:    run.IssueTitle,
+			IssueBody:     rctx.issueBody,
+			HumanAnswers:  rctx.humanAnswers,
+			ResumeSession: specRT.sessionID != "",
+			ProjectRules:  projectRules,
+			IssueLabels:   rctx.issueLabels,
+			Harness:       plannerHarness,
+			Model:         plannerModel,
+			Round:         1,
+		}
+		planRes, planRaw, err := e.runAgentStep(ctx, run, &specStep, workspaceDir, plannerPlugin, planParams, plannerEffort, harnessArgsForSelection(cfg.Crew.Planner, plannerHarness), specRT)
+		if specRT.sessionID != "" && (err != nil || planRes.Status == "failed") && ctx.Err() == nil {
+			var qErr *harness.QuotaError
+			if err == nil || !errors.As(err, &qErr) {
+				e.logger.Warn("planner session resume failed, falling back to fresh session", "run_id", run.ID, "session_id", specRT.sessionID, "error", err)
+				specRT.sessionID = ""
+				planParams.ResumeSession = false
+				planRes, planRaw, err = e.runAgentStep(ctx, run, &specStep, workspaceDir, plannerPlugin, planParams, plannerEffort, harnessArgsForSelection(cfg.Crew.Planner, plannerHarness), specRT)
+			}
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return e.handleInterrupted(ctx, run, activeStep, cleanup)
@@ -613,6 +646,9 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		now := time.Now().UTC()
 		specStep.TokensIn = planRes.Usage.TokensIn
 		specStep.TokensOut = planRes.Usage.TokensOut
+		specStep.CacheReadTokens = planRes.Usage.CacheReadTokens
+		specStep.CacheCreationTokens = planRes.Usage.CacheCreationTokens
+		specStep.CacheHits = planRes.Usage.CacheHits
 		specStep.EstimatedCostUSD = planRes.Usage.CostUSD
 		specStep.FinishedAt = &now
 
@@ -630,8 +666,9 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 
 			specStep.Status = "waiting_human"
 			specStep.SummaryJSON = mustJSON(applyRawOutput(stepSummary{
-				Summary:   planRes.Summary,
-				Questions: planRes.Questions,
+				Summary:         planRes.Summary,
+				Questions:       planRes.Questions,
+				QuestionOptions: planRes.QuestionOptions,
 			}, planRaw))
 			if err := e.persistStep(ctx, run, specStep, activeStep, cleanup, "save waiting_human spec step"); err != nil {
 				return err
@@ -645,8 +682,9 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 				return err
 			}
 			e.appendEvent(ctx, run.ID, specStep.ID, "waiting_human", "agent", plannerPlugin, map[string]any{
-				"questions": planRes.Questions,
-				"summary":   planRes.Summary,
+				"questions":        planRes.Questions,
+				"question_options": planRes.QuestionOptions,
+				"summary":          planRes.Summary,
 			})
 			e.emitHook(ctx, HookStepFinished, map[string]any{
 				"run_id":  run.ID,
@@ -937,6 +975,9 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 					now := time.Now().UTC()
 					buildStep.TokensIn = codeRes.Usage.TokensIn
 					buildStep.TokensOut = codeRes.Usage.TokensOut
+					buildStep.CacheReadTokens = codeRes.Usage.CacheReadTokens
+					buildStep.CacheCreationTokens = codeRes.Usage.CacheCreationTokens
+					buildStep.CacheHits = codeRes.Usage.CacheHits
 					buildStep.EstimatedCostUSD = codeRes.Usage.CostUSD
 					buildStep.FinishedAt = &now
 
@@ -1214,6 +1255,9 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 				now := time.Now().UTC()
 				reviewStep.TokensIn = revRes.Usage.TokensIn
 				reviewStep.TokensOut = revRes.Usage.TokensOut
+				reviewStep.CacheReadTokens = revRes.Usage.CacheReadTokens
+				reviewStep.CacheCreationTokens = revRes.Usage.CacheCreationTokens
+				reviewStep.CacheHits = revRes.Usage.CacheHits
 				reviewStep.EstimatedCostUSD = revRes.Usage.CostUSD
 				reviewStep.FinishedAt = &now
 
@@ -1643,6 +1687,8 @@ func (e *Engine) runAgentStep(
 		MCPConfigPath:   execMCPConfigPath,
 		ProxyBaseURL:    rt.llmProxyURL,
 		Env:             harness.WithProcessCursorAPIKey(nil),
+		SessionID:       rt.sessionID,
+		PersistSession:  rt.persistSession,
 	}
 	var (
 		cmd      []string
@@ -1663,6 +1709,11 @@ func (e *Engine) runAgentStep(
 		}
 	}
 
+	var preProxyUsage llmproxy.UsageStats
+	if e.llmProxy != nil {
+		preProxyUsage = e.llmProxy.Usage(run.ID)
+	}
+
 	execRes, err := e.sandbox.RunInSandbox(ctx, sandbox.ExecRequest{
 		RunID:            run.ID,
 		Project:          cfg.Project.Name,
@@ -1676,6 +1727,7 @@ func (e *Engine) runAgentStep(
 		MCPConfigPath:    rt.mcpConfigPath,
 		LLMProxyURL:      rt.llmProxyURL,
 		LLMProxyToken:    rt.llmProxyToken,
+		SessionDir:       rt.sessionDir,
 	})
 	if err != nil {
 		rawRef := e.saveRawAgentOutput(ctx, run.ID, step, store.RawAgentOutput{
@@ -1715,6 +1767,27 @@ func (e *Engine) runAgentStep(
 	}
 
 	usage := pluginhost.UsageFromHarness(hRes)
+	if e.llmProxy != nil {
+		postProxyUsage := e.llmProxy.Usage(run.ID)
+		if dIn := int(postProxyUsage.TokensIn - preProxyUsage.TokensIn); dIn > 0 && usage.TokensIn == 0 {
+			usage.TokensIn = dIn
+		}
+		if dOut := int(postProxyUsage.TokensOut - preProxyUsage.TokensOut); dOut > 0 && usage.TokensOut == 0 {
+			usage.TokensOut = dOut
+		}
+		if dCacheRead := int(postProxyUsage.CacheReadTokens - preProxyUsage.CacheReadTokens); dCacheRead > 0 && usage.CacheReadTokens == 0 {
+			usage.CacheReadTokens = dCacheRead
+		}
+		if dCacheCreate := int(postProxyUsage.CacheCreationTokens - preProxyUsage.CacheCreationTokens); dCacheCreate > 0 && usage.CacheCreationTokens == 0 {
+			usage.CacheCreationTokens = dCacheCreate
+		}
+		if dCacheHits := int(postProxyUsage.CacheHitCount - preProxyUsage.CacheHitCount); dCacheHits > 0 && usage.CacheHits == 0 {
+			usage.CacheHits = dCacheHits
+		}
+		if dCost := postProxyUsage.EstimatedCostUSD - preProxyUsage.EstimatedCostUSD; dCost > 0 && usage.CostUSD == 0 {
+			usage.CostUSD = dCost
+		}
+	}
 	parseParams := params
 	parseParams.Mode = "parse"
 	parseParams.RawAgentOutput = hRes.Output
@@ -1740,6 +1813,7 @@ func (e *Engine) runAgentStep(
 		rawPayload.Error = parseRes.Summary
 	}
 	rawRef := e.saveRawAgentOutput(ctx, run.ID, step, rawPayload)
+	rawRef.SessionID = strings.TrimSpace(hRes.SessionID)
 
 	if parsePluginErr != nil {
 		return pluginhost.AgentRunResult{}, rawRef, fmt.Errorf("%s parse: %w", pluginName, parsePluginErr)
@@ -1809,6 +1883,9 @@ func (e *Engine) loadRunContext(ctx context.Context, runID string) (runContextDa
 				data.specCompleted = true
 				data.plannerRiskFlag = sum.RiskFlag
 				data.plannerRiskReason = sum.RiskReason
+				data.plannerSessionID = ""
+			} else if st.Status == "waiting_human" && strings.TrimSpace(sum.SessionID) != "" {
+				data.plannerSessionID = strings.TrimSpace(sum.SessionID)
 			}
 		case "build":
 			if st.Status == "completed" && sum.RiskFlag {
