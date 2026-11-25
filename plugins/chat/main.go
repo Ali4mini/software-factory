@@ -157,10 +157,19 @@ func parseChatOutput(params pluginhost.AgentRunParams) pluginhost.AgentRunResult
 
 	var parsed chatPayload
 	if err := pluginhost.ExtractFactoryJSON(params.RawAgentOutput, &parsed); err != nil {
+		clean := stripFactoryJSONMarkers(params.RawAgentOutput)
+		if clean == "" {
+			return pluginhost.AgentRunResult{
+				Status:  "failed",
+				Summary: fmt.Sprintf("failed to parse chat output: %v", err),
+				Usage:   usage,
+			}
+		}
 		return pluginhost.AgentRunResult{
-			Status:  "failed",
-			Summary: fmt.Sprintf("failed to parse chat output: %v", err),
-			Usage:   usage,
+			Status:     "done",
+			Summary:    "parsed chat reply (raw text fallback)",
+			ChatAnswer: clean,
+			Usage:      usage,
 		}
 	}
 
@@ -209,6 +218,22 @@ func parseChatOutput(params pluginhost.AgentRunParams) pluginhost.AgentRunResult
 		ChatCitations: citations,
 		Usage:         usage,
 	}
+}
+
+func stripFactoryJSONMarkers(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if idx := strings.Index(s, pluginhost.FactoryJSONStartMarker); idx >= 0 {
+		before := strings.TrimSpace(s[:idx])
+		if before != "" {
+			return before
+		}
+	}
+	s = strings.ReplaceAll(s, pluginhost.FactoryJSONStartMarker, "")
+	s = strings.ReplaceAll(s, pluginhost.FactoryJSONEndMarker, "")
+	return strings.TrimSpace(s)
 }
 
 func normalizeCitations(raw []pluginhost.ChatCitation) []pluginhost.ChatCitation {

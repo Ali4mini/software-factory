@@ -400,6 +400,75 @@ func (s *Store) ListChatMessages(ctx context.Context, sessionID string, limit in
 	return msgs, nil
 }
 
+// ListRecentChatMessages returns up to the most recent limit messages for sessionID
+// in chronological order (id ASC). When limit <= 0, all messages are returned.
+func (s *Store) ListRecentChatMessages(ctx context.Context, sessionID string, limit int) ([]ChatMessage, error) {
+	if limit <= 0 {
+		return s.ListChatMessages(ctx, sessionID, 0)
+	}
+	if s == nil || s.db == nil {
+		return nil, errors.New("store: database is not initialized")
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, errors.New("store: chat session_id is required")
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, session_id, role, content, citations_json, model, tokens_in, tokens_out, created_at
+		FROM chat_messages
+		WHERE session_id = ?
+		ORDER BY id DESC
+		LIMIT ?`, sessionID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list recent chat messages: %w", err)
+	}
+	defer rows.Close()
+
+	msgs := []ChatMessage{}
+	for rows.Next() {
+		var (
+			m             ChatMessage
+			citationsJSON string
+			createdAtStr  string
+		)
+		if err := rows.Scan(
+			&m.ID,
+			&m.SessionID,
+			&m.Role,
+			&m.Content,
+			&citationsJSON,
+			&m.Model,
+			&m.TokensIn,
+			&m.TokensOut,
+			&createdAtStr,
+		); err != nil {
+			return nil, fmt.Errorf("store: scan recent chat message: %w", err)
+		}
+		if citationsJSON == "" {
+			m.Citations = []ChatCitation{}
+		} else if err := json.Unmarshal([]byte(citationsJSON), &m.Citations); err != nil {
+			return nil, fmt.Errorf("store: unmarshal recent chat citations: %w", err)
+		}
+		if m.Citations == nil {
+			m.Citations = []ChatCitation{}
+		}
+		m.CreatedAt, err = parseTime(createdAtStr)
+		if err != nil {
+			return nil, fmt.Errorf("store: parse recent chat message created_at: %w", err)
+		}
+		msgs = append(msgs, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate recent chat messages: %w", err)
+	}
+
+	for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
+		msgs[i], msgs[j] = msgs[j], msgs[i]
+	}
+	return msgs, nil
+}
+
 // SummarizeLLMUsage aggregates llm_requests recorded at or after since (or all requests when since is zero),
 // returning overall totals along with breakdowns by (provider, model) and by step_name.
 func (s *Store) SummarizeLLMUsage(ctx context.Context, since time.Time) (*LLMUsageSummary, error) {

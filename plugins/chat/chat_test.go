@@ -112,11 +112,41 @@ func TestHandleAgentRun_Parse(t *testing.T) {
 	}
 }
 
-func TestHandleAgentRun_ParseErrors(t *testing.T) {
-	t.Run("missing factory json", func(t *testing.T) {
+func TestHandleAgentRun_ParseFallbackAndErrors(t *testing.T) {
+	t.Run("plain text without markers falls back cleanly", func(t *testing.T) {
 		raw, _ := json.Marshal(pluginhost.AgentRunParams{
 			Mode:           "parse",
-			RawAgentOutput: "plain text without markers",
+			RawAgentOutput: "All 3 runs are healthy.",
+		})
+		resAny, err := handleAgentRun(context.Background(), raw)
+		if err != nil {
+			t.Fatalf("unexpected rpc err: %v", err)
+		}
+		res := resAny.(pluginhost.AgentRunResult)
+		if res.Status != "done" || res.ChatAnswer != "All 3 runs are healthy." {
+			t.Fatalf("got Status=%q ChatAnswer=%q", res.Status, res.ChatAnswer)
+		}
+	})
+
+	t.Run("partial malformed markers are stripped in fallback", func(t *testing.T) {
+		raw, _ := json.Marshal(pluginhost.AgentRunParams{
+			Mode:           "parse",
+			RawAgentOutput: "Here is the summary.\n<<<FACTORY_JSON>>>\n{\"status\":\"done\",",
+		})
+		resAny, err := handleAgentRun(context.Background(), raw)
+		if err != nil {
+			t.Fatalf("unexpected rpc err: %v", err)
+		}
+		res := resAny.(pluginhost.AgentRunResult)
+		if res.Status != "done" || res.ChatAnswer != "Here is the summary." {
+			t.Fatalf("got Status=%q ChatAnswer=%q", res.Status, res.ChatAnswer)
+		}
+	})
+
+	t.Run("empty output fails", func(t *testing.T) {
+		raw, _ := json.Marshal(pluginhost.AgentRunParams{
+			Mode:           "parse",
+			RawAgentOutput: "   ",
 		})
 		resAny, err := handleAgentRun(context.Background(), raw)
 		if err != nil {

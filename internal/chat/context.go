@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -143,80 +144,133 @@ func BuildFactorySnapshot(ctx context.Context, st *store.Store, cfg *config.Conf
 	if st != nil {
 		seenRuns := make(map[string]bool)
 
-		if active, err := st.ListRuns(ctx, store.RunFilter{Status: "running", Limit: 10}); err == nil {
-			for _, r := range active {
-				seenRuns[r.ID] = true
-				snap.ActiveRuns = append(snap.ActiveRuns, hydrateSnapshotRun(ctx, st, r))
-			}
+		active, err := st.ListRuns(ctx, store.RunFilter{Status: "running", Limit: 10})
+		if err != nil {
+			return "", fmt.Errorf("chat snapshot: list active runs: %w", err)
 		}
-		if queued, err := st.ListRuns(ctx, store.RunFilter{Status: "queued", Limit: 10}); err == nil {
-			for _, r := range queued {
+		for _, r := range active {
+			seenRuns[r.ID] = true
+			hr, hErr := hydrateSnapshotRun(ctx, st, r)
+			if hErr != nil {
+				return "", hErr
+			}
+			snap.ActiveRuns = append(snap.ActiveRuns, hr)
+		}
+
+		queued, err := st.ListRuns(ctx, store.RunFilter{Status: "queued", Limit: 10})
+		if err != nil {
+			return "", fmt.Errorf("chat snapshot: list queued runs: %w", err)
+		}
+		for _, r := range queued {
+			if seenRuns[r.ID] {
+				continue
+			}
+			seenRuns[r.ID] = true
+			hr, hErr := hydrateSnapshotRun(ctx, st, r)
+			if hErr != nil {
+				return "", hErr
+			}
+			snap.QueuedRuns = append(snap.QueuedRuns, hr)
+		}
+
+		for _, waitStatus := range []string{"waiting_human", "waiting_quota", "needs_human"} {
+			waiting, err := st.ListRuns(ctx, store.RunFilter{Status: waitStatus, Limit: 5})
+			if err != nil {
+				return "", fmt.Errorf("chat snapshot: list %s runs: %w", waitStatus, err)
+			}
+			for _, r := range waiting {
 				if seenRuns[r.ID] {
 					continue
 				}
 				seenRuns[r.ID] = true
-				snap.QueuedRuns = append(snap.QueuedRuns, hydrateSnapshotRun(ctx, st, r))
-			}
-		}
-		for _, waitStatus := range []string{"waiting_human", "waiting_quota", "needs_human"} {
-			if waiting, err := st.ListRuns(ctx, store.RunFilter{Status: waitStatus, Limit: 5}); err == nil {
-				for _, r := range waiting {
-					if seenRuns[r.ID] {
-						continue
-					}
-					seenRuns[r.ID] = true
-					snap.WaitingRuns = append(snap.WaitingRuns, hydrateSnapshotRun(ctx, st, r))
+				hr, hErr := hydrateSnapshotRun(ctx, st, r)
+				if hErr != nil {
+					return "", hErr
 				}
+				snap.WaitingRuns = append(snap.WaitingRuns, hr)
 			}
 		}
-		if failed, err := st.GetLatestRunByStatus(ctx, "failed"); err == nil && failed != nil {
+
+		failed, err := st.GetLatestRunByStatus(ctx, "failed")
+		if err != nil && !isNotFoundErr(err) {
+			return "", fmt.Errorf("chat snapshot: get latest failed run: %w", err)
+		}
+		if failed != nil {
 			seenRuns[failed.ID] = true
-			hr := hydrateSnapshotRun(ctx, st, *failed)
+			hr, hErr := hydrateSnapshotRun(ctx, st, *failed)
+			if hErr != nil {
+				return "", hErr
+			}
 			snap.LatestFailed = &hr
 		}
-		if preempted, err := st.GetLatestRunByStatus(ctx, "preempted"); err == nil && preempted != nil {
+
+		preempted, err := st.GetLatestRunByStatus(ctx, "preempted")
+		if err != nil && !isNotFoundErr(err) {
+			return "", fmt.Errorf("chat snapshot: get latest preempted run: %w", err)
+		}
+		if preempted != nil {
 			seenRuns[preempted.ID] = true
-			hr := hydrateSnapshotRun(ctx, st, *preempted)
+			hr, hErr := hydrateSnapshotRun(ctx, st, *preempted)
+			if hErr != nil {
+				return "", hErr
+			}
 			snap.LatestPreempted = &hr
 		}
-		if recent, err := st.ListRuns(ctx, store.RunFilter{Limit: 5}); err == nil {
-			for _, r := range recent {
-				if seenRuns[r.ID] {
-					continue
-				}
-				seenRuns[r.ID] = true
-				snap.RecentRuns = append(snap.RecentRuns, hydrateSnapshotRun(ctx, st, r))
+
+		recent, err := st.ListRuns(ctx, store.RunFilter{Limit: 5})
+		if err != nil {
+			return "", fmt.Errorf("chat snapshot: list recent runs: %w", err)
+		}
+		for _, r := range recent {
+			if seenRuns[r.ID] {
+				continue
 			}
+			seenRuns[r.ID] = true
+			hr, hErr := hydrateSnapshotRun(ctx, st, r)
+			if hErr != nil {
+				return "", hErr
+			}
+			snap.RecentRuns = append(snap.RecentRuns, hr)
 		}
 
-		if events, err := st.ListRecentEvents(ctx, maxRecentEvents); err == nil {
-			for _, ev := range events {
-				payload, cut := store.TruncateInlinePreview(strings.TrimSpace(ev.PayloadJSON), maxEventPayloadBytes)
-				if cut {
-					payload += "..."
-				}
-				snap.RecentEvents = append(snap.RecentEvents, SnapshotEvent{
-					ID:        ev.ID,
-					RunID:     ev.RunID,
-					StepID:    ev.StepID,
-					EventType: ev.EventType,
-					ActorType: ev.ActorType,
-					ActorID:   ev.ActorID,
-					Payload:   payload,
-					CreatedAt: ev.CreatedAt,
-				})
+		events, err := st.ListRecentEvents(ctx, maxRecentEvents)
+		if err != nil {
+			return "", fmt.Errorf("chat snapshot: list recent events: %w", err)
+		}
+		for _, ev := range events {
+			payload, cut := store.TruncateInlinePreview(strings.TrimSpace(ev.PayloadJSON), maxEventPayloadBytes)
+			if cut {
+				payload += "..."
 			}
+			snap.RecentEvents = append(snap.RecentEvents, SnapshotEvent{
+				ID:        ev.ID,
+				RunID:     ev.RunID,
+				StepID:    ev.StepID,
+				EventType: ev.EventType,
+				ActorType: ev.ActorType,
+				ActorID:   ev.ActorID,
+				Payload:   payload,
+				CreatedAt: ev.CreatedAt,
+			})
 		}
 
-		if u24, err := st.SummarizeLLMUsage(ctx, now.Add(-24*time.Hour)); err == nil {
-			snap.LLMUsage24h = u24
+		u24, err := st.SummarizeLLMUsage(ctx, now.Add(-24*time.Hour))
+		if err != nil {
+			return "", fmt.Errorf("chat snapshot: summarize 24h llm usage: %w", err)
 		}
-		if u7d, err := st.SummarizeLLMUsage(ctx, now.Add(-7*24*time.Hour)); err == nil {
-			snap.LLMUsage7d = u7d
+		snap.LLMUsage24h = u24
+
+		u7d, err := st.SummarizeLLMUsage(ctx, now.Add(-7*24*time.Hour))
+		if err != nil {
+			return "", fmt.Errorf("chat snapshot: summarize 7d llm usage: %w", err)
 		}
-		if knobs, err := st.ListKnobs(ctx); err == nil {
-			snap.RuntimeKnobs = knobs
+		snap.LLMUsage7d = u7d
+
+		knobs, err := st.ListKnobs(ctx)
+		if err != nil {
+			return "", fmt.Errorf("chat snapshot: list runtime knobs: %w", err)
 		}
+		snap.RuntimeKnobs = knobs
 	}
 
 	if plugins != nil && cfg != nil && strings.TrimSpace(cfg.Project.Repo) != "" {
@@ -259,7 +313,7 @@ func BuildFactorySnapshot(ctx context.Context, st *store.Store, cfg *config.Conf
 	return marshalBoundedSnapshot(&snap)
 }
 
-func hydrateSnapshotRun(ctx context.Context, st *store.Store, r store.Run) SnapshotRun {
+func hydrateSnapshotRun(ctx context.Context, st *store.Store, r store.Run) (SnapshotRun, error) {
 	sr := SnapshotRun{
 		ID:               r.ID,
 		IssueNumber:      r.IssueNumber,
@@ -282,75 +336,145 @@ func hydrateSnapshotRun(ctx context.Context, st *store.Store, r store.Run) Snaps
 		FinishedAt:       r.FinishedAt,
 	}
 
-	if steps, err := st.ListSteps(ctx, r.ID); err == nil {
-		for _, step := range steps {
-			summary, cut := store.TruncateInlinePreview(strings.TrimSpace(step.SummaryJSON), maxStepSummaryBytes)
-			if cut {
-				summary += "..."
-			}
-			sr.Steps = append(sr.Steps, SnapshotStep{
-				ID:        step.ID,
-				StepName:  step.StepName,
-				TierIndex: step.TierIndex,
-				Round:     step.Round,
-				Status:    step.Status,
-				Harness:   step.Harness,
-				Model:     step.Model,
-				Summary:   summary,
-			})
+	steps, err := st.ListSteps(ctx, r.ID)
+	if err != nil {
+		return SnapshotRun{}, fmt.Errorf("chat snapshot: list steps for %s: %w", r.ID, err)
+	}
+	for _, step := range steps {
+		summary, cut := store.TruncateInlinePreview(strings.TrimSpace(step.SummaryJSON), maxStepSummaryBytes)
+		if cut {
+			summary += "..."
 		}
+		sr.Steps = append(sr.Steps, SnapshotStep{
+			ID:        step.ID,
+			StepName:  step.StepName,
+			TierIndex: step.TierIndex,
+			Round:     step.Round,
+			Status:    step.Status,
+			Harness:   step.Harness,
+			Model:     step.Model,
+			Summary:   summary,
+		})
 	}
 
-	if arts, err := st.ListArtifacts(ctx, r.ID); err == nil {
-		for _, a := range arts {
-			sr.Artifacts = append(sr.Artifacts, SnapshotArtifact{
-				ID:          a.ID,
-				StepID:      a.StepID,
-				Kind:        a.Kind,
-				ContentPath: a.ContentPath,
-			})
-		}
+	arts, err := st.ListArtifacts(ctx, r.ID)
+	if err != nil {
+		return SnapshotRun{}, fmt.Errorf("chat snapshot: list artifacts for %s: %w", r.ID, err)
+	}
+	for _, a := range arts {
+		sr.Artifacts = append(sr.Artifacts, SnapshotArtifact{
+			ID:          a.ID,
+			StepID:      a.StepID,
+			Kind:        a.Kind,
+			ContentPath: a.ContentPath,
+		})
 	}
 
-	return sr
+	return sr, nil
 }
 
 func marshalBoundedSnapshot(snap *FactorySnapshot) (string, error) {
 	if snap == nil {
 		return "{}", nil
 	}
-	raw, err := json.Marshal(snap)
-	if err != nil {
-		return "", err
-	}
-	if len(raw) <= maxSnapshotBytes {
-		return string(raw), nil
+	fits := func() (string, bool, error) {
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			return "", false, err
+		}
+		return string(raw), len(raw) <= maxSnapshotBytes, nil
 	}
 
-	// Progressively trim lower-priority sections to fit within maxSnapshotBytes.
+	if out, ok, err := fits(); err != nil || ok {
+		return out, err
+	}
+
+	// Progressively trim lower-priority sections to fit within maxSnapshotBytes
+	// while always returning valid JSON.
 	for len(snap.RecentEvents) > 5 {
 		snap.RecentEvents = snap.RecentEvents[:len(snap.RecentEvents)/2]
-		if raw, err = json.Marshal(snap); err == nil && len(raw) <= maxSnapshotBytes {
-			return string(raw), nil
+		if out, ok, err := fits(); err != nil || ok {
+			return out, err
 		}
 	}
-	if len(snap.GitHubItems) > 5 {
-		snap.GitHubItems = snap.GitHubItems[:5]
-		if raw, err = json.Marshal(snap); err == nil && len(raw) <= maxSnapshotBytes {
-			return string(raw), nil
+	for len(snap.GitHubItems) > 5 {
+		snap.GitHubItems = snap.GitHubItems[:len(snap.GitHubItems)/2]
+		if out, ok, err := fits(); err != nil || ok {
+			return out, err
 		}
 	}
 	snap.RecentRuns = nil
-	if raw, err = json.Marshal(snap); err == nil && len(raw) <= maxSnapshotBytes {
-		return string(raw), nil
+	if out, ok, err := fits(); err != nil || ok {
+		return out, err
 	}
 	snap.RecentEvents = nil
-	if raw, err = json.Marshal(snap); err == nil && len(raw) <= maxSnapshotBytes {
-		return string(raw), nil
+	if out, ok, err := fits(); err != nil || ok {
+		return out, err
+	}
+	snap.GitHubItems = nil
+	if out, ok, err := fits(); err != nil || ok {
+		return out, err
 	}
 
-	truncated, _ := store.TruncateInlinePreview(string(raw), maxSnapshotBytes)
-	return truncated, nil
+	stripRunDetails := func(runs []SnapshotRun) {
+		for i := range runs {
+			runs[i].Artifacts = nil
+			for j := range runs[i].Steps {
+				runs[i].Steps[j].Summary = ""
+			}
+		}
+	}
+	stripRunDetails(snap.WaitingRuns)
+	stripRunDetails(snap.QueuedRuns)
+	stripRunDetails(snap.ActiveRuns)
+	if snap.LatestFailed != nil {
+		snap.LatestFailed.Artifacts = nil
+		for j := range snap.LatestFailed.Steps {
+			snap.LatestFailed.Steps[j].Summary = ""
+		}
+	}
+	if snap.LatestPreempted != nil {
+		snap.LatestPreempted.Artifacts = nil
+		for j := range snap.LatestPreempted.Steps {
+			snap.LatestPreempted.Steps[j].Summary = ""
+		}
+	}
+	if out, ok, err := fits(); err != nil || ok {
+		return out, err
+	}
+
+	snap.Config = nil
+	if out, ok, err := fits(); err != nil || ok {
+		return out, err
+	}
+	snap.RuntimeKnobs = nil
+	snap.LLMUsage7d = nil
+	snap.LLMUsage24h = nil
+	if out, ok, err := fits(); err != nil || ok {
+		return out, err
+	}
+
+	for _, list := range []*[]SnapshotRun{&snap.WaitingRuns, &snap.QueuedRuns, &snap.ActiveRuns} {
+		for len(*list) > 0 {
+			if len(*list) == 1 {
+				*list = nil
+			} else {
+				*list = (*list)[:len(*list)/2]
+			}
+			if out, ok, err := fits(); err != nil || ok {
+				return out, err
+			}
+		}
+	}
+
+	snap.LatestPreempted = nil
+	if out, ok, err := fits(); err != nil || ok {
+		return out, err
+	}
+	snap.LatestFailed = nil
+	snap.GitHubError = ""
+	out, _, err := fits()
+	return out, err
 }
 
 func redactConfigSecrets(cfg *config.Config) *config.Config {

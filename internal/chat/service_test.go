@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -425,5 +426,158 @@ func TestService_SendMessage_Errors(t *testing.T) {
 	}
 	if _, err := svc.SendMessage(ctx, SendMessageRequest{SessionID: "missing-id", Content: "hi"}); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for missing session, got %v", err)
+	}
+}
+
+func TestMarshalBoundedSnapshot_Over32KiBRemainsValidJSON(t *testing.T) {
+	bigText := strings.Repeat("x", 4000)
+	snap := &FactorySnapshot{
+		GeneratedAt: time.Now().UTC(),
+		GitHubError: "non-fatal notice",
+	}
+	for i := 0; i < 15; i++ {
+		snap.ActiveRuns = append(snap.ActiveRuns, SnapshotRun{
+			ID:         fmt.Sprintf("run-%d", i),
+			IssueTitle: bigText,
+			Steps: []SnapshotStep{
+				{ID: fmt.Sprintf("step-%d", i), StepName: "verify", Summary: bigText},
+			},
+			Artifacts: []SnapshotArtifact{
+				{ID: fmt.Sprintf("art-%d", i), Kind: "raw_output", ContentPath: "/tmp/" + bigText},
+			},
+		})
+		snap.RecentEvents = append(snap.RecentEvents, SnapshotEvent{
+			ID:        int64(i + 1),
+			EventType: "step_failed",
+			Payload:   bigText,
+		})
+		snap.GitHubItems = append(snap.GitHubItems, SnapshotGitHubItem{
+			Type:        "issue",
+			IssueNumber: i + 1,
+			Title:       bigText,
+		})
+	}
+
+	out, err := marshalBoundedSnapshot(snap)
+	if err != nil {
+		t.Fatalf("marshalBoundedSnapshot: %v", err)
+	}
+	if len(out) > maxSnapshotBytes {
+		t.Fatalf("len(out) = %d, want <= %d", len(out), maxSnapshotBytes)
+	}
+	if !json.Valid([]byte(out)) {
+		t.Fatalf("marshalBoundedSnapshot produced invalid JSON")
+	}
+}
+
+func TestBuildFactorySnapshot_PropagatesStoreErrors(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "closed.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	_ = st.Close()
+
+	if _, err := BuildFactorySnapshot(context.Background(), st, &config.Config{}, nil); err == nil {
+		t.Fatal("expected error when store is closed")
+	}
+}
+
+func TestService_SendMessage_UsesMostRecentHistoryTurns(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	sess, err := st.CreateChatSession(ctx, store.ChatSession{Title: "Long chat"})
+	if err != nil {
+		t.Fatalf("CreateChatSession: %v", err)
+	}
+	for i := 1; i <= 25; i++ {
+		role := store.ChatRoleUser
+		if i%2 == 0 {
+			role = store.ChatRoleAssistant
+		}
+		if _, err := st.AppendChatMessage(ctx, store.ChatMessage{
+			SessionID: sess.ID,
+			Role:      role,
+			Content:   fmt.Sprintf("msg-%02d", i),
+		}); err != nil {
+			t.Fatalf("AppendChatMessage(%d): %v", i, err)
+		}
+	}
+
+	var gotHistory []pluginhost.ChatTurn
+	plugins := &stubPluginCaller{
+		fn: func(_ context.Context, pluginName, method string, params, out any) error {
+			p := params.(pluginhost.AgentRunParams)
+			switch p.Mode {
+			case "prepare":
+				gotHistory = p.ChatHistory
+				b, _ := json.Marshal(pluginhost.AgentRunResult{Status: "done", Prompt: "prompt"})
+				return json.Unmarshal(b, out)
+			case "parse":
+				b, _ := json.Marshal(pluginhost.AgentRunResult{Status: "done", ChatAnswer: "ok"})
+				return json.Unmarshal(b, out)
+			default:
+				return errors.New("unexpected mode")
+			}
+		},
+	}
+
+	svc := NewService(ServiceDeps{
+		Store:   st,
+		Config:  &config.Config{},
+		Plugins: plugins,
+		Runner: HarnessRunnerFunc(func(_ context.Context, _ HarnessRequest) (HarnessResponse, error) {
+			return HarnessResponse{Output: "ok"}, nil
+		}),
+	})
+
+	if _, err := svc.SendMessage(ctx, SendMessageRequest{
+		SessionID: sess.ID,
+		Content:   "latest question",
+	}); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	if len(gotHistory) != maxHistoryTurns {
+		t.Fatalf("len(gotHistory) = %d, want %d", len(gotHistory), maxHistoryTurns)
+	}
+	if gotHistory[0].Content != "msg-06" || gotHistory[len(gotHistory)-1].Content != "msg-25" {
+		t.Fatalf("history range = [%q .. %q], want [msg-06 .. msg-25]", gotHistory[0].Content, gotHistory[len(gotHistory)-1].Content)
+	}
+}
+
+func TestSanitizeReadOnlyCmdArgsAndExtractStreamText(t *testing.T) {
+	cleaned := sanitizeReadOnlyCmdArgs([]string{
+		"codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--force", "--json", "-",
+	})
+	for _, a := range cleaned {
+		if a == "--dangerously-bypass-approvals-and-sandbox" || a == "--force" {
+			t.Fatalf("unsafe flag %q was not stripped: %v", a, cleaned)
+		}
+	}
+	if len(cleaned) != 4 {
+		t.Fatalf("cleaned = %v, want 4 args", cleaned)
+	}
+
+	cases := []struct {
+		name      string
+		line      string
+		wantText  string
+		wantFrame bool
+	}{
+		{"plain text", "Hello operator\n", "", false},
+		{"codex metadata frame", `{"type":"thread.started","thread_id":"t1"}` + "\n", "", true},
+		{"codex agent message", `{"type":"item.completed","item":{"type":"agent_message","text":"All good"}}` + "\n", "All good", true},
+		{"claude delta", `{"type":"content_block_delta","delta":{"type":"text_delta","text":"chunk"}}` + "\n", "chunk", true},
+		{"claude message", `{"type":"assistant","message":{"content":[{"type":"text","text":"Hi"}]}}` + "\n", "Hi", true},
+		{"claude result", `{"type":"result","result":"Done"}` + "\n", "Done", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotText, gotFrame := extractStreamText(tc.line)
+			if gotFrame != tc.wantFrame || gotText != tc.wantText {
+				t.Fatalf("extractStreamText(%q) = (%q, %v), want (%q, %v)", tc.line, gotText, gotFrame, tc.wantText, tc.wantFrame)
+			}
+		})
 	}
 }

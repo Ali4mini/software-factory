@@ -3,6 +3,7 @@ package chat
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -183,7 +184,7 @@ func (r *ExecHarnessRunner) Run(ctx context.Context, req HarnessRequest) (Harnes
 		PromptFile:      promptPath,
 		Model:           req.Model,
 		ReasoningEffort: req.ReasoningEffort,
-		HarnessArgs:     req.HarnessArgs,
+		HarnessArgs:     sanitizeReadOnlyCmdArgs(req.HarnessArgs),
 		WorkDir:         workDir,
 		MaxTurns:        1,
 		ProxyBaseURL:    req.ProxyBaseURL,
@@ -210,6 +211,7 @@ func (r *ExecHarnessRunner) Run(ctx context.Context, req HarnessRequest) (Harnes
 			return HarnessResponse{}, fmt.Errorf("build chat harness command: %w", buildErr)
 		}
 	}
+	cmdArgs = sanitizeReadOnlyCmdArgs(cmdArgs)
 	if len(cmdArgs) == 0 {
 		return HarnessResponse{}, errors.New("chat harness command is empty")
 	}
@@ -237,17 +239,43 @@ func (r *ExecHarnessRunner) Run(ctx context.Context, req HarnessRequest) (Harnes
 	readWG.Add(1)
 	go func() {
 		defer readWG.Done()
+		var lineBuf bytes.Buffer
 		buf := make([]byte, 4096)
+		emitLine := func(line string) {
+			if req.OnChunk == nil {
+				return
+			}
+			if text, isFrame := extractStreamText(line); isFrame {
+				if text != "" {
+					req.OnChunk(text)
+				}
+			} else if line != "" {
+				req.OnChunk(line)
+			}
+		}
 		for {
 			n, rErr := stdoutPipe.Read(buf)
 			if n > 0 {
-				chunk := string(buf[:n])
 				stdoutBuf.Write(buf[:n])
 				if req.OnChunk != nil {
-					req.OnChunk(chunk)
+					lineBuf.Write(buf[:n])
+					for {
+						data := lineBuf.Bytes()
+						idx := bytes.IndexByte(data, '\n')
+						if idx < 0 {
+							break
+						}
+						line := string(data[:idx+1])
+						lineBuf.Next(idx + 1)
+						emitLine(line)
+					}
 				}
 			}
 			if rErr != nil {
+				if req.OnChunk != nil && lineBuf.Len() > 0 {
+					emitLine(lineBuf.String())
+					lineBuf.Reset()
+				}
 				if !errors.Is(rErr, io.EOF) {
 					readErr = rErr
 				}
@@ -385,7 +413,7 @@ func (s *Service) SendMessage(ctx context.Context, req SendMessageRequest) (*Sen
 		}
 	}
 
-	priorMsgs, err := s.store.ListChatMessages(ctx, sess.ID, maxHistoryTurns)
+	priorMsgs, err := s.store.ListRecentChatMessages(ctx, sess.ID, maxHistoryTurns)
 	if err != nil {
 		return nil, fmt.Errorf("chat: list history: %w", err)
 	}
@@ -466,22 +494,14 @@ func (s *Service) SendMessage(ctx context.Context, req SendMessageRequest) (*Sen
 		return nil, fmt.Errorf("chat: parse output: %w", err)
 	}
 
-	var (
-		answer    string
-		citations []store.ChatCitation
-	)
-	if parseRes.Status == "done" {
-		answer = strings.TrimSpace(parseRes.ChatAnswer)
-		if answer == "" {
-			answer = strings.TrimSpace(parseRes.Summary)
-		}
-		citations = toStoreCitations(parseRes.ChatCitations)
-	} else if parseRes.Status == "failed" && strings.TrimSpace(hRes.Output) != "" && strings.Contains(parseRes.Summary, "failed to parse chat output") {
-		// Graceful fallback if the underlying model omitted <<<FACTORY_JSON>>> markers.
-		answer = strings.TrimSpace(hRes.Output)
-	} else {
+	if parseRes.Status != "done" {
 		return nil, fmt.Errorf("chat: plugin parse failed: %s", parseRes.Summary)
 	}
+	answer := strings.TrimSpace(parseRes.ChatAnswer)
+	if answer == "" {
+		answer = strings.TrimSpace(parseRes.Summary)
+	}
+	citations := toStoreCitations(parseRes.ChatCitations)
 
 	assistantMsg, err := s.store.AppendChatMessage(ctx, store.ChatMessage{
 		SessionID: sess.ID,
@@ -566,4 +586,91 @@ func deriveSessionTitle(content string) string {
 	}
 	title, _ := store.TruncateInlinePreview(trimmed, maxTitleLen)
 	return strings.TrimSpace(title) + "..."
+}
+
+func sanitizeReadOnlyCmdArgs(args []string) []string {
+	if len(args) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		trimmed := strings.TrimSpace(a)
+		if trimmed == "--dangerously-bypass-approvals-and-sandbox" || trimmed == "--force" {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// extractStreamText inspects a single stdout line from a harness CLI. If the
+// line is a JSON/NDJSON protocol frame, it returns (extractedText, true) where
+// extractedText may be empty for non-content metadata frames. Plain text lines
+// return ("", false) so the caller can emit the raw line as-is.
+func extractStreamText(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || trimmed[0] != '{' {
+		return "", false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+		return "", false
+	}
+
+	// 1. Streaming delta objects: {"delta": "..."} or {"delta": {"text": "..."}}
+	if delta, ok := obj["delta"]; ok {
+		switch d := delta.(type) {
+		case string:
+			return d, true
+		case map[string]any:
+			if t, ok := d["text"].(string); ok {
+				return t, true
+			}
+		}
+	}
+	// 2. Claude content_block / content_block_delta
+	if cb, ok := obj["content_block"].(map[string]any); ok {
+		if t, ok := cb["text"].(string); ok {
+			return t, true
+		}
+	}
+	// 3. Codex item.completed / item: {"item": {"type": "agent_message", "text": "..."}}
+	if item, ok := obj["item"].(map[string]any); ok {
+		itemType, _ := item["type"].(string)
+		if itemType == "agent_message" || itemType == "message" || itemType == "" {
+			if t, ok := item["text"].(string); ok {
+				return t, true
+			}
+		}
+	}
+	// 4. OpenCode / Pi part.text
+	if part, ok := obj["part"].(map[string]any); ok {
+		if t, ok := part["text"].(string); ok {
+			return t, true
+		}
+	}
+	// 5. Claude message.content[].text
+	if msg, ok := obj["message"].(map[string]any); ok {
+		if parts, ok := msg["content"].([]any); ok {
+			var b strings.Builder
+			for _, p := range parts {
+				if pm, ok := p.(map[string]any); ok {
+					if t, ok := pm["text"].(string); ok {
+						b.WriteString(t)
+					}
+				}
+			}
+			if b.Len() > 0 {
+				return b.String(), true
+			}
+		}
+	}
+	// 6. Top-level result / text (e.g., Claude final JSON or generic text event)
+	if res, ok := obj["result"].(string); ok && res != "" {
+		return res, true
+	}
+	if txt, ok := obj["text"].(string); ok && txt != "" {
+		return txt, true
+	}
+	return "", true
 }

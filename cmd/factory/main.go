@@ -276,7 +276,7 @@ func runServe(args []string, stderr io.Writer) error {
 			env    []string
 		}{name: "retro", binary: "factory-plugin-retro"})
 	}
-	if isBuiltinChatPlugin(cfg.Chat.Plugin) {
+	if cfg.Chat.Enabled && isBuiltinChatPlugin(cfg.Chat.Plugin) {
 		builtinPlugins = append(builtinPlugins, struct {
 			name   string
 			binary string
