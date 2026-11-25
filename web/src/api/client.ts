@@ -270,6 +270,7 @@ export interface VerifyConfig {
 export interface ModelTier {
   model: string;
   harness?: string;
+  reasoning_effort?: string;
 }
 
 export interface RoleConfig {
@@ -301,11 +302,79 @@ export interface RetroConfig {
   plugin: string;
   harness: string;
   model: string;
+  reasoning_effort?: string;
   scan_cron: string;
   pr_cron: string;
   max_prs_per_week: number;
   min_occurrences: number;
   core_repo: string;
+}
+
+export interface HarnessCapability {
+  id: string;
+  label: string;
+  available: boolean;
+  reason?: string;
+  models: string[];
+  supports_reasoning_effort: boolean;
+  reasoning_efforts?: string[];
+}
+
+export interface CapabilitiesResponse {
+  harnesses: HarnessCapability[];
+}
+
+export interface SubscriptionWindow {
+  id: string;
+  label: string;
+  used_percent: number;
+  limit_window_seconds?: number;
+  reset_after_seconds?: number;
+  reset_at?: number;
+}
+
+export interface SubscriptionUsage {
+  provider: string;
+  label: string;
+  plan_type?: string;
+  allowed: boolean;
+  limit_reached: boolean;
+  windows: SubscriptionWindow[];
+  fetched_at: string;
+  error?: string;
+}
+
+export interface SubscriptionUsageResponse {
+  subscriptions: SubscriptionUsage[];
+}
+
+export interface CleanRerunResponse {
+  run_id: string;
+  source_run_id: string;
+  status: string;
+}
+
+export interface LiveLogEntry {
+  seq: number;
+  run_id: string;
+  step_id?: string;
+  step_name?: string;
+  stream: "stdout" | "stderr" | "system" | string;
+  text: string;
+  timestamp: string;
+}
+
+export interface LiveLogSnapshot {
+  run_id: string;
+  step_id?: string;
+  step_name?: string;
+  harness?: string;
+  model?: string;
+  active: boolean;
+  exit_code?: number;
+  started_at?: string;
+  ended_at?: string;
+  entries: LiveLogEntry[];
 }
 
 export interface PreemptionConfig {
@@ -748,6 +817,15 @@ export class FactoryAPIClient {
     );
   }
 
+  cleanRerunRun(runId: string): Promise<CleanRerunResponse> {
+    return this.request<CleanRerunResponse>(
+      `/api/v1/runs/${encodeURIComponent(runId)}/clean-rerun`,
+      {
+        method: "POST",
+      }
+    );
+  }
+
   answerGate(runId: string, answer: string): Promise<Run> {
     return this.request<Run>(
       `/api/v1/runs/${encodeURIComponent(runId)}/answer`,
@@ -797,6 +875,14 @@ export class FactoryAPIClient {
 
   fetchConfig(): Promise<ConfigResponse> {
     return this.request<ConfigResponse>("/api/v1/config");
+  }
+
+  fetchCapabilities(): Promise<CapabilitiesResponse> {
+    return this.request<CapabilitiesResponse>("/api/v1/capabilities");
+  }
+
+  fetchSubscriptionUsage(): Promise<SubscriptionUsageResponse> {
+    return this.request<SubscriptionUsageResponse>("/api/v1/subscription-usage");
   }
 
   updateConfig(payload: ConfigUpdatePayload): Promise<ConfigResponse> {
@@ -901,6 +987,8 @@ export const getRunArtifactUrl = (
 export const cancelRun = (runId: string) => defaultAPIClient.cancelRun(runId);
 export const rerunRun = (runId: string, startTier?: number) =>
   defaultAPIClient.rerunRun(runId, startTier);
+export const cleanRerunRun = (runId: string) =>
+  defaultAPIClient.cleanRerunRun(runId);
 export const answerGate = (runId: string, answer: string) =>
   defaultAPIClient.answerGate(runId, answer);
 export const submitTask = (payload: SubmitRequest) =>
@@ -912,6 +1000,9 @@ export const fetchKnobs = () => defaultAPIClient.fetchKnobs();
 export const updateKnob = (key: string, value: number) =>
   defaultAPIClient.updateKnob(key, value);
 export const fetchConfig = () => defaultAPIClient.fetchConfig();
+export const fetchCapabilities = () => defaultAPIClient.fetchCapabilities();
+export const fetchSubscriptionUsage = () =>
+  defaultAPIClient.fetchSubscriptionUsage();
 export const updateConfig = (payload: ConfigUpdatePayload) =>
   defaultAPIClient.updateConfig(payload);
 export const fetchSandboxStatus = () => defaultAPIClient.fetchSandboxStatus();

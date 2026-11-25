@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   ExternalLink,
   GitBranch,
@@ -14,16 +15,21 @@ import {
 import {
   CrewConfig,
   Run,
+  SubscriptionUsage,
   WidgetPanel,
   fetchRuns,
+  fetchSubscriptionUsage,
   fetchWidgets,
 } from "../api/client";
+import { LiveAgentDrawer } from "../components/LiveAgentDrawer";
 import { PipelineProgress } from "../components/PipelineProgress";
 import { StatusPill } from "../components/StatusPill";
 import {
   autoMergeStatus,
+  formatCostOrSubscription,
   formatCostUSD,
   formatDuration,
+  formatResetCountdown,
   formatTokenCount,
   sanitizeExternalUrl,
 } from "../utils/format";
@@ -236,9 +242,13 @@ export function RunsPage({
   const [runsError, setRunsError] = useState<string | null>(null);
 
   const [widgets, setWidgets] = useState<WidgetPanel[]>([]);
+  const [subscriptions, setSubscriptions] = useState<SubscriptionUsage[]>([]);
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [riskFilter, setRiskFilter] = useState<string>("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
+  const [liveRun, setLiveRun] = useState<{ id: string; title?: string } | null>(
+    null
+  );
 
   useEffect(() => {
     if (propRuns !== undefined) {
@@ -290,14 +300,30 @@ export function RunsPage({
           setWidgets([]);
         }
       });
+    fetchSubscriptionUsage()
+      .then((res) => {
+        if (!cancelled) {
+          setSubscriptions(res.subscriptions ?? []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSubscriptions([]);
+        }
+      });
     return () => {
       cancelled = true;
     };
   }, [refreshTrigger]);
 
+  const waitingRuns = useMemo(
+    () => localRuns.filter((r) => r.status === "waiting_human"),
+    [localRuns]
+  );
+
   const filteredRuns = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return localRuns.filter((run) => {
+    const matched = localRuns.filter((run) => {
       if (statusFilter !== "all" && run.status !== statusFilter) {
         return false;
       }
@@ -313,6 +339,12 @@ export function RunsPage({
         String(run.issue_number).includes(q) ||
         run.branch.toLowerCase().includes(q)
       );
+    });
+    // Pin runs waiting on the user to the top so they are immediately noticeable.
+    return [...matched].sort((a, b) => {
+      const aWait = a.status === "waiting_human" ? 0 : 1;
+      const bWait = b.status === "waiting_human" ? 0 : 1;
+      return aWait - bWait;
     });
   }, [localRuns, statusFilter, riskFilter, searchQuery]);
 
@@ -465,15 +497,100 @@ export function RunsPage({
         </div>
 
         <div className="rounded-xl border border-[#26262A] bg-[#131316] p-4">
-          <div className="text-[11px] font-medium uppercase tracking-wider text-[#71717A]">
-            Spend Today
-          </div>
-          <div className="mt-1.5 font-mono text-xl font-semibold tabular-nums text-[#EDEDED]">
-            {formatCostUSD(stats.spendTodayUSD)}
-          </div>
-          <div className="mt-1 font-mono text-[11px] tabular-nums text-[#71717A]">
-            Total: {formatCostUSD(stats.totalCostUSD)}
-          </div>
+          {subscriptions.length > 0 && stats.totalCostUSD <= 0 ? (
+            (() => {
+              const sub = subscriptions[0];
+              const primary = sub.windows[0];
+              const secondary = sub.windows[1];
+              return (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium uppercase tracking-wider text-[#71717A]">
+                      Subscription Usage
+                    </span>
+                    <span className="font-mono text-[10px] text-[#A1A1AA]">
+                      {sub.label}
+                    </span>
+                  </div>
+                  {sub.error ? (
+                    <div className="mt-1.5 text-xs text-[#FBBF24]">
+                      {sub.error}
+                    </div>
+                  ) : primary ? (
+                    (() => {
+                      const remaining = Math.min(
+                        100,
+                        Math.max(0, Math.round(100 - primary.used_percent))
+                      );
+                      const secondaryRemaining = secondary
+                        ? Math.min(
+                            100,
+                            Math.max(0, Math.round(100 - secondary.used_percent))
+                          )
+                        : null;
+                      return (
+                        <>
+                          <div className="mt-1.5 flex items-baseline gap-2">
+                            <span
+                              className={`font-mono text-2xl font-semibold tabular-nums ${
+                                sub.limit_reached || remaining <= 10
+                                  ? "text-[#F87171]"
+                                  : remaining <= 30
+                                    ? "text-[#FBBF24]"
+                                    : "text-[#B4F224]"
+                              }`}
+                            >
+                              {remaining}% left
+                            </span>
+                            <span className="font-mono text-[11px] text-[#A1A1AA]">
+                              {primary.label}
+                            </span>
+                          </div>
+                          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[#26262A]">
+                            <div
+                              className={`h-full rounded-full transition-all ${
+                                sub.limit_reached || remaining <= 10
+                                  ? "bg-[#F87171]"
+                                  : remaining <= 30
+                                    ? "bg-[#FBBF24]"
+                                    : "bg-[#B4F224]"
+                              }`}
+                              style={{
+                                width: `${remaining}%`,
+                              }}
+                            />
+                          </div>
+                          <div className="mt-1 font-mono text-[11px] tabular-nums text-[#71717A]">
+                            {secondary && secondaryRemaining !== null
+                              ? `${secondaryRemaining}% left ${secondary.label} · `
+                              : ""}
+                            resets in{" "}
+                            {formatResetCountdown(primary.reset_after_seconds)}
+                          </div>
+                        </>
+                      );
+                    })()
+                  ) : (
+                    <div className="mt-1.5 font-mono text-sm text-[#A1A1AA]">
+                      Connected
+                    </div>
+                  )}
+                </>
+              );
+            })()
+          ) : (
+            <>
+              <div className="text-[11px] font-medium uppercase tracking-wider text-[#71717A]">
+                Spend Today
+              </div>
+              <div className="mt-1.5 font-mono text-xl font-semibold tabular-nums text-[#EDEDED]">
+                {formatCostUSD(stats.spendTodayUSD)}
+              </div>
+              <div className="mt-1 font-mono text-[11px] tabular-nums text-[#71717A]">
+                Total: {formatCostUSD(stats.totalCostUSD)}
+              </div>
+            </>
+          )}
         </div>
       </div>
 
@@ -568,6 +685,45 @@ export function RunsPage({
       {runsError && (
         <div className="rounded-xl border border-[#F87171]/35 bg-[#F87171]/10 px-4 py-3 text-xs text-[#F87171]">
           {runsError}
+        </div>
+      )}
+
+      {waitingRuns.length > 0 && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#B4F224]/45 bg-[#B4F224]/[0.08] px-4 py-3"
+        >
+          <div className="flex items-center gap-2.5">
+            <span className="inline-flex h-2.5 w-2.5 shrink-0 rounded-full bg-[#B4F224] animate-pulse" />
+            <div>
+              <div className="text-xs font-semibold text-[#EDEDED]">
+                {waitingRuns.length === 1
+                  ? `1 run is waiting for your input (#${waitingRuns[0].issue_number})`
+                  : `${waitingRuns.length} runs are waiting for your input`}
+              </div>
+              <div className="text-[11px] text-[#A1A1AA]">
+                {waitingRuns[0].issue_title || waitingRuns[0].id}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            {statusFilter !== "waiting_human" && (
+              <button
+                type="button"
+                onClick={() => setStatusFilter("waiting_human")}
+                className="rounded-lg border border-[#B4F224]/40 bg-[#0E0E10] px-2.5 py-1 text-xs font-medium text-[#B4F224] transition-colors hover:bg-[#B4F224]/15"
+              >
+                Show waiting ({waitingRuns.length})
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onSelectRun(waitingRuns[0].id)}
+              className="rounded-lg bg-[#B4F224] px-3 py-1 text-xs font-semibold text-[#0A0A0B] transition-colors hover:bg-[#c6fa47]"
+            >
+              Respond now →
+            </button>
+          </div>
         </div>
       )}
 
@@ -673,13 +829,31 @@ export function RunsPage({
                   }`}
                 >
                   {/* Column 1: Status */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 xl:block xl:space-y-1">
-                    <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 xl:block xl:space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
                       <StatusPill status={run.status} />
                       {isWaitingHuman && (
-                        <span className="font-mono text-[10px] font-semibold text-[#B4F224] xl:hidden">
-                          Decision needed →
+                        <span className="inline-flex items-center gap-1 rounded border border-[#B4F224]/50 bg-[#B4F224]/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide text-[#B4F224]">
+                          <span className="h-1.5 w-1.5 rounded-full bg-[#B4F224] animate-pulse" />
+                          Action needed
                         </span>
+                      )}
+                      {run.status === "running" && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setLiveRun({
+                              id: run.id,
+                              title:
+                                run.issue_title || `Issue #${run.issue_number}`,
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-[#4ADE80]/40 bg-[#4ADE80]/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#4ADE80] transition-colors hover:bg-[#4ADE80]/20"
+                        >
+                          <Activity className="h-2.5 w-2.5" />
+                          <span>Watch Live</span>
+                        </button>
                       )}
                     </div>
                     <div className="font-mono text-[10px] text-[#71717A] xl:block">
@@ -766,7 +940,10 @@ export function RunsPage({
                         : "—"}
                     </div>
                     <div className="text-[11px] text-[#71717A]">
-                      {formatCostUSD(run.estimated_cost_usd ?? 0)}
+                      {formatCostOrSubscription(
+                        run.estimated_cost_usd ?? 0,
+                        subscriptions
+                      )}
                     </div>
                   </div>
 
@@ -838,6 +1015,14 @@ export function RunsPage({
             ))}
           </div>
         </section>
+      )}
+
+      {liveRun && (
+        <LiveAgentDrawer
+          runId={liveRun.id}
+          issueTitle={liveRun.title}
+          onClose={() => setLiveRun(null)}
+        />
       )}
     </div>
   );

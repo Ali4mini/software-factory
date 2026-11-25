@@ -1,4 +1,4 @@
-import { FactoryEvent, Run } from "../api/client";
+import { FactoryEvent, Run, Step, SubscriptionUsage } from "../api/client";
 
 export function sanitizeExternalUrl(raw?: string | null): string | null {
   if (!raw) {
@@ -27,6 +27,49 @@ export function formatCostUSD(usd?: number | null): string {
     return `$${usd.toFixed(4)}`;
   }
   return `$${usd.toFixed(2)}`;
+}
+
+export function formatCostOrSubscription(
+  usd: number | null | undefined,
+  subscriptions: SubscriptionUsage[],
+  options?: { harness?: string | null; includeUsage?: boolean; includeSecondary?: boolean }
+): string {
+  if (usd !== undefined && usd !== null && Number.isFinite(usd) && usd > 0) {
+    return formatCostUSD(usd);
+  }
+  if (!subscriptions || subscriptions.length === 0) {
+    return "Subscription / N/A";
+  }
+  const targetHarness = options?.harness?.trim().toLowerCase();
+  const matched =
+    (targetHarness
+      ? subscriptions.find(
+          (s) => s.provider.toLowerCase() === targetHarness && !s.error
+        )
+      : undefined) ?? subscriptions.find((s) => !s.error);
+  if (!matched) {
+    return "Subscription / N/A";
+  }
+  if (!options?.includeUsage) {
+    return matched.label;
+  }
+  const primary = matched.windows[0];
+  const secondary = matched.windows[1];
+  if (!primary) {
+    return matched.label;
+  }
+  const primaryRem = Math.max(0, Math.round(100 - primary.used_percent));
+  const parts = [
+    matched.label,
+    `${primaryRem}% ${primary.label.replace(/\s*window$/i, "")} left`,
+  ];
+  if (options?.includeSecondary && secondary) {
+    const secondaryRem = Math.max(0, Math.round(100 - secondary.used_percent));
+    parts.push(
+      `${secondaryRem}% ${secondary.label.replace(/\s*window$/i, "")} left`
+    );
+  }
+  return parts.join(" · ");
 }
 
 export function formatTokenCount(total?: number | null): string {
@@ -215,7 +258,83 @@ export function extractStepSummary(summaryJson?: string | null): string | null {
   return null;
 }
 
-export function extractGateQuestion(events: FactoryEvent[]): string | null {
+export interface GateQuestionItem {
+  question: string;
+  options: string[];
+}
+
+export interface GatePromptInfo {
+  questions: GateQuestionItem[];
+  summary?: string;
+}
+
+function parseGatePayload(parsed: Record<string, unknown>): GatePromptInfo | null {
+  const items: GateQuestionItem[] = [];
+  const optionsByQuestion = new Map<string, string[]>();
+
+  if (Array.isArray(parsed.question_options)) {
+    for (const rawItem of parsed.question_options) {
+      if (!rawItem || typeof rawItem !== "object") continue;
+      const obj = rawItem as Record<string, unknown>;
+      const q = typeof obj.question === "string" ? obj.question.trim() : "";
+      if (!q) continue;
+      const opts = Array.isArray(obj.options)
+        ? obj.options
+            .filter((o): o is string => typeof o === "string" && o.trim() !== "")
+            .map((o) => o.trim())
+        : [];
+      optionsByQuestion.set(q, opts);
+      items.push({ question: q, options: opts });
+    }
+  }
+
+  if (Array.isArray(parsed.questions)) {
+    for (const rawQ of parsed.questions) {
+      if (typeof rawQ === "string") {
+        const q = rawQ.trim();
+        if (!q) continue;
+        if (!items.some((item) => item.question === q)) {
+          items.push({ question: q, options: optionsByQuestion.get(q) ?? [] });
+        }
+      } else if (rawQ && typeof rawQ === "object") {
+        const obj = rawQ as Record<string, unknown>;
+        const q = typeof obj.question === "string" ? obj.question.trim() : "";
+        if (!q) continue;
+        const opts = Array.isArray(obj.options)
+          ? obj.options
+              .filter((o): o is string => typeof o === "string" && o.trim() !== "")
+              .map((o) => o.trim())
+          : optionsByQuestion.get(q) ?? [];
+        if (!items.some((item) => item.question === q)) {
+          items.push({ question: q, options: opts });
+        }
+      }
+    }
+  }
+
+  if (items.length === 0) {
+    const candidate =
+      parsed.question ?? parsed.prompt ?? parsed.reason ?? parsed.message;
+    if (typeof candidate === "string" && candidate.trim() !== "") {
+      items.push({ question: candidate.trim(), options: [] });
+    }
+  }
+
+  const summary =
+    typeof parsed.summary === "string" && parsed.summary.trim() !== ""
+      ? parsed.summary.trim()
+      : undefined;
+
+  if (items.length === 0 && !summary) {
+    return null;
+  }
+  return { questions: items, summary };
+}
+
+export function extractGateQuestions(
+  events: FactoryEvent[],
+  steps?: Step[]
+): GatePromptInfo {
   for (let i = events.length - 1; i >= 0; i--) {
     const ev = events[i];
     if (
@@ -226,17 +345,42 @@ export function extractGateQuestion(events: FactoryEvent[]): string | null {
       if (!ev.payload_json) continue;
       try {
         const parsed = JSON.parse(ev.payload_json) as Record<string, unknown>;
-        const candidate =
-          parsed.question ?? parsed.prompt ?? parsed.reason ?? parsed.message;
-        if (typeof candidate === "string" && candidate.trim() !== "") {
-          return candidate.trim();
+        const info = parseGatePayload(parsed);
+        if (info && info.questions.length > 0) {
+          return info;
         }
       } catch {
         // ignore malformed JSON
       }
     }
   }
-  return null;
+
+  if (steps) {
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const step = steps[i];
+      if (step.status === "waiting_human" && step.summary_json) {
+        try {
+          const parsed = JSON.parse(step.summary_json) as Record<string, unknown>;
+          const info = parseGatePayload(parsed);
+          if (info && info.questions.length > 0) {
+            return info;
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+      }
+    }
+  }
+
+  return { questions: [] };
+}
+
+export function extractGateQuestion(events: FactoryEvent[]): string | null {
+  const info = extractGateQuestions(events);
+  if (info.questions.length > 0) {
+    return info.questions.map((q) => q.question).join("\n");
+  }
+  return info.summary ?? null;
 }
 
 export function isTerminalRunStatus(status: string): boolean {
@@ -247,4 +391,22 @@ export function isTerminalRunStatus(status: string): boolean {
     status === "done" ||
     status === "held_for_human"
   );
+}
+
+export function formatResetCountdown(seconds?: number | null): string {
+  if (seconds === undefined || seconds === null || !Number.isFinite(seconds) || seconds <= 0) {
+    return "soon";
+  }
+  const totalMinutes = Math.round(seconds / 60);
+  if (totalMinutes < 60) {
+    return `${Math.max(1, totalMinutes)}m`;
+  }
+  const totalHours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  if (totalHours < 24) {
+    return mins > 0 ? `${totalHours}h ${mins}m` : `${totalHours}h`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const hours = totalHours % 24;
+  return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
 }

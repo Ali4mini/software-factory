@@ -29,6 +29,7 @@ import (
 	"github.com/Ali4mini/software-factory/internal/gitsign"
 	"github.com/Ali4mini/software-factory/internal/harness"
 	"github.com/Ali4mini/software-factory/internal/hermes"
+	"github.com/Ali4mini/software-factory/internal/livelog"
 	"github.com/Ali4mini/software-factory/internal/llmproxy"
 	"github.com/Ali4mini/software-factory/internal/mcpbridge"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
@@ -422,6 +423,8 @@ func runServe(args []string, stderr io.Writer) error {
 		}
 	}
 
+	liveHub := livelog.NewHub()
+
 	engine := statemachine.NewEngine(statemachine.EngineDeps{
 		Config:         cfg,
 		Store:          st,
@@ -436,6 +439,7 @@ func runServe(args []string, stderr io.Writer) error {
 		LLMProxy:       llmProxy,
 		LLMProxyURL:    llmProxyURL,
 		VerifyGate:     verifyGate,
+		LiveLogs:       liveHub,
 		Logger:         logger,
 	})
 
@@ -515,6 +519,7 @@ func runServe(args []string, stderr io.Writer) error {
 		Scheduler:          scheduler,
 		VerifyGate:         verifyGate,
 		Preemption:         preemptMonitor,
+		LiveLogs:           liveHub,
 		Plugins:            host,
 		RetroRunner:        retroExec,
 		SandboxChecker:     sandboxMgr,

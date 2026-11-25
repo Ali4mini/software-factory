@@ -229,8 +229,13 @@ func (h *HostRunner) RunInSandbox(ctx context.Context, req ExecRequest) (res Exe
 	}
 
 	var stdoutBuf, stderrBuf bytes.Buffer
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
+	if req.OnOutput != nil {
+		cmd.Stdout = io.MultiWriter(&stdoutBuf, streamCallbackWriter{stream: "stdout", fn: req.OnOutput})
+		cmd.Stderr = io.MultiWriter(&stderrBuf, streamCallbackWriter{stream: "stderr", fn: req.OnOutput})
+	} else {
+		cmd.Stdout = &stdoutBuf
+		cmd.Stderr = &stderrBuf
+	}
 
 	runErr := cmd.Run()
 	res.Stdout = stdoutBuf.String()

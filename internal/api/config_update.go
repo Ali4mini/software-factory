@@ -64,6 +64,7 @@ func (d *flexDuration) UnmarshalJSON(data []byte) error {
 }
 
 type sandboxConfigJSON struct {
+	Backend         string       `json:"backend,omitempty"`
 	DevcontainerDir string       `json:"devcontainer_dir"`
 	Image           string       `json:"image,omitempty"`
 	CPULimit        string       `json:"cpu_limit"`
@@ -74,8 +75,13 @@ type sandboxConfigJSON struct {
 	OAuthMountPath  string       `json:"oauth_mount_path,omitempty"`
 }
 
-func (sc sandboxConfigJSON) toConfig() config.SandboxConfig {
+func (sc sandboxConfigJSON) toConfig(fallbackBackend string) config.SandboxConfig {
+	backend := strings.TrimSpace(sc.Backend)
+	if backend == "" {
+		backend = fallbackBackend
+	}
 	return config.SandboxConfig{
+		Backend:         backend,
 		DevcontainerDir: sc.DevcontainerDir,
 		Image:           sc.Image,
 		CPULimit:        sc.CPULimit,
@@ -186,7 +192,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		candidate.Project = *req.Project
 	}
 	if req.Sandbox != nil {
-		candidate.Sandbox = req.Sandbox.toConfig()
+		candidate.Sandbox = req.Sandbox.toConfig(oldCfg.Sandbox.Backend)
 	}
 	if req.Verify != nil {
 		v := *req.Verify

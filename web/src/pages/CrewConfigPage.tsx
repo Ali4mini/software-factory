@@ -25,12 +25,14 @@ import {
   ConfigResponse,
   ConfigUpdatePayload,
   FactoryConfig,
+  HarnessCapability,
   KnobState,
   ModelTier,
   PluginDecl,
   Principal,
   RoleConfig,
   VerifyCustomCheck,
+  fetchCapabilities,
   fetchCapacity,
   fetchConfig,
   fetchKnobs,
@@ -61,6 +63,17 @@ const MODEL_PRESETS = [
   "gemini-2.5-flash",
   "cursor-fast",
 ] as const;
+
+const REASONING_EFFORT_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "", label: "default" },
+  { value: "low", label: "low" },
+  { value: "medium", label: "medium" },
+  { value: "high", label: "high" },
+];
+
+function supportsReasoningEffort(harness?: string): boolean {
+  return harness === "codex" || harness === "claude-code";
+}
 
 const MERGE_METHOD_OPTIONS = ["squash", "merge", "rebase"] as const;
 
@@ -161,6 +174,7 @@ function configToDraft(cfg: FactoryConfig): ConfigDraft {
     api_version: cfg.api_version || "v1",
     project: { ...cfg.project },
     sandbox: {
+      backend: cfg.sandbox.backend || "docker",
       devcontainer_dir: cfg.sandbox.devcontainer_dir ?? "",
       image: cfg.sandbox.image ?? "",
       cpu_limit: cfg.sandbox.cpu_limit ?? "",
@@ -187,7 +201,7 @@ function configToDraft(cfg: FactoryConfig): ConfigDraft {
     preemption: {
       enabled: Boolean(cfg.preemption.enabled),
       poll_interval: formatDurationForInput(cfg.preemption.poll_interval),
-      max_load_avg_ratio: cfg.preemption.max_load_avg_ratio ?? 0.85,
+      max_load_avg_ratio: cfg.preemption.max_load_avg_ratio ?? 1.75,
       min_free_mem_mb: cfg.preemption.min_free_mem_mb ?? 1024,
       ci_process_patterns_text: (cfg.preemption.ci_process_patterns ?? []).join(
         "\n"
@@ -284,6 +298,9 @@ function draftToPayload(draft: ConfigDraft): {
       risky_label: draft.project.risky_label.trim(),
     },
     sandbox: {
+      ...(draft.sandbox.backend?.trim()
+        ? { backend: draft.sandbox.backend.trim() }
+        : {}),
       devcontainer_dir: draft.sandbox.devcontainer_dir.trim(),
       ...(draft.sandbox.image?.trim()
         ? { image: draft.sandbox.image.trim() }
@@ -399,6 +416,7 @@ function ModelSelectField({
   id,
   label,
   value,
+  models,
   disabled,
   customMode,
   onToggleCustom,
@@ -407,15 +425,15 @@ function ModelSelectField({
   id: string;
   label: string;
   value: string;
+  models?: string[];
   disabled: boolean;
   customMode: boolean;
   onToggleCustom: (enabled: boolean) => void;
   onChange: (next: string) => void;
 }) {
-  const inPresets = MODEL_PRESETS.includes(
-    value as (typeof MODEL_PRESETS)[number]
-  );
-  const options = inPresets || value === "" ? [...MODEL_PRESETS] : [value, ...MODEL_PRESETS];
+  const baseModels = models && models.length > 0 ? models : [...MODEL_PRESETS];
+  const inPresets = baseModels.includes(value);
+  const options = inPresets || value === "" ? baseModels : [value, ...baseModels];
 
   return (
     <div>
@@ -496,6 +514,9 @@ export function CrewConfigPage({
   const [knobFeedback, setKnobFeedback] = useState<string | null>(null);
   const [knobError, setKnobError] = useState<string | null>(null);
   const [capacity, setCapacity] = useState<CapacityResponse | null>(null);
+  const [capabilities, setCapabilities] = useState<HarnessCapability[] | null>(
+    null
+  );
   const [queueBusy, setQueueBusy] = useState(false);
 
   const loadRuntimeKnobs = useCallback(async () => {
@@ -544,6 +565,15 @@ export function CrewConfigPage({
       });
 
     void loadRuntimeKnobs();
+    fetchCapabilities()
+      .then((res) => {
+        if (!cancelled && Array.isArray(res.harnesses)) {
+          setCapabilities(res.harnesses);
+        }
+      })
+      .catch(() => {
+        // Fallback to static presets when /api/v1/capabilities is unavailable.
+      });
 
     return () => {
       cancelled = true;
@@ -667,17 +697,50 @@ export function CrewConfigPage({
     });
   };
 
+  const getHarnessOptionsFor = (currentValue?: string) => {
+    if (!capabilities || capabilities.length === 0) {
+      return HARNESS_OPTIONS;
+    }
+    const available = capabilities.filter((h) => h.available);
+    if (available.length === 0) {
+      return HARNESS_OPTIONS;
+    }
+    const opts = available.map((h) => ({ value: h.id, label: h.label }));
+    if (currentValue && !opts.some((o) => o.value === currentValue)) {
+      const fallback = HARNESS_OPTIONS.find((h) => h.value === currentValue);
+      opts.push(
+        fallback ?? {
+          value: currentValue,
+          label: `${currentValue} (unconfigured)`,
+        }
+      );
+    }
+    return opts;
+  };
+
+  const getModelsForHarness = (harness?: string): string[] | undefined => {
+    if (!capabilities || !harness) return undefined;
+    const found = capabilities.find((h) => h.id === harness);
+    return found && found.models.length > 0 ? found.models : undefined;
+  };
+
   const addTier = (roleKey: EditableAgentRoleKey) => {
-    updateAgentRole(roleKey, (role) => ({
-      ...role,
-      tiers: [...(role.tiers ?? []), { model: MODEL_PRESETS[0] }],
-    }));
+    updateAgentRole(roleKey, (role) => {
+      const models = getModelsForHarness(role.harness);
+      return {
+        ...role,
+        tiers: [
+          ...(role.tiers ?? []),
+          { model: models?.[0] ?? MODEL_PRESETS[0] },
+        ],
+      };
+    });
   };
 
   const removeTier = (roleKey: EditableAgentRoleKey, tierIdx: number) => {
-    updateAgentRole(roleKey, (role) => ({
-      ...role,
-      tiers: (role.tiers ?? []).filter((_, idx) => idx !== tierIdx),
+    updateAgentRole(roleKey, (prev) => ({
+      ...prev,
+      tiers: (prev.tiers ?? []).filter((_, idx) => idx !== tierIdx),
     }));
   };
 
@@ -982,15 +1045,22 @@ export function CrewConfigPage({
                               id={`cfg-crew-${roleKey}-harness`}
                               disabled={!canEdit}
                               value={role.harness ?? "claude-code"}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                const nextHarness = e.target.value;
                                 updateAgentRole(roleKey, (prev) => ({
                                   ...prev,
-                                  harness: e.target.value,
-                                }))
-                              }
+                                  harness: nextHarness,
+                                  tiers: (prev.tiers ?? []).map((t) => {
+                                    const eff = t.harness || nextHarness;
+                                    return supportsReasoningEffort(eff)
+                                      ? t
+                                      : { ...t, reasoning_effort: undefined };
+                                  }),
+                                }));
+                              }}
                               className={inputClasses}
                             >
-                              {HARNESS_OPTIONS.map((h) => (
+                              {getHarnessOptionsFor(role.harness).map((h) => (
                                 <option key={h.value} value={h.value}>
                                   {h.label}
                                 </option>
@@ -1039,15 +1109,20 @@ export function CrewConfigPage({
 
                           {tiers.map((tier, idx) => {
                             const fieldKey = `${roleKey}-${idx}`;
+                            const effectiveHarness =
+                              tier.harness || role.harness || "claude-code";
+                            const canSetReasoning =
+                              supportsReasoningEffort(effectiveHarness);
                             return (
                               <div
                                 key={idx}
-                                className="grid grid-cols-1 items-start gap-2 rounded-lg border border-[#26262A] bg-[#0E0E10] p-2.5 sm:grid-cols-[1fr_140px_auto]"
+                                className="grid grid-cols-1 items-start gap-2 rounded-lg border border-[#26262A] bg-[#0E0E10] p-2.5 sm:grid-cols-[1fr_130px_110px_auto]"
                               >
                                 <ModelSelectField
                                   id={`cfg-crew-${roleKey}-tier-${idx}-model`}
                                   label={`T${idx} Model`}
                                   value={tier.model}
+                                  models={getModelsForHarness(effectiveHarness)}
                                   disabled={!canEdit}
                                   customMode={Boolean(
                                     customModelFields[fieldKey]
@@ -1075,17 +1150,57 @@ export function CrewConfigPage({
                                     id={`cfg-crew-${roleKey}-tier-${idx}-harness`}
                                     disabled={!canEdit}
                                     value={tier.harness ?? ""}
-                                    onChange={(e) =>
+                                    onChange={(e) => {
+                                      const nextHarness = e.target.value || undefined;
+                                      const nextEff = nextHarness || role.harness;
                                       updateTier(roleKey, idx, {
-                                        harness: e.target.value || undefined,
-                                      })
-                                    }
+                                        harness: nextHarness,
+                                        ...(supportsReasoningEffort(nextEff)
+                                          ? {}
+                                          : { reasoning_effort: undefined }),
+                                      });
+                                    }}
                                     className={inputClasses}
                                   >
                                     <option value="">(role default)</option>
-                                    {HARNESS_OPTIONS.map((h) => (
+                                    {getHarnessOptionsFor(tier.harness).map((h) => (
                                       <option key={h.value} value={h.value}>
                                         {h.value}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                                <div>
+                                  <label
+                                    htmlFor={`cfg-crew-${roleKey}-tier-${idx}-reasoning`}
+                                    className="block text-[11px] text-[#A1A1AA]"
+                                  >
+                                    Reasoning
+                                  </label>
+                                  <select
+                                    id={`cfg-crew-${roleKey}-tier-${idx}-reasoning`}
+                                    disabled={!canEdit || !canSetReasoning}
+                                    value={
+                                      canSetReasoning
+                                        ? tier.reasoning_effort ?? ""
+                                        : ""
+                                    }
+                                    onChange={(e) =>
+                                      updateTier(roleKey, idx, {
+                                        reasoning_effort:
+                                          e.target.value || undefined,
+                                      })
+                                    }
+                                    title={
+                                      canSetReasoning
+                                        ? "Reasoning effort (low, medium, high)"
+                                        : `Reasoning effort not supported by ${effectiveHarness}`
+                                    }
+                                    className={inputClasses}
+                                  >
+                                    {REASONING_EFFORT_OPTIONS.map((opt) => (
+                                      <option key={opt.value} value={opt.value}>
+                                        {opt.label}
                                       </option>
                                     ))}
                                   </select>
@@ -1305,18 +1420,22 @@ export function CrewConfigPage({
                           id="cfg-retro-harness"
                           disabled={!canEdit}
                           value={draft.retro.harness}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const nextHarness = e.target.value;
                             setDraft({
                               ...draft,
                               retro: {
                                 ...draft.retro,
-                                harness: e.target.value,
+                                harness: nextHarness,
+                                ...(supportsReasoningEffort(nextHarness)
+                                  ? {}
+                                  : { reasoning_effort: undefined }),
                               },
-                            })
-                          }
+                            });
+                          }}
                           className={inputClasses}
                         >
-                          {HARNESS_OPTIONS.map((h) => (
+                          {getHarnessOptionsFor(draft.retro.harness).map((h) => (
                             <option key={h.value} value={h.value}>
                               {h.label}
                             </option>
@@ -1328,6 +1447,7 @@ export function CrewConfigPage({
                         id="cfg-retro-model"
                         label="Model"
                         value={draft.retro.model}
+                        models={getModelsForHarness(draft.retro.harness)}
                         disabled={!canEdit}
                         customMode={Boolean(customModelFields["retro"])}
                         onToggleCustom={(enabled) =>
@@ -1343,6 +1463,43 @@ export function CrewConfigPage({
                           })
                         }
                       />
+
+                      <div>
+                        <label
+                          htmlFor="cfg-retro-reasoning"
+                          className={labelClasses}
+                        >
+                          Reasoning Effort
+                        </label>
+                        <select
+                          id="cfg-retro-reasoning"
+                          disabled={
+                            !canEdit ||
+                            !supportsReasoningEffort(draft.retro.harness)
+                          }
+                          value={
+                            supportsReasoningEffort(draft.retro.harness)
+                              ? draft.retro.reasoning_effort ?? ""
+                              : ""
+                          }
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              retro: {
+                                ...draft.retro,
+                                reasoning_effort: e.target.value || undefined,
+                              },
+                            })
+                          }
+                          className={inputClasses}
+                        >
+                          {REASONING_EFFORT_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
 
                       <div>
                         <label
@@ -1901,6 +2058,33 @@ export function CrewConfigPage({
                     <ApplyBadge kind="immediate" />
                   </div>
                   <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                    <div className="sm:col-span-2">
+                      <label htmlFor="cfg-sandbox-backend" className={labelClasses}>
+                        Sandbox Mode
+                      </label>
+                      <select
+                        id="cfg-sandbox-backend"
+                        disabled={!canEdit}
+                        value={draft.sandbox.backend || "docker"}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            sandbox: {
+                              ...draft.sandbox,
+                              backend: e.target.value,
+                            },
+                          })
+                        }
+                        className={inputClasses}
+                      >
+                        <option value="docker">
+                          Docker sandbox (isolated container per step)
+                        </option>
+                        <option value="host">
+                          Host (no container sandbox — run directly on host)
+                        </option>
+                      </select>
+                    </div>
                     <div>
                       <label htmlFor="cfg-sandbox-cpu" className={labelClasses}>
                         CPU Limit

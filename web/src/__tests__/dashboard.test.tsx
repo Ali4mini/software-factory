@@ -340,13 +340,15 @@ describe("Phase 4 Control-Plane Dashboard Pages", () => {
     expect(screen.getByText("claude-sonnet-4-6")).toBeInTheDocument();
     expect(screen.getAllByText("Subscription / N/A").length).toBeGreaterThan(0);
 
-    // Artifacts viewer loads verify_log and allows switching to review_report
+    // Artifacts viewer loads verify_log on click and allows switching to review_report
+    fireEvent.click(screen.getByRole("button", { name: /verify_log/i }));
     expect(await screen.findByText(/PASS: go test \.\/\.\.\. \(14 passed\)/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /review_report/i }));
     expect(await screen.findByText(/Review OK: clean diff, 0 blockers/i)).toBeInTheDocument();
 
-    // Live event log shows planner_waiting_human
-    expect(screen.getByText("planner_waiting_human")).toBeInTheDocument();
+    // Live event log is collapsed by default and shows planner_waiting_human once opened
+    fireEvent.click(screen.getByRole("button", { name: /Show Event Log/i }));
+    expect(await screen.findByText("planner_waiting_human")).toBeInTheDocument();
 
     // Waiting-human clarification answer form calls answerGate
     const input = screen.getByLabelText(/Clarification Answer/i);
@@ -961,9 +963,17 @@ describe("Phase 4 Control-Plane Dashboard Pages", () => {
     expect(toggleBtn).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByTestId("step-raw-output-step-spec-1")).not.toBeInTheDocument();
 
-    // Failed step has a direct Inspect failure button, and run_failed event has a direct View raw output link.
+    // Event log is not pre-loaded until expanded.
+    expect(
+      fetchMock.mock.calls.some(([input]) =>
+        String(input).includes("/api/v1/runs/run-fail-66/events")
+      )
+    ).toBe(false);
+
+    // Failed step has a direct Inspect failure button, and run_failed event has a direct View raw output link once Event Log is opened.
     expect(screen.getByRole("button", { name: /Inspect failure/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /View raw output \(art-raw-1\)/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Show Event Log/i }));
+    expect(await screen.findByRole("button", { name: /View raw output \(art-raw-1\)/i })).toBeInTheDocument();
 
     // Expanding shows full stdout, stderr, exit code, truncated notice, and authenticated download button.
     fireEvent.click(toggleBtn);

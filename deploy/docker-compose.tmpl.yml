@@ -6,6 +6,7 @@ services:
   core:
     image: {{if .Image}}{{.Image}}{{else}}software-factory:latest{{end}}
     container_name: factory-{{.ProjectName}}-core
+    user: "{{if .CoreUser}}{{.CoreUser}}{{else}}${FACTORY_CORE_USER:-0:0}{{end}}"
     restart: unless-stopped
     command:
       - serve
@@ -29,6 +30,7 @@ services:
       - {{.OAuthMountPath}}:/run/factory-oauth-ro:ro
 {{- end }}
     environment:
+      HOME: "/tmp"
       FACTORY_GITHUB_TOKEN: "${FACTORY_GITHUB_TOKEN:?FACTORY_GITHUB_TOKEN is required}"
       FACTORY_OPERATORS_JSON: "${FACTORY_OPERATORS_JSON:-{}}"
       FACTORY_BIND_ADDR: ":8080"

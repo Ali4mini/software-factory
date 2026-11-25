@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Ali4mini/software-factory/internal/config"
@@ -41,6 +43,8 @@ const (
 	ContainerToolSocketPath = "/run/factory/tool.sock"
 	// ContainerMCPConfigPath is the read-only mount path for the per-run MCP config inside devcontainers.
 	ContainerMCPConfigPath = "/run/factory/mcp.json"
+	// ContainerSessionDir is the persistent per-run session mount path inside devcontainers.
+	ContainerSessionDir = "/run/factory-sessions"
 
 	// SigningReadOnlyMount is the read-only container mount point for staged git signing keys.
 	SigningReadOnlyMount = "/run/factory-signing-ro"
@@ -211,6 +215,8 @@ type ExecRequest struct {
 	MCPConfigPath    string
 	LLMProxyURL      string
 	LLMProxyToken    string
+	SessionDir       string
+	OnOutput         func(stream string, chunk []byte)
 }
 
 // ExecResult captures the outcome and streams of a sandboxed container step.
@@ -302,9 +308,22 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 	toolBridgeSocket := strings.TrimSpace(req.ToolBridgeSocket)
 	mcpConfigPath := strings.TrimSpace(req.MCPConfigPath)
 
+	sessionDir := strings.TrimSpace(req.SessionDir)
+	sessionEnabled := sessionDir != ""
+	if sessionEnabled {
+		if mkErr := os.MkdirAll(sessionDir, 0o755); mkErr != nil {
+			return res, fmt.Errorf("create session dir %s: %w", sessionDir, mkErr)
+		}
+	}
+
+	alignRootlessWorkspaceOwnership(req.WorkspaceDir, sessionDir)
+
 	binds := []string{fmt.Sprintf("%s:%s", r.translateBindSource(req.WorkspaceDir), workDir)}
 	if oauthEnabled {
 		binds = append(binds, fmt.Sprintf("%s:%s:ro", oauthPath, OAuthReadOnlyMount))
+	}
+	if sessionEnabled {
+		binds = append(binds, fmt.Sprintf("%s:%s", r.translateBindSource(sessionDir), ContainerSessionDir))
 	}
 	if signSess != nil {
 		switch signSess.Method {
@@ -345,7 +364,7 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 		cmd = wrapCommandWithSigningCopy(cmd, signingCopyMode)
 	}
 	if oauthEnabled {
-		cmd = wrapCommandWithOAuthCopy(cmd)
+		cmd = wrapCommandWithOAuthCopy(cmd, sessionEnabled)
 	}
 
 	env := sanitizeEnv(req.Env, req.ExtraEnv, oauthEnabled, proxyEnabled)
@@ -449,6 +468,33 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 		return res, fmt.Errorf("start sandbox container %s: %w", created.ID, err)
 	}
 
+	var (
+		stdoutBuf       bytes.Buffer
+		stderrBuf       bytes.Buffer
+		streamActive    bool
+		streamDone      chan error
+		streamLogReader io.ReadCloser
+	)
+	if req.OnOutput != nil {
+		logReader, logErr := r.docker.ContainerLogs(stepCtx, created.ID, container.LogsOptions{
+			ShowStdout: true,
+			ShowStderr: true,
+			Follow:     true,
+		})
+		if logErr == nil && logReader != nil {
+			streamActive = true
+			streamLogReader = logReader
+			streamDone = make(chan error, 1)
+			go func() {
+				outW := io.MultiWriter(&stdoutBuf, streamCallbackWriter{stream: "stdout", fn: req.OnOutput})
+				errW := io.MultiWriter(&stderrBuf, streamCallbackWriter{stream: "stderr", fn: req.OnOutput})
+				_, copyErr := stdcopy.StdCopy(outW, errW, logReader)
+				_ = logReader.Close()
+				streamDone <- copyErr
+			}()
+		}
+	}
+
 	statusCh, errCh := r.docker.ContainerWait(stepCtx, created.ID, container.WaitConditionNotRunning)
 	var waitErr error
 	for statusCh != nil {
@@ -483,25 +529,47 @@ func (r *Runner) RunInSandbox(ctx context.Context, req ExecRequest) (res ExecRes
 		}
 	}
 
-	// Always attempt bounded log collection (including on timeout) before deferred removal.
-	logCtx, logCancel := context.WithTimeout(context.Background(), containerLogsTimeout)
-	defer logCancel()
-	logReader, logErr := r.docker.ContainerLogs(logCtx, created.ID, container.LogsOptions{
-		ShowStdout: true,
-		ShowStderr: true,
-	})
-	if logErr == nil {
-		var stdoutBuf, stderrBuf bytes.Buffer
-		_, copyErr := stdcopy.StdCopy(&stdoutBuf, &stderrBuf, logReader)
-		_ = logReader.Close()
-		if copyErr == nil {
-			res.Stdout = stdoutBuf.String()
-			res.Stderr = stderrBuf.String()
-		} else if waitErr == nil {
+	if streamActive {
+		var copyErr error
+		select {
+		case copyErr = <-streamDone:
+		case <-time.After(containerLogsTimeout):
+			_ = streamLogReader.Close()
+			copyErr = <-streamDone
+		}
+		res.Stdout = stdoutBuf.String()
+		res.Stderr = stderrBuf.String()
+		if copyErr != nil && waitErr == nil {
 			return res, fmt.Errorf("demultiplex logs for sandbox container %s: %w", created.ID, copyErr)
 		}
-	} else if waitErr == nil {
-		return res, fmt.Errorf("read logs for sandbox container %s: %w", created.ID, logErr)
+	} else {
+		// Always attempt bounded log collection (including on timeout) before deferred removal.
+		logCtx, logCancel := context.WithTimeout(context.Background(), containerLogsTimeout)
+		defer logCancel()
+		logReader, logErr := r.docker.ContainerLogs(logCtx, created.ID, container.LogsOptions{
+			ShowStdout: true,
+			ShowStderr: true,
+		})
+		if logErr == nil {
+			_, copyErr := stdcopy.StdCopy(&stdoutBuf, &stderrBuf, logReader)
+			_ = logReader.Close()
+			if copyErr == nil {
+				res.Stdout = stdoutBuf.String()
+				res.Stderr = stderrBuf.String()
+				if req.OnOutput != nil {
+					if stdoutBuf.Len() > 0 {
+						req.OnOutput("stdout", stdoutBuf.Bytes())
+					}
+					if stderrBuf.Len() > 0 {
+						req.OnOutput("stderr", stderrBuf.Bytes())
+					}
+				}
+			} else if waitErr == nil {
+				return res, fmt.Errorf("demultiplex logs for sandbox container %s: %w", created.ID, copyErr)
+			}
+		} else if waitErr == nil {
+			return res, fmt.Errorf("read logs for sandbox container %s: %w", created.ID, logErr)
+		}
 	}
 
 	if waitErr != nil {
@@ -623,7 +691,7 @@ func (r *Runner) SweepOrphans(ctx context.Context, project string) ([]string, er
 	return removed, errors.Join(errs...)
 }
 
-func wrapCommandWithOAuthCopy(command []string) []string {
+func wrapCommandWithOAuthCopy(command []string, sessionEnabled bool) []string {
 	// Copy only lightweight regular auth/config files (skipping bulky session/log/sqlite/history
 	// files) into the ephemeral tmpfs HOME. Each tree lands only in the CLI home that reads it:
 	// .codex, .claude, .cursor, and .gemini/antigravity-cli (including a sibling antigravity-cli/
@@ -631,6 +699,13 @@ func wrapCommandWithOAuthCopy(command []string) []string {
 	// A bare auth.json is the one name both Codex and Cursor read, so it is copied to both
 	// of those homes and not to Claude or Antigravity. Nothing is fanned out into every CLI
 	// home. A copy of each kept root file also goes to OAuthWritableDir, which is not a CLI home.
+	sessionSetup := ""
+	if sessionEnabled {
+		sessionSetup = fmt.Sprintf(
+			`mkdir -p %[1]s/codex/sessions %[1]s/claude && rm -rf "$HOME_DIR/.codex/sessions" "$HOME_DIR/.claude/projects" && ln -s %[1]s/codex/sessions "$HOME_DIR/.codex/sessions" && ln -s %[1]s/claude "$HOME_DIR/.claude/projects"; `,
+			ContainerSessionDir,
+		)
+	}
 	script := fmt.Sprintf(
 		`set -e; HOME_DIR=%[1]s; WR=%[2]s; RO=%[3]s; `+
 			`mkdir -p "$HOME_DIR" "$HOME_DIR/.codex" "$HOME_DIR/.claude" "$HOME_DIR/.cursor" "$HOME_DIR/.gemini/antigravity-cli" "$WR"; `+
@@ -655,6 +730,7 @@ func wrapCommandWithOAuthCopy(command []string) []string {
 			`elif [ -f "$RO/cli-config.json" ] || [ -f "$RO/argv.json" ] || [ -d "$RO/.config/cursor" ]; then copy_kept "$f" "$HOME_DIR/.cursor"; `+
 			`else copy_kept "$f" "$HOME_DIR/.codex"; copy_kept "$f" "$HOME_DIR/.cursor"; fi ;; `+
 			`esac; done; `+
+			sessionSetup+
 			`export HOME="$HOME_DIR" CODEX_HOME="$HOME_DIR/.codex" CLAUDE_CONFIG_DIR="$HOME_DIR/.claude"; exec "$@"`,
 		OAuthHomeDir,
 		OAuthWritableDir,
@@ -875,4 +951,58 @@ func parseIOWeight(weight int) (uint16, error) {
 		return 0, fmt.Errorf("io_weight must be 0 or between 10 and 1000, got %d", weight)
 	}
 	return uint16(weight), nil
+}
+
+type streamCallbackWriter struct {
+	stream string
+	fn     func(stream string, chunk []byte)
+}
+
+func (w streamCallbackWriter) Write(p []byte) (int, error) {
+	if w.fn != nil && len(p) > 0 {
+		cp := make([]byte, len(p))
+		copy(cp, p)
+		w.fn(w.stream, cp)
+	}
+	return len(p), nil
+}
+
+// alignRootlessWorkspaceOwnership ensures bind-mounted workspace and session
+// directories match a rootless Docker socket's host UID/GID when core itself
+// runs as UID 0 in a rootful container. Without this, rootless sandbox
+// containers (where container UID 0 maps to the socket owner's host UID) see
+// host-root-owned files as 65534:65534 (nobody:nogroup) and cannot write.
+func alignRootlessWorkspaceOwnership(dirs ...string) {
+	if os.Geteuid() != 0 {
+		return
+	}
+	sockInfo, err := os.Stat("/var/run/docker.sock")
+	if err != nil {
+		return
+	}
+	sockStat, ok := sockInfo.Sys().(*syscall.Stat_t)
+	if !ok || sockStat.Uid == 0 {
+		return
+	}
+	targetUID := int(sockStat.Uid)
+	targetGID := int(sockStat.Gid)
+	for _, dir := range dirs {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return nil
+			}
+			info, infoErr := d.Info()
+			if infoErr != nil {
+				return nil
+			}
+			if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid == sockStat.Uid {
+				return nil
+			}
+			_ = os.Lchown(path, targetUID, targetGID)
+			return nil
+		})
+	}
 }

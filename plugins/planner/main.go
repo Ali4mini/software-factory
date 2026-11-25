@@ -24,14 +24,15 @@ var plannerManifest = pluginhost.Manifest{
 }
 
 type plannerPayload struct {
-	Status       string                  `json:"status"`
-	Summary      string                  `json:"summary"`
-	SpecMarkdown string                  `json:"spec_markdown"`
-	Questions    []string                `json:"questions"`
-	ChildIssues  []pluginhost.ChildIssue `json:"child_issues"`
-	RiskFlag     bool                    `json:"risk_flag"`
-	RiskReason   string                  `json:"risk_reason"`
-	Usage        *pluginhost.Usage       `json:"usage,omitempty"`
+	Status          string                      `json:"status"`
+	Summary         string                      `json:"summary"`
+	SpecMarkdown    string                      `json:"spec_markdown"`
+	Questions       []string                    `json:"questions"`
+	QuestionOptions []pluginhost.QuestionOption `json:"question_options,omitempty"`
+	ChildIssues     []pluginhost.ChildIssue     `json:"child_issues"`
+	RiskFlag        bool                        `json:"risk_flag"`
+	RiskReason      string                      `json:"risk_reason"`
+	Usage           *pluginhost.Usage           `json:"usage,omitempty"`
 }
 
 func main() {
@@ -71,11 +72,33 @@ func handleAgentRun(_ context.Context, rawParams json.RawMessage) (any, error) {
 }
 
 func preparePlannerPrompt(params pluginhost.AgentRunParams) pluginhost.AgentRunResult {
+	if params.ResumeSession && len(params.HumanAnswers) > 0 {
+		var b strings.Builder
+		b.WriteString("The human provided the following clarification(s) to your previous question(s):\n\n")
+		for i, ans := range params.HumanAnswers {
+			trimmed := strings.TrimSpace(ans)
+			if trimmed == "" {
+				continue
+			}
+			fmt.Fprintf(&b, "%d. %s\n", i+1, trimmed)
+		}
+		b.WriteString("\nIncorporate these clarifications and finish triaging the issue. Do not re-ask already answered questions.\n")
+		b.WriteString("End your response with the single JSON object wrapped strictly between ")
+		b.WriteString(pluginhost.FactoryJSONStartMarker)
+		b.WriteString(" and ")
+		b.WriteString(pluginhost.FactoryJSONEndMarker)
+		b.WriteString(" (`status`: `\"done\"` with `spec_markdown` or `child_issues`, or `\"waiting_human\"` with `questions` and `question_options` if still blocked).\n")
+		return pluginhost.AgentRunResult{
+			Status: "done",
+			Prompt: b.String(),
+		}
+	}
+
 	var b strings.Builder
 
 	b.WriteString("You are the Factory Planner agent. Triage the issue and choose exactly one outcome:\n")
 	b.WriteString("1. If requirements are clear and scoped for a single atomic PR, produce a concrete implementation specification in `spec_markdown` with `status: \"done\"`.\n")
-	b.WriteString("2. If critical requirements are ambiguous or missing, ask concise blocking questions in `questions` with `status: \"waiting_human\"`.\n")
+	b.WriteString("2. If critical requirements are ambiguous or missing, ask concise blocking questions in `questions` with `status: \"waiting_human\"`, and provide 2-4 concrete pre-defined answer choices per question in `question_options` so the human can pick an option or type a custom reply.\n")
 	b.WriteString("3. If the issue is oversized and spans multiple independent deliverables, decompose it into atomic `child_issues` with `status: \"done\"`.\n")
 	b.WriteString("Set `risk_flag: true` with a concise `risk_reason` if the work touches security, authentication, migrations, destructive data changes, or factory/CI configuration.\n\n")
 
@@ -128,6 +151,9 @@ func preparePlannerPrompt(params pluginhost.AgentRunParams) pluginhost.AgentRunR
   "summary": "concise one-line summary",
   "spec_markdown": "full markdown specification when ready to build",
   "questions": ["clarifying question if waiting_human"],
+  "question_options": [
+    {"question": "clarifying question if waiting_human", "options": ["Option A (recommended)", "Option B"]}
+  ],
   "child_issues": [
     {"title": "atomic sub-issue title", "body": "scope and acceptance criteria", "labels": ["factory"]}
   ],
@@ -167,6 +193,12 @@ func parsePlannerOutput(params pluginhost.AgentRunParams) pluginhost.AgentRunRes
 	}
 
 	questions := cleanStrings(parsed.Questions)
+	questionOptions := cleanQuestionOptions(parsed.QuestionOptions)
+	if len(questions) == 0 && len(questionOptions) > 0 {
+		for _, qo := range questionOptions {
+			questions = append(questions, qo.Question)
+		}
+	}
 	childIssues := cleanChildIssues(parsed.ChildIssues)
 	specMarkdown := strings.TrimSpace(parsed.SpecMarkdown)
 	summary := strings.TrimSpace(parsed.Summary)
@@ -206,15 +238,32 @@ func parsePlannerOutput(params pluginhost.AgentRunParams) pluginhost.AgentRunRes
 	}
 
 	return pluginhost.AgentRunResult{
-		Status:       status,
-		Summary:      summary,
-		SpecMarkdown: specMarkdown,
-		RiskFlag:     parsed.RiskFlag,
-		RiskReason:   strings.TrimSpace(parsed.RiskReason),
-		Questions:    questions,
-		ChildIssues:  childIssues,
-		Usage:        usage,
+		Status:          status,
+		Summary:         summary,
+		SpecMarkdown:    specMarkdown,
+		RiskFlag:        parsed.RiskFlag,
+		RiskReason:      strings.TrimSpace(parsed.RiskReason),
+		Questions:       questions,
+		QuestionOptions: questionOptions,
+		ChildIssues:     childIssues,
+		Usage:           usage,
 	}
+}
+
+func cleanQuestionOptions(in []pluginhost.QuestionOption) []pluginhost.QuestionOption {
+	var out []pluginhost.QuestionOption
+	for _, item := range in {
+		q := strings.TrimSpace(item.Question)
+		if q == "" {
+			continue
+		}
+		opts := cleanStrings(item.Options)
+		out = append(out, pluginhost.QuestionOption{
+			Question: q,
+			Options:  opts,
+		})
+	}
+	return out
 }
 
 func cleanStrings(in []string) []string {

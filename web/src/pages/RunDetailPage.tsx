@@ -7,6 +7,7 @@ import {
   useState,
 } from "react";
 import {
+  Activity,
   AlertCircle,
   ArrowLeft,
   Check,
@@ -23,6 +24,7 @@ import {
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Terminal,
   X,
   XCircle,
@@ -36,22 +38,26 @@ import {
   Run,
   Step,
   StepSummary,
+  SubscriptionUsage,
   answerGate,
   cancelRun,
+  cleanRerunRun,
   fetchMe,
   fetchRunArtifact,
   fetchRunDetail,
   fetchRunEvents,
+  fetchSubscriptionUsage,
   rerunRun,
 } from "../api/client";
+import { LiveAgentDrawer } from "../components/LiveAgentDrawer";
 import { PipelineProgress } from "../components/PipelineProgress";
 import { StatusPill } from "../components/StatusPill";
 import { useEventStream } from "../hooks/useEventStream";
 import {
   autoMergeStatus,
-  extractGateQuestion,
+  extractGateQuestions,
   extractStepSummary,
-  formatCostUSD,
+  formatCostOrSubscription,
   formatDuration,
   formatTimestamp,
   formatTokenCount,
@@ -67,6 +73,7 @@ export interface RunDetailPageProps {
   runId: string;
   principal?: Principal | null;
   onBack: () => void;
+  onSelectRun?: (runId: string) => void;
   onRunUpdated?: () => void;
 }
 
@@ -146,6 +153,7 @@ export function RunDetailPage({
   runId,
   principal: propPrincipal,
   onBack,
+  onSelectRun,
   onRunUpdated,
 }: RunDetailPageProps) {
   const [resolvedPrincipal, setResolvedPrincipal] = useState<Principal | null>(
@@ -155,8 +163,13 @@ export function RunDetailPage({
   const [steps, setSteps] = useState<Step[]>([]);
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
   const [initialEvents, setInitialEvents] = useState<FactoryEvent[]>([]);
+  const [eventLogOpen, setEventLogOpen] = useState(false);
+  const [eventsLoading, setEventsLoading] = useState(false);
+  const [eventsLoaded, setEventsLoaded] = useState(false);
+  const [eventsError, setEventsError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [subscriptions, setSubscriptions] = useState<SubscriptionUsage[]>([]);
 
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(
     null
@@ -182,10 +195,14 @@ export function RunDetailPage({
   >(null);
 
   const [answerText, setAnswerText] = useState("");
+  const [selectedOptions, setSelectedOptions] = useState<
+    Record<number, string>
+  >({});
   const [startTierInput, setStartTierInput] = useState<string>("");
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [liveDrawerOpen, setLiveDrawerOpen] = useState(false);
 
   useEffect(() => {
     if (propPrincipal !== undefined) {
@@ -211,21 +228,29 @@ export function RunDetailPage({
 
   const loadRunData = useCallback(async () => {
     try {
-      const [detailRes, eventsRes] = await Promise.all([
-        fetchRunDetail(runId),
-        fetchRunEvents(runId),
-      ]);
+      const detailRes = await fetchRunDetail(runId);
       setRun(detailRes.run);
       setSteps(detailRes.steps ?? []);
       setArtifacts(detailRes.artifacts ?? []);
-      setInitialEvents(eventsRes.events ?? []);
       setError(null);
       setSelectedArtifactId((prev) => {
         if (prev && (detailRes.artifacts ?? []).some((a) => a.id === prev)) {
           return prev;
         }
-        return detailRes.artifacts?.[0]?.id ?? null;
+        return null;
       });
+      if (
+        detailRes.run.status === "waiting_human" &&
+        extractGateQuestions([], detailRes.steps ?? []).questions.length === 0
+      ) {
+        try {
+          const eventsRes = await fetchRunEvents(runId);
+          setInitialEvents(eventsRes.events ?? []);
+          setEventsLoaded(true);
+        } catch {
+          // Best-effort fallback for legacy waiting_human runs without step summary questions.
+        }
+      }
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to load run details"
@@ -235,15 +260,38 @@ export function RunDetailPage({
     }
   }, [runId]);
 
+  const loadEvents = useCallback(async () => {
+    setEventsLoading(true);
+    setEventsError(null);
+    try {
+      const eventsRes = await fetchRunEvents(runId);
+      setInitialEvents(eventsRes.events ?? []);
+      setEventsLoaded(true);
+    } catch (err) {
+      setEventsError(
+        err instanceof Error ? err.message : "Failed to load events"
+      );
+    } finally {
+      setEventsLoading(false);
+    }
+  }, [runId]);
+
   useEffect(() => {
     setLoading(true);
     setSelectedArtifactId(null);
     setArtifactContent("");
+    setInitialEvents([]);
+    setEventLogOpen(false);
+    setEventsLoaded(false);
+    setEventsError(null);
     setExpandedStepIds({});
     setExpandedSummaryIds({});
     setRawOutputsByArtifactId({});
     rawOutputRequestStateRef.current.clear();
     void loadRunData();
+    fetchSubscriptionUsage()
+      .then((res) => setSubscriptions(res.subscriptions ?? []))
+      .catch(() => setSubscriptions([]));
   }, [loadRunData]);
 
   const stream = useEventStream({
@@ -346,10 +394,27 @@ export function RunDetailPage({
     return map;
   }, [artifacts]);
 
-  const gateQuestion = useMemo(
-    () => extractGateQuestion(mergedEvents),
-    [mergedEvents]
+  const gatePrompt = useMemo(
+    () => extractGateQuestions(mergedEvents, steps),
+    [mergedEvents, steps]
   );
+
+  const handleSelectGateOption = (qIdx: number, option: string) => {
+    const nextSelected = { ...selectedOptions, [qIdx]: option };
+    setSelectedOptions(nextSelected);
+    if (gatePrompt.questions.length <= 1) {
+      setAnswerText(option);
+      return;
+    }
+    const formatted = gatePrompt.questions
+      .map((q, idx) => {
+        const chosen = nextSelected[idx];
+        return chosen ? `${idx + 1}. ${q.question}\nAnswer: ${chosen}` : null;
+      })
+      .filter((line): line is string => line !== null)
+      .join("\n\n");
+    setAnswerText(formatted);
+  };
 
   const loadRawOutputArtifact = useCallback(
     (artifactId: string) => {
@@ -440,13 +505,14 @@ export function RunDetailPage({
 
   const inspectRawOutputArtifact = useCallback(
     (artifactId: string, stepId?: string) => {
-      setSelectedArtifactId(artifactId);
       const resolvedStepId =
         stepId || artifacts.find((a) => a.id === artifactId)?.step_id;
       if (resolvedStepId) {
         setExpandedStepIds((prev) => ({ ...prev, [resolvedStepId]: true }));
         loadRawOutputArtifact(artifactId);
+        return;
       }
+      setSelectedArtifactId(artifactId);
     },
     [artifacts, loadRawOutputArtifact]
   );
@@ -526,6 +592,31 @@ export function RunDetailPage({
     } catch (err) {
       setActionError(
         err instanceof APIError ? err.message : "Failed to retry run"
+      );
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleCleanRerun = async () => {
+    if (!isOperator) {
+      return;
+    }
+    setActionBusy(true);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      const created = await cleanRerunRun(runId);
+      setActionNotice(`Clean re-run queued as ${created.run_id}.`);
+      onRunUpdated?.();
+      if (onSelectRun) {
+        onSelectRun(created.run_id);
+      } else {
+        await loadRunData();
+      }
+    } catch (err) {
+      setActionError(
+        err instanceof APIError ? err.message : "Failed to start clean re-run"
       );
     } finally {
       setActionBusy(false);
@@ -653,7 +744,10 @@ export function RunDetailPage({
                 )}{" "}
                 tokens ·{" "}
                 <strong className="font-semibold text-[#EDEDED]">
-                  {formatCostUSD(stepUsageTotals.costUSD)}
+                  {formatCostOrSubscription(
+                    stepUsageTotals.costUSD,
+                    subscriptions
+                  )}
                 </strong>
               </span>
             </div>
@@ -692,6 +786,17 @@ export function RunDetailPage({
         {/* Operator Action Bar */}
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-[#26262A] pt-4">
           <div className="flex flex-wrap items-center gap-2">
+            {run.status === "running" && (
+              <button
+                type="button"
+                onClick={() => setLiveDrawerOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#4ADE80]/40 bg-[#4ADE80]/10 px-3 py-1.5 text-xs font-medium text-[#4ADE80] transition-colors hover:bg-[#4ADE80]/20"
+              >
+                <span className="h-2 w-2 animate-pulse rounded-full bg-[#4ADE80]" />
+                <Activity className="h-3.5 w-3.5" />
+                <span>Watch Live</span>
+              </button>
+            )}
             {!terminal && (
               <button
                 type="button"
@@ -727,6 +832,16 @@ export function RunDetailPage({
                 >
                   <RotateCcw className="h-3.5 w-3.5 text-[#A1A1AA]" />
                   <span>Retry</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!isOperator || actionBusy}
+                  onClick={() => void handleCleanRerun()}
+                  title="Start a brand-new run from spec without modifying or deleting this run"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#B4F224]/35 bg-[#B4F224]/10 px-3 py-1.5 text-xs font-medium text-[#B4F224] transition-colors hover:bg-[#B4F224]/20 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>Clean Re-run</span>
                 </button>
               </div>
             )}
@@ -769,10 +884,53 @@ export function RunDetailPage({
                     Human Clarification Gate
                   </h3>
                 </div>
-                {gateQuestion ? (
-                  <p className="mt-2 rounded-lg border border-[#B4F224]/30 bg-[#0E0E10] px-3 py-2.5 text-sm text-[#EDEDED]">
-                    {gateQuestion}
+                {gatePrompt.summary && (
+                  <p className="mt-1.5 text-xs text-[#A1A1AA]">
+                    {gatePrompt.summary}
                   </p>
+                )}
+                {gatePrompt.questions.length > 0 ? (
+                  <div className="mt-2.5 space-y-2.5">
+                    {gatePrompt.questions.map((item, qIdx) => (
+                      <div
+                        key={qIdx}
+                        className="rounded-lg border border-[#B4F224]/30 bg-[#0E0E10] px-3.5 py-3"
+                      >
+                        <p className="text-sm font-medium text-[#EDEDED]">
+                          {gatePrompt.questions.length > 1
+                            ? `${qIdx + 1}. ${item.question}`
+                            : item.question}
+                        </p>
+                        {item.options.length > 0 && (
+                          <div className="mt-2.5 flex flex-wrap gap-2">
+                            {item.options.map((opt, optIdx) => {
+                              const isSelected =
+                                selectedOptions[qIdx] === opt ||
+                                (gatePrompt.questions.length === 1 &&
+                                  answerText.trim() === opt);
+                              return (
+                                <button
+                                  key={optIdx}
+                                  type="button"
+                                  disabled={!isOperator || actionBusy}
+                                  onClick={() =>
+                                    handleSelectGateOption(qIdx, opt)
+                                  }
+                                  className={`rounded-lg border px-3 py-1.5 text-left text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                                    isSelected
+                                      ? "border-[#B4F224] bg-[#B4F224]/20 text-[#B4F224]"
+                                      : "border-[#26262A] bg-[#131316] text-[#EDEDED] hover:border-[#B4F224]/50 hover:bg-[#B4F224]/10"
+                                  }`}
+                                >
+                                  {opt}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
                 ) : (
                   <p className="mt-1 text-xs text-[#A1A1AA]">
                     This run is paused waiting for your decision or clarification. Submitting posts to GitHub and requeues the run.
@@ -921,6 +1079,17 @@ export function RunDetailPage({
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2">
+                          {step.status === "running" && (
+                            <button
+                              type="button"
+                              onClick={() => setLiveDrawerOpen(true)}
+                              className="inline-flex items-center gap-1.5 rounded-md border border-[#4ADE80]/40 bg-[#4ADE80]/10 px-2.5 py-1 font-mono text-[11px] font-medium text-[#4ADE80] transition-colors hover:bg-[#4ADE80]/20"
+                            >
+                              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#4ADE80]" />
+                              <Activity className="h-3 w-3" />
+                              <span>Watch Live</span>
+                            </button>
+                          )}
                           {step.status === "failed" && rawArtifactId && (
                             <button
                               type="button"
@@ -978,7 +1147,11 @@ export function RunDetailPage({
                           {formatTokenCount(step.tokens_out)} out
                         </span>
                         <span className="text-[#EDEDED]">
-                          {formatCostUSD(step.estimated_cost_usd)}
+                          {formatCostOrSubscription(
+                            step.estimated_cost_usd,
+                            subscriptions,
+                            { harness: step.harness }
+                          )}
                         </span>
                       </div>
 
@@ -1168,18 +1341,45 @@ export function RunDetailPage({
             )}
           </section>
 
-          {/* Timestamped Monospace Event Log */}
+          {/* Timestamped Monospace Event Log (lazy-loaded on demand) */}
           <section className="rounded-xl border border-[#26262A] bg-[#131316] p-5">
             <div className="flex items-center justify-between border-b border-[#26262A] pb-3">
-              <h3 className="text-sm font-semibold text-[#EDEDED]">
-                Event Log
-              </h3>
-              <span className="font-mono text-[11px] tabular-nums text-[#71717A]">
-                {mergedEvents.length} events
-              </span>
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-[#EDEDED]">
+                  Event Log
+                </h3>
+                {eventsLoaded && (
+                  <span className="font-mono text-[11px] tabular-nums text-[#71717A]">
+                    {mergedEvents.length} events
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !eventLogOpen;
+                  setEventLogOpen(next);
+                  if (next && !eventsLoaded && !eventsLoading) {
+                    void loadEvents();
+                  }
+                }}
+                className="rounded-lg border border-[#26262A] bg-[#0E0E10] px-2.5 py-1 font-mono text-[11px] text-[#A1A1AA] transition-colors hover:border-[#3F3F46] hover:text-[#EDEDED]"
+              >
+                {eventLogOpen ? "Hide Event Log" : "Show Event Log"}
+              </button>
             </div>
 
-            {mergedEvents.length === 0 ? (
+            {!eventLogOpen ? (
+              <p className="mt-3 text-xs text-[#71717A]">
+                Event log is not pre-loaded. Click &ldquo;Show Event Log&rdquo; to load run events.
+              </p>
+            ) : eventsLoading ? (
+              <p className="mt-4 text-xs text-[#71717A]">
+                Loading events...
+              </p>
+            ) : eventsError ? (
+              <p className="mt-4 text-xs text-[#F87171]">{eventsError}</p>
+            ) : mergedEvents.length === 0 ? (
               <p className="mt-4 text-xs text-[#71717A]">
                 No events recorded yet.
               </p>
@@ -1375,6 +1575,14 @@ export function RunDetailPage({
           </section>
         </aside>
       </div>
+
+      {liveDrawerOpen && (
+        <LiveAgentDrawer
+          runId={run.id}
+          issueTitle={run.issue_title}
+          onClose={() => setLiveDrawerOpen(false)}
+        />
+      )}
     </div>
   );
 }

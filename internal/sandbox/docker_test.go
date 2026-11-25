@@ -296,7 +296,7 @@ func TestDocker_TranslatesBindSourcesFromContainerStateDirToHostStateDir(t *test
 }
 
 func TestWrapCommandWithOAuthCopy_KeepsCredentialsInOwningHome(t *testing.T) {
-	wrapped := wrapCommandWithOAuthCopy([]string{"agy", "--output-format", "stream-json", "-p", "hi"})
+	wrapped := wrapCommandWithOAuthCopy([]string{"agy", "--output-format", "stream-json", "-p", "hi"}, false)
 	if len(wrapped) < 4 || wrapped[0] != "sh" || wrapped[1] != "-c" {
 		t.Fatalf("unexpected wrapped command: %v", wrapped)
 	}

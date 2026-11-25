@@ -42,6 +42,8 @@ import {
   fetchSandboxStatus,
   getOperatorToken,
   logout,
+  SubscriptionUsage,
+  fetchSubscriptionUsage,
   pauseQueue,
   resumeQueue,
   setOperatorToken,
@@ -59,7 +61,7 @@ import { PluginsPage } from "./pages/PluginsPage";
 import { RetroPage } from "./pages/RetroPage";
 import { RunDetailPage } from "./pages/RunDetailPage";
 import { RunsPage } from "./pages/RunsPage";
-import { formatCostUSD } from "./utils/format";
+import { formatCostOrSubscription } from "./utils/format";
 
 export type NavSection = PaletteSectionId;
 
@@ -333,6 +335,7 @@ export function App() {
   const [configData, setConfigData] = useState<ConfigResponse | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [runs, setRuns] = useState<Run[]>([]);
+  const [subscriptions, setSubscriptions] = useState<SubscriptionUsage[]>([]);
   const [sandboxStatus, setSandboxStatus] = useState<SandboxImageStatus | null>(null);
   const [sandboxBuilding, setSandboxBuilding] = useState(false);
   const [sandboxBuildError, setSandboxBuildError] = useState<string | null>(null);
@@ -349,7 +352,7 @@ export function App() {
 
   const refreshSnapshot = useCallback(async () => {
     try {
-      const [meRes, capRes, runsRes, cfgRes, healthRes, sbRes] =
+      const [meRes, capRes, runsRes, cfgRes, healthRes, sbRes, subRes] =
         await Promise.allSettled([
           fetchMe(),
           fetchCapacity(),
@@ -357,6 +360,7 @@ export function App() {
           fetchConfig(),
           fetchHealth(),
           fetchSandboxStatus(),
+          fetchSubscriptionUsage(),
         ]);
 
       let sawUnauthorized = false;
@@ -384,6 +388,9 @@ export function App() {
       }
       if (sbRes.status === "fulfilled") {
         setSandboxStatus(sbRes.value);
+      }
+      if (subRes.status === "fulfilled") {
+        setSubscriptions(subRes.value.subscriptions ?? []);
       }
 
       if (runsRes.status === "fulfilled") {
@@ -823,7 +830,7 @@ export function App() {
   return (
     <div className="flex min-h-screen bg-[#0A0A0B] text-[#EDEDED]">
       {/* Desktop Left Sidebar */}
-      <aside className="hidden w-60 shrink-0 flex-col border-r border-[#26262A] bg-[#0E0E10] lg:flex">
+      <aside className="hidden w-60 shrink-0 flex-col border-r border-[#26262A] bg-[#0E0E10] lg:sticky lg:top-0 lg:flex lg:h-screen lg:overflow-y-auto">
         {renderSidebarContent()}
       </aside>
 
@@ -882,15 +889,21 @@ export function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Total Spend This Week */}
+            {/* Total Spend This Week / Subscription Usage */}
             <div
               data-testid="weekly-spend-pill"
-              title="Estimated spend across runs created in the last 7 days"
+              title="Estimated spend across runs created in the last 7 days or live subscription usage"
               className="hidden items-center gap-1.5 rounded-full border border-[#26262A] bg-[#131316] px-3 py-1 font-mono text-[11px] tabular-nums sm:inline-flex"
             >
-              <span className="text-[#71717A]">7d spend</span>
+              <span className="text-[#71717A]">
+                {weeklySpendUSD <= 0 && subscriptions.length > 0
+                  ? "Quota"
+                  : "7d spend"}
+              </span>
               <span className="font-medium text-[#EDEDED]">
-                {formatCostUSD(weeklySpendUSD)}
+                {formatCostOrSubscription(weeklySpendUSD, subscriptions, {
+                  includeUsage: true,
+                })}
               </span>
             </div>
 
@@ -1120,6 +1133,7 @@ export function App() {
                   runId={selectedRunId}
                   principal={principal}
                   onBack={() => setSelectedRunId(null)}
+                  onSelectRun={handleSelectRun}
                   onRunUpdated={() => {
                     setRunsRefreshTick((n) => n + 1);
                     void refreshSnapshot();

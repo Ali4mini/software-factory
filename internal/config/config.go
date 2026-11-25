@@ -276,7 +276,7 @@ func defaultConfig() Config {
 		Preemption: PreemptionConfig{
 			Enabled:         false,
 			PollInterval:    10 * time.Second,
-			MaxLoadAvgRatio: 0.85,
+			MaxLoadAvgRatio: 1.75,
 			MinFreeMemMB:    1024,
 		},
 	}

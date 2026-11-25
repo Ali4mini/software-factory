@@ -82,6 +82,13 @@ func (m *Monitor) WithHealthyStreak(n int) *Monitor {
 func (m *Monitor) SetConfig(cfg config.PreemptionConfig) {
 	m.mu.Lock()
 	m.cfg = cfg
+	if !cfg.Enabled {
+		m.status.Store(&CapacityStatus{
+			Admitting: true,
+			Preempted: false,
+			CheckedAt: time.Now().UTC(),
+		})
+	}
 	m.mu.Unlock()
 }
 

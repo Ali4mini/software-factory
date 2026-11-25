@@ -18,6 +18,7 @@ import (
 
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/harness"
+	"github.com/Ali4mini/software-factory/internal/livelog"
 	"github.com/Ali4mini/software-factory/internal/llmproxy"
 	"github.com/Ali4mini/software-factory/internal/mcpbridge"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
@@ -192,6 +193,7 @@ type EngineDeps struct {
 	LLMProxyURL    string
 	LLMProxyBudget llmproxy.Budget
 	VerifyGate     *VerifyGate
+	LiveLogs       *livelog.Hub
 	Logger         *slog.Logger
 }
 
@@ -213,6 +215,7 @@ type Engine struct {
 	llmProxyURL    string
 	llmProxyBudget llmproxy.Budget
 	verifyGate     *VerifyGate
+	liveLogs       *livelog.Hub
 	logger         *slog.Logger
 }
 
@@ -259,6 +262,7 @@ func NewEngine(deps EngineDeps) *Engine {
 		llmProxyURL:    strings.TrimRight(strings.TrimSpace(deps.LLMProxyURL), "/"),
 		llmProxyBudget: deps.LLMProxyBudget,
 		verifyGate:     verifyGate,
+		liveLogs:       deps.LiveLogs,
 		logger:         logger,
 	}
 	if deps.Config != nil {
@@ -368,6 +372,7 @@ type runContextData struct {
 	coderRiskReason    string
 	reviewerRiskFlag   bool
 	reviewerRiskReason string
+	lastRerunAt        time.Time
 	steps              []store.Step
 }
 
@@ -875,7 +880,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			startRound := 1
 			if tierIndex == startTier {
 				var restoredFailure string
-				startRound, restoredFailure = resumeRoundState(rctx.steps, tierIndex, maxRounds)
+				startRound, restoredFailure = resumeRoundState(rctx.steps, tierIndex, maxRounds, rctx.lastRerunAt)
 				if priorFailure == "" && restoredFailure != "" {
 					priorFailure = restoredFailure
 				}
@@ -886,8 +891,8 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 					return e.handleInterrupted(ctx, run, activeStep, cleanup)
 				}
 
-				skipBuild := hasUnresolvedCompletedStep(rctx.steps, "build", tierIndex, round, "verify", "review")
-				skipVerify := hasUnresolvedCompletedStep(rctx.steps, "verify", tierIndex, round, "review")
+				skipBuild := hasUnresolvedCompletedStep(rctx.steps, "build", tierIndex, round, rctx.lastRerunAt, "verify", "review")
+				skipVerify := hasUnresolvedCompletedStep(rctx.steps, "verify", tierIndex, round, rctx.lastRerunAt, "review")
 
 				// 2a. build (Coder)
 				if !skipBuild && !skipVerify {
@@ -1664,7 +1669,8 @@ func (e *Engine) runAgentStep(
 	// immediately after sandbox execution so it never pollutes git diff.
 	if info, statErr := os.Stat(workspaceDir); statErr == nil && info.IsDir() {
 		hostPromptPath := filepath.Join(workspaceDir, promptName)
-		if writeErr := os.WriteFile(hostPromptPath, []byte(prepRes.Prompt), 0o600); writeErr == nil {
+		if writeErr := os.WriteFile(hostPromptPath, []byte(prepRes.Prompt), 0o644); writeErr == nil {
+			_ = os.Chmod(hostPromptPath, 0o644)
 			defer func() { _ = os.Remove(hostPromptPath) }()
 		}
 	}
@@ -1714,6 +1720,14 @@ func (e *Engine) runAgentStep(
 		preProxyUsage = e.llmProxy.Usage(run.ID)
 	}
 
+	var onOutput func(stream string, chunk []byte)
+	if e.liveLogs != nil {
+		e.liveLogs.StartStep(run.ID, step.ID, step.StepName, params.Harness, params.Model)
+		onOutput = func(stream string, chunk []byte) {
+			e.liveLogs.AppendChunk(run.ID, stream, chunk)
+		}
+	}
+
 	execRes, err := e.sandbox.RunInSandbox(ctx, sandbox.ExecRequest{
 		RunID:            run.ID,
 		Project:          cfg.Project.Name,
@@ -1728,7 +1742,11 @@ func (e *Engine) runAgentStep(
 		LLMProxyURL:      rt.llmProxyURL,
 		LLMProxyToken:    rt.llmProxyToken,
 		SessionDir:       rt.sessionDir,
+		OnOutput:         onOutput,
 	})
+	if e.liveLogs != nil {
+		e.liveLogs.FinishStep(run.ID, normalizeRawExitCode(execRes.ExitCode, execRes.TimedOut))
+	}
 	if err != nil {
 		rawRef := e.saveRawAgentOutput(ctx, run.ID, step, store.RawAgentOutput{
 			StepName:   step.StepName,
@@ -1840,6 +1858,9 @@ func (e *Engine) loadRunContext(ctx context.Context, runID string) (runContextDa
 	for _, ev := range events {
 		if ev.EventType == "run_queued" {
 			data.hasQueuedEvent = true
+		}
+		if ev.EventType == "run_rerun" {
+			data.lastRerunAt = ev.CreatedAt
 		}
 		var payload map[string]any
 		if err := json.Unmarshal([]byte(ev.PayloadJSON), &payload); err != nil {
@@ -2303,9 +2324,12 @@ func hasInterruptedStep(steps []store.Step, stepName string, tierIndex, round in
 	return false
 }
 
-func hasUnresolvedCompletedStep(steps []store.Step, targetStep string, tierIndex, round int, laterSteps ...string) bool {
+func hasUnresolvedCompletedStep(steps []store.Step, targetStep string, tierIndex, round int, afterTime time.Time, laterSteps ...string) bool {
 	completed := false
 	for _, st := range steps {
+		if !afterTime.IsZero() && st.StartedAt.Before(afterTime) {
+			continue
+		}
 		if st.TierIndex != tierIndex || st.Round != round {
 			continue
 		}
@@ -2325,7 +2349,7 @@ func hasUnresolvedCompletedStep(steps []store.Step, targetStep string, tierIndex
 	return completed
 }
 
-func resumeRoundState(steps []store.Step, tierIndex, maxRounds int) (startRound int, priorFailure string) {
+func resumeRoundState(steps []store.Step, tierIndex, maxRounds int, afterTime time.Time) (startRound int, priorFailure string) {
 	failedRounds := make(map[int]bool)
 	for _, st := range steps {
 		if st.Status != "failed" {
@@ -2349,6 +2373,9 @@ func resumeRoundState(steps []store.Step, tierIndex, maxRounds int) (startRound 
 		if st.TierIndex <= tierIndex && reason != "" {
 			priorFailure = reason
 		}
+		if !afterTime.IsZero() && st.StartedAt.Before(afterTime) {
+			continue
+		}
 		if st.TierIndex == tierIndex && st.Round >= 1 {
 			failedRounds[st.Round] = true
 		}
@@ -2357,6 +2384,9 @@ func resumeRoundState(steps []store.Step, tierIndex, maxRounds int) (startRound 
 	startRound = 1
 	for startRound <= maxRounds && failedRounds[startRound] {
 		startRound++
+	}
+	if startRound > maxRounds {
+		startRound = 1
 	}
 	return startRound, priorFailure
 }

@@ -65,6 +65,13 @@ type RerunRequest struct {
 	StartTier *int `json:"start_tier,omitempty"`
 }
 
+// CleanRerunResponse is returned by POST /api/v1/runs/{id}/clean-rerun.
+type CleanRerunResponse struct {
+	RunID       string `json:"run_id"`
+	SourceRunID string `json:"source_run_id"`
+	Status      string `json:"status"`
+}
+
 // AnswerRequest is the JSON body required by POST /api/v1/runs/{id}/answer.
 type AnswerRequest struct {
 	Answer string `json:"answer"`
@@ -196,6 +203,7 @@ func (s *Server) registerControlPlaneRoutes() {
 
 	s.mux.Handle("POST /api/v1/runs/{id}/cancel", opOnly(s.handleCancelRun))
 	s.mux.Handle("POST /api/v1/runs/{id}/rerun", opOnly(s.handleRerunRun))
+	s.mux.Handle("POST /api/v1/runs/{id}/clean-rerun", opOnly(s.handleCleanRerunRun))
 	s.mux.Handle("POST /api/v1/runs/{id}/answer", opOnly(s.handleAnswerRun))
 	s.mux.Handle("POST /api/v1/queue/pause", opOnly(s.handleQueuePause))
 	s.mux.Handle("POST /api/v1/queue/resume", opOnly(s.handleQueueResume))
@@ -414,6 +422,129 @@ func (s *Server) handleRerunRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleCleanRerunRun(w http.ResponseWriter, r *http.Request) {
+	p, ok := ActorFromContext(r.Context())
+	if !ok {
+		writeUnauthorized(w)
+		return
+	}
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "store not initialized")
+		return
+	}
+
+	runID := strings.TrimSpace(r.PathValue("id"))
+	if runID == "" {
+		writeError(w, http.StatusBadRequest, "run id is required")
+		return
+	}
+
+	oldRun, err := s.store.GetRun(r.Context(), runID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "run not found")
+			return
+		}
+		s.logger.Error("get run for clean-rerun failed", "run_id", runID, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to load run")
+		return
+	}
+
+	var issueBody string
+	var issueLabels []string
+	if events, evErr := s.store.ListEvents(r.Context(), runID, 0); evErr == nil {
+		for _, ev := range events {
+			if ev.EventType != "run_queued" && ev.EventType != "issue_triggered" {
+				continue
+			}
+			var payload map[string]any
+			if json.Unmarshal([]byte(ev.PayloadJSON), &payload) != nil {
+				continue
+			}
+			if b, ok := payload["issue_body"].(string); ok && strings.TrimSpace(b) != "" {
+				issueBody = b
+			}
+			if rawLabels, ok := payload["issue_labels"].([]any); ok && len(rawLabels) > 0 {
+				issueLabels = nil
+				for _, item := range rawLabels {
+					if lbl, ok := item.(string); ok && strings.TrimSpace(lbl) != "" {
+						issueLabels = append(issueLabels, strings.TrimSpace(lbl))
+					}
+				}
+			}
+		}
+	}
+
+	newRunID := newRunID()
+	now := time.Now().UTC()
+	newRun := store.Run{
+		ID:          newRunID,
+		IssueNumber: oldRun.IssueNumber,
+		IssueTitle:  oldRun.IssueTitle,
+		IssueURL:    oldRun.IssueURL,
+		Branch:      oldRun.Branch,
+		Status:      "queued",
+		CurrentStep: "spec",
+		CurrentTier: 0,
+		RiskLevel:   "low",
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := s.store.CreateRun(r.Context(), newRun); err != nil {
+		s.logger.Error("create clean-rerun failed", "source_run_id", runID, "new_run_id", newRunID, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to create clean run")
+		return
+	}
+
+	queuedPayload := map[string]any{
+		"issue_number":     oldRun.IssueNumber,
+		"clean_rerun_from": oldRun.ID,
+	}
+	if issueBody != "" {
+		queuedPayload["issue_body"] = issueBody
+	}
+	if len(issueLabels) > 0 {
+		queuedPayload["issue_labels"] = issueLabels
+	}
+	if _, err := s.store.AppendEvent(r.Context(), store.Event{
+		RunID:       newRunID,
+		EventType:   "run_queued",
+		ActorType:   ActorTypeHuman,
+		ActorID:     p.ActorID,
+		PayloadJSON: mustJSON(queuedPayload),
+		CreatedAt:   now,
+	}); err != nil {
+		s.logger.Warn("failed to append run_queued for clean-rerun", "new_run_id", newRunID, "error", err)
+	}
+
+	if _, err := s.store.AppendEvent(r.Context(), store.Event{
+		RunID:     oldRun.ID,
+		EventType: "run_clean_rerun",
+		ActorType: ActorTypeHuman,
+		ActorID:   p.ActorID,
+		PayloadJSON: mustJSON(map[string]any{
+			"new_run_id": newRunID,
+		}),
+		CreatedAt: now,
+	}); err != nil {
+		s.logger.Warn("failed to append run_clean_rerun audit event", "source_run_id", oldRun.ID, "error", err)
+	}
+
+	if s.scheduler != nil {
+		if err := s.scheduler.Enqueue(r.Context(), newRunID); err != nil {
+			s.logger.Error("enqueue clean-rerun failed", "new_run_id", newRunID, "error", err)
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("enqueue clean-rerun: %v", err))
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusCreated, CleanRerunResponse{
+		RunID:       newRunID,
+		SourceRunID: oldRun.ID,
+		Status:      "queued",
+	})
 }
 
 func (s *Server) handleAnswerRun(w http.ResponseWriter, r *http.Request) {

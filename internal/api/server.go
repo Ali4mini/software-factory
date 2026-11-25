@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Ali4mini/software-factory/internal/config"
+	"github.com/Ali4mini/software-factory/internal/livelog"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
 	"github.com/Ali4mini/software-factory/internal/preemption"
 	"github.com/Ali4mini/software-factory/internal/queue"
@@ -122,6 +123,7 @@ type ServerDeps struct {
 	LookupEnv            func(string) (string, bool)
 	SSEPollInterval      time.Duration
 	SSEHeartbeatInterval time.Duration
+	LiveLogs             *livelog.Hub
 }
 
 // Server serves the /api/v1 HTTP endpoints and provides clean route/middleware
@@ -147,6 +149,7 @@ type Server struct {
 	usageCache           SubscriptionUsageResponse
 	usageCacheUntil      time.Time
 	usageCacheValid      bool
+	liveLogs             *livelog.Hub
 	sandboxBuilding      atomic.Bool
 	sandboxBuildMu       sync.Mutex
 	sandboxBuildErr      string
@@ -397,6 +400,7 @@ func NewServer(deps ServerDeps) *Server {
 		mux:                  http.NewServeMux(),
 		ssePollInterval:      ssePoll,
 		sseHeartbeatInterval: sseHeartbeat,
+		liveLogs:             deps.LiveLogs,
 	}
 	s.registerPhase0Routes()
 	s.registerPhase1Routes()
@@ -413,6 +417,7 @@ func (s *Server) registerPhase0Routes() {
 	s.mux.Handle("GET /api/v1/runs/{id}/events", s.RequireAuth(http.HandlerFunc(s.handleListRunEvents)))
 	s.mux.Handle("GET /api/v1/runs/{id}/tool-calls", s.RequireAuth(http.HandlerFunc(s.handleListRunToolCalls)))
 	s.mux.Handle("GET /api/v1/runs/{id}/llm-requests", s.RequireAuth(http.HandlerFunc(s.handleListRunLLMRequests)))
+	s.mux.Handle("GET /api/v1/runs/{id}/live", s.RequireAuth(http.HandlerFunc(s.handleRunLive)))
 }
 
 func (s *Server) registerPhase1Routes() {

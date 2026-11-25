@@ -13,15 +13,20 @@ import {
 import {
   APIError,
   CapacityResponse,
+  FactoryConfig,
   KnobState,
   Principal,
   Run,
+  SubscriptionUsage,
   fetchCapacity,
+  fetchConfig,
   fetchKnobs,
   fetchMe,
   fetchRuns,
+  fetchSubscriptionUsage,
   pauseQueue,
   resumeQueue,
+  updateConfig,
   updateKnob,
 } from "../api/client";
 import {
@@ -29,7 +34,11 @@ import {
   ChartPoint,
   RadialLoadGauge,
 } from "../components/AreaChart";
-import { formatCostUSD, formatTimestamp } from "../utils/format";
+import {
+  formatCostUSD,
+  formatResetCountdown,
+  formatTimestamp,
+} from "../utils/format";
 
 export interface CapacityPageProps {
   principal?: Principal | null;
@@ -119,6 +128,9 @@ export function CapacityPage({
   );
   const [capacity, setCapacity] = useState<CapacityResponse | null>(null);
   const [knobs, setKnobs] = useState<KnobState[]>([]);
+  const [subscriptions, setSubscriptions] = useState<SubscriptionUsage[]>([]);
+  const [factoryConfig, setFactoryConfig] = useState<FactoryConfig | null>(null);
+  const [preemptBusy, setPreemptBusy] = useState(false);
   const [localRuns, setLocalRuns] = useState<Run[]>(propRuns ?? []);
   const [draftValues, setDraftValues] = useState<Record<string, string>>({});
   const [knobErrors, setKnobErrors] = useState<Record<string, string>>({});
@@ -161,11 +173,17 @@ export function CapacityPage({
 
   const loadState = useCallback(async () => {
     try {
-      const [capRes, knobsRes] = await Promise.all([
+      const [capRes, knobsRes, subRes, cfgRes] = await Promise.all([
         fetchCapacity(),
         fetchKnobs(),
+        fetchSubscriptionUsage().catch(() => ({ subscriptions: [] })),
+        fetchConfig().catch(() => null),
       ]);
       setCapacity(capRes);
+      setSubscriptions(subRes.subscriptions ?? []);
+      if (cfgRes?.config) {
+        setFactoryConfig(cfgRes.config);
+      }
       const list = knobsRes.knobs ?? [];
       setKnobs(list);
       setDraftValues((prev) => {
@@ -417,6 +435,49 @@ export function CapacityPage({
                 {capacity.preemption.reason}
               </p>
             )}
+            {factoryConfig && (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  disabled={!isOperator || preemptBusy}
+                  onClick={async () => {
+                    if (!factoryConfig) return;
+                    setPreemptBusy(true);
+                    try {
+                      const nextEnabled = !factoryConfig.preemption.enabled;
+                      const res = await updateConfig({
+                        preemption: {
+                          ...factoryConfig.preemption,
+                          enabled: nextEnabled,
+                        },
+                      });
+                      setFactoryConfig(res.config);
+                      await loadState();
+                      onCapacityChanged?.();
+                    } catch (err) {
+                      setError(
+                        err instanceof APIError
+                          ? err.message
+                          : "Failed to toggle preemption"
+                      );
+                    } finally {
+                      setPreemptBusy(false);
+                    }
+                  }}
+                  className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                    factoryConfig.preemption.enabled
+                      ? "border-[#3F3F46] bg-[#0E0E10] text-[#A1A1AA] hover:border-[#FBBF24]/50 hover:text-[#FBBF24]"
+                      : "border-[#FBBF24]/40 bg-[#FBBF24]/10 text-[#FBBF24] hover:bg-[#FBBF24]/20"
+                  }`}
+                >
+                  {preemptBusy
+                    ? "Updating..."
+                    : factoryConfig.preemption.enabled
+                      ? "Preemption: ON (click to disable)"
+                      : "Preemption: OFF (click to enable)"}
+                </button>
+              </div>
+            )}
           </div>
         </div>
 
@@ -557,6 +618,79 @@ export function CapacityPage({
           )}
         </div>
       </div>
+
+      {subscriptions.length > 0 && (
+        <section className="rounded-xl border border-[#26262A] bg-[#131316] p-5">
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[#A1A1AA]">
+              Subscription Usage &amp; Rate Limits
+            </h3>
+            <span className="font-mono text-[11px] text-[#71717A]">
+              Live OAuth quota
+            </span>
+          </div>
+          <div className="grid gap-4 md:grid-cols-2">
+            {subscriptions.map((sub) => (
+              <div
+                key={sub.provider}
+                className="rounded-lg border border-[#26262A] bg-[#0E0E10] p-4"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-semibold text-[#EDEDED]">
+                    {sub.label}
+                  </span>
+                  <span
+                    className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium ${
+                      sub.limit_reached || !sub.allowed
+                        ? "border-[#F87171]/40 bg-[#F87171]/15 text-[#F87171]"
+                        : "border-[#34D399]/35 bg-[#34D399]/10 text-[#34D399]"
+                    }`}
+                  >
+                    {sub.limit_reached || !sub.allowed ? "limit reached" : "active"}
+                  </span>
+                </div>
+                {sub.error ? (
+                  <p className="mt-2 text-xs text-[#FBBF24]">{sub.error}</p>
+                ) : (
+                  <div className="mt-3 space-y-3">
+                    {sub.windows.map((win) => {
+                      const remaining = Math.min(
+                        100,
+                        Math.max(0, Math.round(100 - win.used_percent))
+                      );
+                      const barColor =
+                        remaining <= 10
+                          ? "bg-[#F87171]"
+                          : remaining <= 30
+                            ? "bg-[#FBBF24]"
+                            : "bg-[#B4F224]";
+                      return (
+                        <div key={win.id}>
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="text-[#A1A1AA]">{win.label}</span>
+                            <span className="font-mono tabular-nums text-[#EDEDED]">
+                              {remaining}% left ·{" "}
+                              <span className="text-[#71717A]">
+                                resets in {formatResetCountdown(win.reset_after_seconds)}
+                              </span>
+                            </span>
+                          </div>
+                          <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-[#26262A]">
+                            <div
+                              className={`h-full rounded-full transition-all ${barColor}`}
+                              style={{ width: `${remaining}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Two-Tier Concurrency & Wait Breakdown */}
       <div className="grid gap-4 lg:grid-cols-3" data-testid="two-tier-capacity">
