@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -242,6 +244,7 @@ func BuildFactorySnapshot(ctx context.Context, st *store.Store, cfg *config.Conf
 			if cut {
 				payload += "..."
 			}
+			payload = redactSecretTokens(redactURLUserinfo(payload))
 			snap.RecentEvents = append(snap.RecentEvents, SnapshotEvent{
 				ID:        ev.ID,
 				RunID:     ev.RunID,
@@ -269,6 +272,13 @@ func BuildFactorySnapshot(ctx context.Context, st *store.Store, cfg *config.Conf
 		knobs, err := st.ListKnobs(ctx)
 		if err != nil {
 			return "", fmt.Errorf("chat snapshot: list runtime knobs: %w", err)
+		}
+		for i := range knobs {
+			if isSecretKey(knobs[i].Key) {
+				knobs[i].Value = "[REDACTED]"
+			} else {
+				knobs[i].Value = redactSecretTokens(redactURLUserinfo(knobs[i].Value))
+			}
 		}
 		snap.RuntimeKnobs = knobs
 	}
@@ -345,6 +355,7 @@ func hydrateSnapshotRun(ctx context.Context, st *store.Store, r store.Run) (Snap
 		if cut {
 			summary += "..."
 		}
+		summary = redactSecretTokens(redactURLUserinfo(summary))
 		sr.Steps = append(sr.Steps, SnapshotStep{
 			ID:        step.ID,
 			StepName:  step.StepName,
@@ -482,12 +493,29 @@ func redactConfigSecrets(cfg *config.Config) *config.Config {
 		return nil
 	}
 	cp := cfg.Clone()
+	if containsInlineKeyOrSecret(cp.Git.Signing.KeyEnv) {
+		cp.Git.Signing.KeyEnv = "[REDACTED]"
+	}
+	if containsInlineKeyOrSecret(cp.Git.Signing.KeyPath) {
+		cp.Git.Signing.KeyPath = "[REDACTED]"
+	}
 	for i := range cp.Plugins {
+		cp.Plugins[i].Source = redactURLUserinfo(cp.Plugins[i].Source)
 		if cp.Plugins[i].Config != nil {
 			cp.Plugins[i].Config = redactAnyMap(cp.Plugins[i].Config)
 		}
 	}
 	return cp
+}
+
+func containsInlineKeyOrSecret(s string) bool {
+	if s == "" {
+		return false
+	}
+	if strings.Contains(strings.ToUpper(s), "-----BEGIN") || strings.ContainsAny(s, "\r\n") {
+		return true
+	}
+	return secretTokenPattern.MatchString(s)
 }
 
 func redactAnyMap(m map[string]any) map[string]any {
@@ -500,24 +528,42 @@ func redactAnyMap(m map[string]any) map[string]any {
 			out[k] = "[REDACTED]"
 			continue
 		}
-		switch typed := v.(type) {
-		case map[string]any:
-			out[k] = redactAnyMap(typed)
-		case []any:
-			arr := make([]any, len(typed))
-			for i, elem := range typed {
-				if sub, ok := elem.(map[string]any); ok {
-					arr[i] = redactAnyMap(sub)
-				} else {
-					arr[i] = elem
-				}
-			}
-			out[k] = arr
-		default:
-			out[k] = v
-		}
+		out[k] = redactAnyValue(v)
 	}
 	return out
+}
+
+func redactAnyValue(v any) any {
+	switch typed := v.(type) {
+	case map[string]any:
+		return redactAnyMap(typed)
+	case map[string]string:
+		out := make(map[string]string, len(typed))
+		for k, val := range typed {
+			if isSecretKey(k) {
+				out[k] = "[REDACTED]"
+			} else {
+				out[k] = redactSecretTokens(redactURLUserinfo(val))
+			}
+		}
+		return out
+	case []any:
+		arr := make([]any, len(typed))
+		for i, elem := range typed {
+			arr[i] = redactAnyValue(elem)
+		}
+		return arr
+	case []string:
+		arr := make([]string, len(typed))
+		for i, elem := range typed {
+			arr[i] = redactSecretTokens(redactURLUserinfo(elem))
+		}
+		return arr
+	case string:
+		return redactSecretTokens(redactURLUserinfo(typed))
+	default:
+		return v
+	}
 }
 
 func isSecretKey(key string) bool {
@@ -525,12 +571,67 @@ func isSecretKey(key string) bool {
 	if lower == "" {
 		return false
 	}
-	for _, needle := range []string{"token", "secret", "password", "passwd", "api_key", "apikey", "private_key", "credential", "pat", "bearer", "auth"} {
+	for _, needle := range []string{
+		"token",
+		"secret",
+		"password",
+		"passwd",
+		"api_key",
+		"apikey",
+		"private_key",
+		"credential",
+		"bearer",
+		"authorization",
+		"github_pat",
+		"auth_token",
+		"auth_header",
+		"auth_key",
+		"auth_secret",
+		"basic_auth",
+		"bearer_auth",
+	} {
 		if strings.Contains(lower, needle) {
 			return true
 		}
 	}
+	if lower == "pat" || strings.HasPrefix(lower, "pat_") || strings.HasSuffix(lower, "_pat") || strings.Contains(lower, "_pat_") {
+		return true
+	}
+	if lower == "auth" {
+		return true
+	}
 	return false
+}
+
+var secretTokenPattern = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+|\b(?:ghp|github_pat)_[A-Za-z0-9_]+|\bAKIA[0-9A-Z]{8,}|(?:^|[^A-Za-z0-9_])(sk-[A-Za-z0-9_-]{4,})`)
+
+func redactSecretTokens(s string) string {
+	if s == "" {
+		return s
+	}
+	return secretTokenPattern.ReplaceAllStringFunc(s, func(match string) string {
+		if len(match) > 0 && match[0] != 's' && match[0] != 'S' && match[0] != 'g' && match[0] != 'G' && match[0] != 'A' && match[0] != 'a' && match[0] != 'B' && match[0] != 'b' {
+			// Preserve leading non-alphanumeric delimiter before sk-...
+			return match[:1] + "[REDACTED]"
+		}
+		return "[REDACTED]"
+	})
+}
+
+func redactURLUserinfo(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.Contains(trimmed, "://") || !strings.Contains(trimmed, "@") {
+		return raw
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.User == nil {
+		return raw
+	}
+	if _, hasPass := parsed.User.Password(); hasPass || parsed.User.Username() != "" {
+		parsed.User = url.User("[REDACTED]")
+		return parsed.String()
+	}
+	return raw
 }
 
 // isNotFoundErr is a small helper for callers inspecting store.ErrNotFound.

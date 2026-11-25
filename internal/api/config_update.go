@@ -115,6 +115,7 @@ type configUpdatePayload struct {
 	Crew       *config.CrewConfig    `json:"crew,omitempty"`
 	RiskPolicy json.RawMessage       `json:"risk_policy,omitempty"`
 	Retro      *config.RetroConfig   `json:"retro,omitempty"`
+	Chat       *config.ChatConfig    `json:"chat,omitempty"`
 	Preemption *preemptionConfigJSON `json:"preemption,omitempty"`
 	Plugins    *[]config.PluginDecl  `json:"plugins,omitempty"`
 }
@@ -205,6 +206,11 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	candidate.RiskPolicy = oldCfg.Clone().RiskPolicy
 	if req.Retro != nil {
 		candidate.Retro = *req.Retro
+	}
+	if req.Chat != nil {
+		ch := *req.Chat
+		ch.HarnessArgs = slices.Clone(req.Chat.HarnessArgs)
+		candidate.Chat = ch
 	}
 	if req.Preemption != nil {
 		candidate.Preemption = req.Preemption.toConfig()
@@ -542,6 +548,7 @@ func diffSanitizedConfigs(oldCfg, newCfg *config.Config) ([]string, map[string]m
 	check("verify", oldSan.Verify, newSan.Verify)
 	check("crew", oldSan.Crew, newSan.Crew)
 	check("retro", oldSan.Retro, newSan.Retro)
+	check("chat", oldSan.Chat, newSan.Chat)
 	check("preemption", oldSan.Preemption, newSan.Preemption)
 	check("plugins", oldSan.Plugins, newSan.Plugins)
 
@@ -567,6 +574,9 @@ func computeRestartRequired(oldCfg, newCfg *config.Config) []string {
 	}
 	if oldCfg.Retro.PRCron != newCfg.Retro.PRCron {
 		fields = append(fields, "retro.pr_cron")
+	}
+	if oldCfg.Chat.Enabled != newCfg.Chat.Enabled {
+		fields = append(fields, "chat.enabled")
 	}
 	if oldCfg.Preemption.Enabled != newCfg.Preemption.Enabled {
 		fields = append(fields, "preemption.enabled")

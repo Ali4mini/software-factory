@@ -1263,3 +1263,64 @@ concurrency:
 		}
 	})
 }
+
+func TestChatConfigValidation(t *testing.T) {
+	baseValid := func() Config {
+		cfg := defaultConfig()
+		cfg.APIVersion = "v1"
+		cfg.Project.Name = "demo"
+		cfg.Project.Repo = "acme/demo"
+		cfg.Verify.Test = "go test ./..."
+		cfg.Verify.Lint = "golangci-lint run"
+		cfg.Crew.Planner.Tiers = []ModelTier{{Model: "claude-sonnet-4-6"}}
+		cfg.Crew.Coder.Tiers = []ModelTier{{Model: "claude-sonnet-4-6"}}
+		cfg.Crew.Reviewer.Tiers = []ModelTier{{Model: "claude-sonnet-4-6"}}
+		return cfg
+	}
+
+	t.Run("accepts valid chat config", func(t *testing.T) {
+		cfg := baseValid()
+		cfg.Chat = ChatConfig{
+			Enabled:         true,
+			Plugin:          "builtin/chat",
+			Harness:         "codex",
+			Model:           "gpt-5-mini",
+			ReasoningEffort: "low",
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("rejects invalid chat.plugin", func(t *testing.T) {
+		cfg := baseValid()
+		cfg.Chat = ChatConfig{Enabled: true, Plugin: "builtin/"}
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected error for invalid chat.plugin")
+		}
+	})
+
+	t.Run("rejects invalid chat.harness", func(t *testing.T) {
+		cfg := baseValid()
+		cfg.Chat = ChatConfig{Enabled: true, Harness: "unknown-cli"}
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected error for invalid chat.harness")
+		}
+	})
+
+	t.Run("rejects chat.model without chat.harness", func(t *testing.T) {
+		cfg := baseValid()
+		cfg.Chat = ChatConfig{Enabled: true, Model: "claude-haiku-4-5"}
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected error for chat.model without chat.harness")
+		}
+	})
+
+	t.Run("rejects unsupported chat.reasoning_effort", func(t *testing.T) {
+		cfg := baseValid()
+		cfg.Chat = ChatConfig{Enabled: true, Harness: "opencode", Model: "m1", ReasoningEffort: "high"}
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected error for chat.reasoning_effort on opencode")
+		}
+	})
+}

@@ -518,6 +518,10 @@ func runServe(args []string, stderr io.Writer) error {
 	currentChatCfg := cfg
 	var chatSvc *chat.Service
 	if cfg.Chat.Enabled {
+		var tokenIssuer chat.TokenIssuer
+		if llmProxy != nil {
+			tokenIssuer = llmProxy
+		}
 		chatSvc = chat.NewService(chat.ServiceDeps{
 			Store:  st,
 			Config: cfg,
@@ -528,6 +532,7 @@ func runServe(args []string, stderr io.Writer) error {
 			},
 			Plugins:      host,
 			ProxyBaseURL: llmProxyURL,
+			TokenIssuer:  tokenIssuer,
 			Logger:       logger,
 		})
 	}

@@ -393,4 +393,118 @@ describe("Chat API Client & ChatDrawer", () => {
 
     expect(await screen.findByTestId("chat-drawer")).toBeInTheDocument();
   });
+
+  it("ChatDrawer resets state on operator switch/sign-out and retries failed session load on reopen", async () => {
+    let failSessions = true;
+    const aliceSess: ChatSession = {
+      id: "sess-alice",
+      title: "Alice Session",
+      actor_id: "alice",
+      created_at: "2026-11-25T10:00:00Z",
+      updated_at: "2026-11-25T10:00:00Z",
+    };
+    const bobSess: ChatSession = {
+      id: "sess-bob",
+      title: "Bob Session",
+      actor_id: "bob",
+      created_at: "2026-11-25T10:01:00Z",
+      updated_at: "2026-11-25T10:01:00Z",
+    };
+    let currentActor = "alice";
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = requestURL(input);
+      if (url === "/api/v1/chat/sessions") {
+        if (failSessions) {
+          return okJSON({ error: "temporary outage" }, 500);
+        }
+        return okJSON({
+          sessions: currentActor === "alice" ? [aliceSess] : [bobSess],
+        });
+      }
+      if (url === "/api/v1/chat/sessions/sess-alice/messages") {
+        return okJSON({
+          session: aliceSess,
+          messages: [
+            {
+              id: 1,
+              session_id: "sess-alice",
+              role: "assistant",
+              content: "Alice secret reply",
+              citations: [],
+              tokens_in: 0,
+              tokens_out: 0,
+              created_at: "2026-11-25T10:00:01Z",
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/chat/sessions/sess-bob/messages") {
+        return okJSON({ session: bobSess, messages: [] });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const onClose = vi.fn();
+    const onSelectRun = vi.fn();
+
+    const { rerender } = render(
+      <ChatDrawer
+        open={true}
+        onClose={onClose}
+        onSelectRun={onSelectRun}
+        actorId="alice"
+      />
+    );
+
+    // Initial load fails -> alert shown, and no misleading Context: subtitle
+    expect(await screen.findByRole("alert")).toHaveTextContent("temporary outage");
+    expect(screen.queryByText(/Context:/)).not.toBeInTheDocument();
+
+    // Close and reopen -> retries refreshSessions and succeeds
+    failSessions = false;
+    rerender(
+      <ChatDrawer
+        open={false}
+        onClose={onClose}
+        onSelectRun={onSelectRun}
+        actorId="alice"
+      />
+    );
+    rerender(
+      <ChatDrawer
+        open={true}
+        onClose={onClose}
+        onSelectRun={onSelectRun}
+        actorId="alice"
+      />
+    );
+
+    expect(await screen.findByText("Alice secret reply")).toBeInTheDocument();
+
+    // Sign out (actorId -> null) clears messages/sessions
+    rerender(
+      <ChatDrawer
+        open={true}
+        onClose={onClose}
+        onSelectRun={onSelectRun}
+        actorId={null}
+      />
+    );
+    await waitFor(() =>
+      expect(screen.queryByText("Alice secret reply")).not.toBeInTheDocument()
+    );
+
+    // Switch to bob -> loads Bob's sessions
+    currentActor = "bob";
+    rerender(
+      <ChatDrawer
+        open={true}
+        onClose={onClose}
+        onSelectRun={onSelectRun}
+        actorId="bob"
+      />
+    );
+    expect(await screen.findByText("Bob Session")).toBeInTheDocument();
+  });
 });

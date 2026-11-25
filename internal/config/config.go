@@ -604,6 +604,29 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if c.Chat.Plugin != "" {
+		trimmed := strings.TrimSpace(c.Chat.Plugin)
+		stripped := strings.TrimPrefix(strings.TrimPrefix(trimmed, "builtin://"), "builtin/")
+		if trimmed == "" || stripped == "" || strings.ContainsAny(stripped, " \t\r\n") {
+			return fmt.Errorf("chat.plugin is invalid: %q", c.Chat.Plugin)
+		}
+	}
+	if h := strings.TrimSpace(c.Chat.Harness); h != "" && !isValidHarness(h) {
+		return fmt.Errorf("chat.harness must be one of claude-code|codex|opencode|pi|antigravity|cursor, got %q", c.Chat.Harness)
+	}
+	if strings.TrimSpace(c.Chat.Model) != "" && strings.TrimSpace(c.Chat.Harness) == "" {
+		return errors.New("chat.harness is required when chat.model is set")
+	}
+	if e := strings.TrimSpace(c.Chat.ReasoningEffort); e != "" {
+		if !isValidReasoningEffort(e) {
+			return fmt.Errorf("chat.reasoning_effort must be lowercase low|medium|high, got %q", c.Chat.ReasoningEffort)
+		}
+		selected := effectiveHarness(c.Chat.Harness, "")
+		if !harnessSupportsReasoningEffort(selected) {
+			return fmt.Errorf("chat.reasoning_effort is not supported by harness %q (only codex and claude-code accept it)", selected)
+		}
+	}
+
 	if c.Preemption.Enabled {
 		if c.Preemption.PollInterval <= 0 {
 			return fmt.Errorf("preemption.poll_interval must be > 0, got %v", c.Preemption.PollInterval)

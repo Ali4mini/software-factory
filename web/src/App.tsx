@@ -1234,7 +1234,7 @@ export function App() {
         open={chatOpen}
         onClose={() => setChatOpen(false)}
         onSelectRun={handleSelectRun}
-        selectedRunId={selectedRunId}
+        actorId={principal?.actor_id ?? null}
       />
 
       {/* Optional Sign-In Modal (when auth isn't hard-enforced yet or user clicks top-bar Sign in) */}

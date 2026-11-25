@@ -5,12 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Ali4mini/software-factory/internal/config"
+	"github.com/Ali4mini/software-factory/internal/harness"
+	"github.com/Ali4mini/software-factory/internal/llmproxy"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
 	"github.com/Ali4mini/software-factory/internal/store"
 )
@@ -594,4 +598,235 @@ func TestSanitizeReadOnlyCmdArgsAndExtractStreamText(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResolveModelAndHarness_ChatModelWithoutHarness(t *testing.T) {
+	cfg := &config.Config{
+		Crew: config.CrewConfig{
+			Planner: config.RoleConfig{
+				Harness: "codex",
+				Tiers:   []config.ModelTier{{Model: "gpt-5", Harness: "codex"}},
+			},
+		},
+		Chat: config.ChatConfig{
+			Model: "claude-haiku-4-5",
+		},
+	}
+	res := ResolveModelAndHarness(cfg)
+	if res.Harness != defaultChatHarness {
+		t.Fatalf("Harness = %q, want %q (must not pair chat.model with planner harness)", res.Harness, defaultChatHarness)
+	}
+	if res.Model != "claude-haiku-4-5" {
+		t.Fatalf("Model = %q, want claude-haiku-4-5", res.Model)
+	}
+}
+
+func TestEnforceReadOnlyHarnessArgs(t *testing.T) {
+	claudeArgs := enforceReadOnlyHarnessArgs("claude-code", []string{"claude", "--print", "--tools", "Bash", "--max-turns", "1"})
+	if !slices.Contains(claudeArgs, "--tools") {
+		t.Fatalf("expected --tools in %v", claudeArgs)
+	}
+	if claudeArgs[len(claudeArgs)-2] != "--tools" || claudeArgs[len(claudeArgs)-1] != "" {
+		t.Fatalf("expected trailing --tools \"\", got %v", claudeArgs)
+	}
+	if slices.Contains(claudeArgs, "Bash") {
+		t.Fatalf("expected user --tools value stripped, got %v", claudeArgs)
+	}
+
+	codexArgs := enforceReadOnlyHarnessArgs("codex", []string{"codex", "exec", "--json", "-"})
+	wantCodex := []string{"codex", "exec", "--json", "--sandbox", "read-only", "-"}
+	if !slices.Equal(codexArgs, wantCodex) {
+		t.Fatalf("codex args = %v, want %v", codexArgs, wantCodex)
+	}
+}
+
+func TestBuildSanitizedChatEnv_StripsHostSecrets(t *testing.T) {
+	t.Setenv("FACTORY_GITHUB_TOKEN", "ghp_secret_host")
+	t.Setenv("FACTORY_OPERATORS_JSON", `[{"token":"op-secret"}]`)
+	t.Setenv("OPENAI_API_KEY", "sk-host-secret")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-host-secret")
+	t.Setenv("CUSTOM_SECRET", "super-secret")
+	t.Setenv("PATH", "/usr/bin:/bin")
+
+	env := buildSanitizedChatEnv(map[string]string{
+		"OPENAI_API_KEY": "flm_ephemeral",
+		"OPENAI_BASE_URL": "http://127.0.0.1:9999/v1/openai",
+	})
+
+	joined := strings.Join(env, "\n")
+	for _, forbidden := range []string{"ghp_secret_host", "op-secret", "sk-host-secret", "sk-ant-host-secret", "super-secret", "FACTORY_GITHUB_TOKEN", "FACTORY_OPERATORS_JSON"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("sanitized env leaked %q:\n%s", forbidden, joined)
+		}
+	}
+	if !strings.Contains(joined, "OPENAI_API_KEY=flm_ephemeral") {
+		t.Fatalf("expected ephemeral OPENAI_API_KEY in env:\n%s", joined)
+	}
+	if !strings.Contains(joined, "PATH=/usr/bin:/bin") {
+		t.Fatalf("expected PATH preserved in env:\n%s", joined)
+	}
+}
+
+type stubTokenIssuer struct {
+	runIDs  []string
+	revoked bool
+}
+
+func (s *stubTokenIssuer) IssueRunToken(runID string, _ llmproxy.Budget) (string, func()) {
+	s.runIDs = append(s.runIDs, runID)
+	return "flm_chat_tok_123", func() { s.revoked = true }
+}
+
+type stubExecAdapter struct {
+	name    string
+	lastInv harness.Invocation
+	script  string
+}
+
+func (a *stubExecAdapter) Name() string { return a.name }
+func (a *stubExecAdapter) BuildCommand(inv harness.Invocation) ([]string, error) {
+	a.lastInv = inv
+	return []string{"sh", "-c", a.script}, nil
+}
+func (a *stubExecAdapter) ParseOutput(stdout, _ []byte) (harness.Result, error) {
+	return harness.Result{Output: string(stdout)}, nil
+}
+
+func TestExecHarnessRunner_TokenEnvEphemeralAndMarkerSuppression(t *testing.T) {
+	t.Setenv("FACTORY_GITHUB_TOKEN", "ghp_must_not_leak")
+
+	adapter := &stubExecAdapter{
+		name: "claude-code",
+		script: `printf 'TOK=%s\nLEAK=%s\n' "$FACTORY_LLM_TOKEN" "$FACTORY_GITHUB_TOKEN"
+printf '{"type":"result","result":"Visible answer\\n<<<FACTORY_JSON>>>{\\"answer\\":\\"hidden\\"}"}\n'
+printf 'should also be suppressed\n'`,
+	}
+	reg := harness.NewRegistry()
+	if err := reg.Register(adapter); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	issuer := &stubTokenIssuer{}
+	runner := &ExecHarnessRunner{
+		Harnesses:   reg,
+		TokenIssuer: issuer,
+	}
+
+	var chunks []string
+	res, err := runner.Run(context.Background(), HarnessRequest{
+		SessionID:        "sess-99",
+		Harness:          "claude-code",
+		HarnessSessionID: "old-codex-sess",
+		ProxyBaseURL:     "http://127.0.0.1:4123",
+		Prompt:           "hello",
+		OnChunk: func(c string) {
+			chunks = append(chunks, c)
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(issuer.runIDs) != 1 || issuer.runIDs[0] != "chat-sess-99" {
+		t.Fatalf("issued runIDs = %v, want [chat-sess-99]", issuer.runIDs)
+	}
+	if !issuer.revoked {
+		t.Fatalf("expected token to be revoked after Run")
+	}
+	if adapter.lastInv.PersistSession || adapter.lastInv.SessionID != "" {
+		t.Fatalf("ephemeral WorkDir should disable PersistSession and SessionID, got persist=%v sid=%q", adapter.lastInv.PersistSession, adapter.lastInv.SessionID)
+	}
+	if adapter.lastInv.ProxyToken != "flm_chat_tok_123" {
+		t.Fatalf("ProxyToken = %q, want flm_chat_tok_123", adapter.lastInv.ProxyToken)
+	}
+	if !strings.Contains(res.Output, "TOK=flm_chat_tok_123") {
+		t.Fatalf("expected FACTORY_LLM_TOKEN in child env, output=%q", res.Output)
+	}
+	if strings.Contains(res.Output, "ghp_must_not_leak") {
+		t.Fatalf("host secret leaked to child env: %q", res.Output)
+	}
+	streamed := strings.Join(chunks, "")
+	if !strings.Contains(streamed, "Visible answer") {
+		t.Fatalf("expected visible answer in streamed chunks, got %q", streamed)
+	}
+	if strings.Contains(streamed, "<<<FACTORY_JSON>>>") || strings.Contains(streamed, "hidden") || strings.Contains(streamed, "should also be suppressed") {
+		t.Fatalf("marker or trailing content leaked to OnChunk: %q", streamed)
+	}
+	if !strings.Contains(res.Output, "<<<FACTORY_JSON>>>") {
+		t.Fatalf("expected full raw output preserved for ParseOutput, got %q", res.Output)
+	}
+}
+
+func TestSnapshotSecretRedaction_BoundaryAndTokens(t *testing.T) {
+	// False positives on pat/auth must not trigger.
+	for _, safe := range []string{"path", "socket_path", "pattern", "author", "auth_method"} {
+		if isSecretKey(safe) {
+			t.Fatalf("isSecretKey(%q) = true, want false", safe)
+		}
+	}
+	for _, secret := range []string{"pat", "github_pat", "auth", "auth_token", "auth_header", "basic_auth", "api_key"} {
+		if !isSecretKey(secret) {
+			t.Fatalf("isSecretKey(%q) = false, want true", secret)
+		}
+	}
+
+	ctx := context.Background()
+	st := openTestStore(t)
+	now := time.Now().UTC()
+	_ = st.CreateRun(ctx, store.Run{ID: "run-sec", IssueNumber: 1, IssueTitle: "Sec", Status: "failed", CreatedAt: now, UpdatedAt: now})
+	_ = st.SaveStep(ctx, store.Step{
+		ID:          "step-sec",
+		RunID:       "run-sec",
+		StepName:    "code",
+		Status:      "failed",
+		StartedAt:   now,
+		SummaryJSON: `{"err":"failed with ghp_secret123456 and sk-proj-abcd1234"}`,
+	})
+	_, _ = st.AppendEvent(ctx, store.Event{
+		RunID:       "run-sec",
+		EventType:   "log",
+		PayloadJSON: `{"hdr":"Bearer my.jwt.token","aws":"AKIAIOSFODNN7EXAMPLE"}`,
+		CreatedAt:   now,
+	})
+	_ = st.SetKnob(ctx, store.Knob{
+		Key:       "notes",
+		Value:     "github_pat_11ABCDefg",
+		UpdatedAt: now,
+	})
+
+	cfg := &config.Config{
+		APIVersion: "v1",
+		Git: config.GitConfig{
+			Signing: config.GitSigningConfig{
+				KeyEnv: "-----BEGIN OPENSSH PRIVATE KEY-----",
+			},
+		},
+		Plugins: []config.PluginDecl{
+			{
+				Name:   "ext",
+				Source: "https://x-access-token:ghp_urlsecret@github.com/acme/plugin.git",
+				Config: map[string]any{
+					"socket_path": "/var/run/sock",
+					"author":      "alice",
+					"auth_method": "oauth",
+					"auth_token":  "secret-tok",
+				},
+			},
+		},
+	}
+
+	raw, err := BuildFactorySnapshot(ctx, st, cfg, nil)
+	if err != nil {
+		t.Fatalf("BuildFactorySnapshot: %v", err)
+	}
+	for _, leak := range []string{"ghp_secret123456", "sk-proj-abcd1234", "my.jwt.token", "AKIAIOSFODNN7EXAMPLE", "github_pat_11ABCDefg", "ghp_urlsecret", "BEGIN OPENSSH PRIVATE KEY", "secret-tok"} {
+		if strings.Contains(raw, leak) {
+			t.Fatalf("snapshot leaked secret %q:\n%s", leak, raw)
+		}
+	}
+	for _, keep := range []string{"/var/run/sock", "alice", "oauth"} {
+		if !strings.Contains(raw, keep) {
+			t.Fatalf("snapshot over-redacted safe value %q:\n%s", keep, raw)
+		}
+	}
+	// Ensure os.TempDir isn't unused if we didn't need it.
+	_ = os.DevNull
 }

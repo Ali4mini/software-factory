@@ -16,9 +16,16 @@ import (
 
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/harness"
+	"github.com/Ali4mini/software-factory/internal/llmproxy"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
 	"github.com/Ali4mini/software-factory/internal/store"
 )
+
+// TokenIssuer issues ephemeral LLM proxy tokens scoped to a chat turn.
+// Satisfied by *llmproxy.Proxy.
+type TokenIssuer interface {
+	IssueRunToken(runID string, budget llmproxy.Budget) (token string, revoke func())
+}
 
 const (
 	defaultChatPlugin  = "chat"
@@ -40,6 +47,7 @@ type HarnessRequest struct {
 	HarnessSessionID string
 	WorkDir          string
 	ProxyBaseURL     string
+	ProxyToken       string
 	OnChunk          StreamCallback
 }
 
@@ -86,7 +94,8 @@ func ResolveModelAndHarness(cfg *config.Config) ResolvedModel {
 
 	if h, m := strings.TrimSpace(cfg.Chat.Harness), strings.TrimSpace(cfg.Chat.Model); h != "" || m != "" {
 		if h == "" {
-			h = fallbackHarness(cfg)
+			// Do not pair cfg.Chat.Model with an unrelated role's harness when cfg.Chat.Harness is unset.
+			h = defaultChatHarness
 		}
 		return ResolvedModel{
 			Harness:         h,
@@ -150,7 +159,8 @@ func fallbackHarness(cfg *config.Config) string {
 
 // ExecHarnessRunner runs harness CLIs directly on the host using harness.Registry.
 type ExecHarnessRunner struct {
-	Harnesses *harness.Registry
+	Harnesses   *harness.Registry
+	TokenIssuer TokenIssuer
 }
 
 // Run executes the resolved harness CLI, streaming stdout chunks to req.OnChunk.
@@ -175,9 +185,27 @@ func (r *ExecHarnessRunner) Run(ctx context.Context, req HarnessRequest) (Harnes
 		return HarnessResponse{}, fmt.Errorf("write chat prompt file: %w", err)
 	}
 
-	workDir := strings.TrimSpace(req.WorkDir)
+	explicitWorkDir := strings.TrimSpace(req.WorkDir)
+	persistSession := explicitWorkDir != ""
+	workDir := explicitWorkDir
 	if workDir == "" {
 		workDir = tmpDir
+	}
+	harnessSessionID := ""
+	if persistSession {
+		harnessSessionID = req.HarnessSessionID
+	}
+
+	proxyBase := strings.TrimRight(strings.TrimSpace(req.ProxyBaseURL), "/")
+	proxyToken := strings.TrimSpace(req.ProxyToken)
+	if proxyToken == "" && proxyBase != "" && r.TokenIssuer != nil {
+		runID := "chat"
+		if sid := strings.TrimSpace(req.SessionID); sid != "" {
+			runID = "chat-" + sid
+		}
+		tok, revoke := r.TokenIssuer.IssueRunToken(runID, llmproxy.Budget{})
+		defer revoke()
+		proxyToken = tok
 	}
 
 	inv := harness.Invocation{
@@ -187,10 +215,11 @@ func (r *ExecHarnessRunner) Run(ctx context.Context, req HarnessRequest) (Harnes
 		HarnessArgs:     sanitizeReadOnlyCmdArgs(req.HarnessArgs),
 		WorkDir:         workDir,
 		MaxTurns:        1,
-		ProxyBaseURL:    req.ProxyBaseURL,
+		ProxyBaseURL:    proxyBase,
+		ProxyToken:      proxyToken,
 		Env:             harness.WithProcessCursorAPIKey(nil),
-		SessionID:       req.HarnessSessionID,
-		PersistSession:  true,
+		SessionID:       harnessSessionID,
+		PersistSession:  persistSession,
 	}
 
 	var (
@@ -212,15 +241,30 @@ func (r *ExecHarnessRunner) Run(ctx context.Context, req HarnessRequest) (Harnes
 		}
 	}
 	cmdArgs = sanitizeReadOnlyCmdArgs(cmdArgs)
+	cmdArgs = enforceReadOnlyHarnessArgs(req.Harness, cmdArgs)
 	if len(cmdArgs) == 0 {
 		return HarnessResponse{}, errors.New("chat harness command is empty")
 	}
 
+	if proxyBase != "" && proxyToken != "" {
+		if extraEnv == nil {
+			extraEnv = make(map[string]string, 10)
+		}
+		extraEnv["FACTORY_LLM_TOKEN"] = proxyToken
+		extraEnv["FACTORY_LLM_PROXY_URL"] = proxyBase
+		extraEnv["ANTHROPIC_BASE_URL"] = proxyBase + "/v1/anthropic"
+		extraEnv["ANTHROPIC_API_KEY"] = proxyToken
+		extraEnv["OPENAI_BASE_URL"] = proxyBase + "/v1/openai"
+		extraEnv["OPENAI_API_KEY"] = proxyToken
+		extraEnv["OPENROUTER_BASE_URL"] = proxyBase + "/v1/openrouter"
+		extraEnv["OPENROUTER_API_KEY"] = proxyToken
+		extraEnv["DEEPSEEK_BASE_URL"] = proxyBase + "/v1/deepseek"
+		extraEnv["DEEPSEEK_API_KEY"] = proxyToken
+	}
+
 	cmd := exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...)
 	cmd.Dir = workDir
-	if len(extraEnv) > 0 {
-		cmd.Env = append(os.Environ(), harness.EnvMapToSortedSlice(extraEnv)...)
-	}
+	cmd.Env = buildSanitizedChatEnv(extraEnv)
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -241,17 +285,29 @@ func (r *ExecHarnessRunner) Run(ctx context.Context, req HarnessRequest) (Harnes
 		defer readWG.Done()
 		var lineBuf bytes.Buffer
 		buf := make([]byte, 4096)
+		inFactoryJSON := false
 		emitLine := func(line string) {
-			if req.OnChunk == nil {
+			if req.OnChunk == nil || inFactoryJSON {
 				return
 			}
+			var out string
 			if text, isFrame := extractStreamText(line); isFrame {
-				if text != "" {
-					req.OnChunk(text)
-				}
-			} else if line != "" {
-				req.OnChunk(line)
+				out = text
+			} else {
+				out = line
 			}
+			if out == "" {
+				return
+			}
+			const marker = "<<<FACTORY_JSON>>>"
+			if idx := strings.Index(out, marker); idx >= 0 {
+				inFactoryJSON = true
+				out = out[:idx]
+				if out == "" {
+					return
+				}
+			}
+			req.OnChunk(out)
 		}
 		for {
 			n, rErr := stdoutPipe.Read(buf)
@@ -320,6 +376,7 @@ type ServiceDeps struct {
 	ChatPlugin     string
 	WorkDir        string
 	ProxyBaseURL   string
+	TokenIssuer    TokenIssuer
 	Logger         *slog.Logger
 }
 
@@ -335,6 +392,7 @@ type Service struct {
 	chatPlugin   string
 	workDir      string
 	proxyBaseURL string
+	tokenIssuer  TokenIssuer
 	logger       *slog.Logger
 }
 
@@ -342,7 +400,10 @@ type Service struct {
 func NewService(deps ServiceDeps) *Service {
 	runner := deps.Runner
 	if runner == nil {
-		runner = &ExecHarnessRunner{Harnesses: harness.NewDefaultRegistry()}
+		runner = &ExecHarnessRunner{
+			Harnesses:   harness.NewDefaultRegistry(),
+			TokenIssuer: deps.TokenIssuer,
+		}
 	}
 	chatPlugin := strings.TrimSpace(deps.ChatPlugin)
 	if chatPlugin == "" {
@@ -361,6 +422,7 @@ func NewService(deps ServiceDeps) *Service {
 		chatPlugin:   chatPlugin,
 		workDir:      strings.TrimSpace(deps.WorkDir),
 		proxyBaseURL: strings.TrimSpace(deps.ProxyBaseURL),
+		tokenIssuer:  deps.TokenIssuer,
 		logger:       logger,
 	}
 }
@@ -456,6 +518,13 @@ func (s *Service) SendMessage(ctx context.Context, req SendMessageRequest) (*Sen
 		return nil, errors.New("chat: prepare returned empty prompt")
 	}
 
+	var proxyToken string
+	if s.proxyBaseURL != "" && s.tokenIssuer != nil {
+		tok, revoke := s.tokenIssuer.IssueRunToken("chat-"+sess.ID, llmproxy.Budget{})
+		defer revoke()
+		proxyToken = tok
+	}
+
 	hRes, err := s.runner.Run(ctx, HarnessRequest{
 		SessionID:        sess.ID,
 		Harness:          resolved.Harness,
@@ -466,6 +535,7 @@ func (s *Service) SendMessage(ctx context.Context, req SendMessageRequest) (*Sen
 		HarnessSessionID: sess.HarnessSessionID,
 		WorkDir:          s.workDir,
 		ProxyBaseURL:     s.proxyBaseURL,
+		ProxyToken:       proxyToken,
 		OnChunk:          req.OnChunk,
 	})
 	if err != nil {
@@ -606,6 +676,119 @@ func sanitizeReadOnlyCmdArgs(args []string) []string {
 			continue
 		}
 		out = append(out, a)
+	}
+	return out
+}
+
+func enforceReadOnlyHarnessArgs(harnessName string, args []string) []string {
+	if len(args) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(args)+2)
+	switch strings.TrimSpace(harnessName) {
+	case "claude-code":
+		for i := 0; i < len(args); i++ {
+			trimmed := strings.TrimSpace(args[i])
+			if trimmed == "--tools" {
+				if i+1 < len(args) {
+					i++
+				}
+				continue
+			}
+			if strings.HasPrefix(trimmed, "--tools=") {
+				continue
+			}
+			out = append(out, args[i])
+		}
+		out = append(out, "--tools", "")
+	case "codex":
+		for i := 0; i < len(args); i++ {
+			trimmed := strings.TrimSpace(args[i])
+			if trimmed == "--sandbox" || trimmed == "-s" {
+				if i+1 < len(args) {
+					i++
+				}
+				continue
+			}
+			if strings.HasPrefix(trimmed, "--sandbox=") {
+				continue
+			}
+			out = append(out, args[i])
+		}
+		if len(out) > 0 && out[len(out)-1] == "-" {
+			out = append(out[:len(out)-1], "--sandbox", "read-only", "-")
+		} else {
+			out = append(out, "--sandbox", "read-only")
+		}
+	default:
+		out = append(out, args...)
+	}
+	return out
+}
+
+var safeChatEnvVars = []string{
+	"PATH",
+	"LANG",
+	"LC_ALL",
+	"LC_CTYPE",
+	"TERM",
+	"TMPDIR",
+	"HOME",
+	"USER",
+	"LOGNAME",
+	"SHELL",
+	"XDG_CONFIG_HOME",
+	"XDG_CACHE_HOME",
+	"XDG_DATA_HOME",
+	"SSL_CERT_FILE",
+	"SSL_CERT_DIR",
+	"NODE_EXTRA_CA_CERTS",
+	"CLAUDE_CONFIG_DIR",
+	"CODEX_HOME",
+}
+
+func buildSanitizedChatEnv(extraEnv map[string]string) []string {
+	base := make([]string, 0, len(safeChatEnvVars))
+	for _, key := range safeChatEnvVars {
+		if val, ok := os.LookupEnv(key); ok && val != "" {
+			base = append(base, key+"="+val)
+		}
+	}
+	if len(extraEnv) == 0 {
+		return base
+	}
+	return mergeEnv(base, harness.EnvMapToSortedSlice(extraEnv))
+}
+
+func mergeEnv(base, overrides []string) []string {
+	if len(overrides) == 0 {
+		return append([]string(nil), base...)
+	}
+	index := make(map[string]int, len(base)+len(overrides))
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if idx, exists := index[k]; exists {
+			out[idx] = kv
+		} else {
+			index[k] = len(out)
+			out = append(out, kv)
+		}
+	}
+	for _, kv := range overrides {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if idx, exists := index[k]; exists {
+			out[idx] = kv
+		} else {
+			index[k] = len(out)
+			out = append(out, kv)
+		}
 	}
 	return out
 }

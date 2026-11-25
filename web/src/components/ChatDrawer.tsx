@@ -34,7 +34,7 @@ export interface ChatDrawerProps {
   open: boolean;
   onClose: () => void;
   onSelectRun: (runId: string) => void;
-  selectedRunId?: string | null;
+  actorId?: string | null;
 }
 
 const STARTER_PROMPTS = [
@@ -110,7 +110,7 @@ export function ChatDrawer({
   open,
   onClose,
   onSelectRun,
-  selectedRunId,
+  actorId = null,
 }: ChatDrawerProps) {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -128,6 +128,8 @@ export function ChatDrawer({
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const initializedRef = useRef(false);
+  const loadFailedRef = useRef(false);
+  const prevActorIdRef = useRef<string | null | undefined>(actorId);
 
   const loadSessionMessages = useCallback(async (sessionId: string) => {
     setLoadingMessages(true);
@@ -152,12 +154,15 @@ export function ChatDrawer({
       try {
         const res = await listChatSessions();
         const list = res.sessions ?? [];
+        loadFailedRef.current = false;
+        setError(null);
         setSessions(list);
         if (selectFirstIfNone && list.length > 0) {
           setActiveSessionId(list[0].id);
           await loadSessionMessages(list[0].id);
         }
       } catch (err) {
+        loadFailedRef.current = true;
         setError(
           err instanceof APIError
             ? err.message
@@ -171,10 +176,34 @@ export function ChatDrawer({
   );
 
   useEffect(() => {
+    if (prevActorIdRef.current === actorId) {
+      return;
+    }
+    prevActorIdRef.current = actorId;
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setSessions([]);
+    setActiveSessionId(null);
+    setMessages([]);
+    setDraft("");
+    setStreaming(false);
+    setStreamingText("");
+    setError(null);
+    initializedRef.current = false;
+    loadFailedRef.current = false;
+    if (open && actorId) {
+      initializedRef.current = true;
+      void refreshSessions(true);
+    }
+  }, [actorId, open, refreshSessions]);
+
+  useEffect(() => {
     if (!open) {
       return;
     }
-    if (!initializedRef.current) {
+    if (!initializedRef.current || loadFailedRef.current) {
       initializedRef.current = true;
       void refreshSessions(true);
     }
@@ -411,9 +440,7 @@ export function ChatDrawer({
                 Factory Assistant
               </h2>
               <p className="truncate font-mono text-[11px] text-[#71717A]">
-                {selectedRunId
-                  ? `Context: ${selectedRunId}`
-                  : "Runs, failures, capacity & runtime knobs"}
+                Runs, failures, capacity & runtime knobs
               </p>
             </div>
           </div>
