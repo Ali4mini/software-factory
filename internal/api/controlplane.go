@@ -1216,6 +1216,7 @@ func sanitizeConfig(cfg *config.Config) *config.Config {
 	cp.RiskPolicy.Labels = slices.Clone(cfg.RiskPolicy.Labels)
 	cp.Preemption.CIProcessPatterns = slices.Clone(cfg.Preemption.CIProcessPatterns)
 	cp.Preemption.CILockFiles = slices.Clone(cfg.Preemption.CILockFiles)
+	cp.Chat.HarnessArgs = slices.Clone(cfg.Chat.HarnessArgs)
 	if strings.Contains(strings.ToUpper(cp.Git.Signing.KeyEnv), "-----BEGIN") || strings.ContainsAny(cp.Git.Signing.KeyEnv, "\r\n") {
 		cp.Git.Signing.KeyEnv = "[REDACTED]"
 	}

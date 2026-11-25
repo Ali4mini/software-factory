@@ -102,6 +102,20 @@ type RetroProposal struct {
 	Summary     string            `json:"summary,omitempty"`
 }
 
+// ChatTurn represents a single prior conversation turn passed to the chat agent.
+type ChatTurn struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// ChatCitation identifies a factory entity referenced in a chat assistant reply.
+type ChatCitation struct {
+	Kind  string `json:"kind"` // run | step | event | artifact | knob | issue | pr
+	ID    string `json:"id"`
+	RunID string `json:"run_id,omitempty"`
+	Label string `json:"label,omitempty"`
+}
+
 // AgentRunParams is the request payload for agent.run across built-in crew plugins.
 type AgentRunParams struct {
 	Mode            string             `json:"mode,omitempty"` // "prepare" | "parse" | ""
@@ -139,6 +153,9 @@ type AgentRunParams struct {
 	CoreRepo        string             `json:"core_repo,omitempty"`
 	MaxPRsRemaining *int               `json:"max_prs_remaining,omitempty"`
 	Clusters        []RetroCluster     `json:"clusters,omitempty"`
+	ChatSnapshot    string             `json:"chat_snapshot,omitempty"`
+	ChatHistory     []ChatTurn         `json:"chat_history,omitempty"`
+	ChatMessage     string             `json:"chat_message,omitempty"`
 }
 
 // QuestionOption pairs a clarifying question with optional suggested answers.
@@ -165,6 +182,8 @@ type AgentRunResult struct {
 	PRBody           string          `json:"pr_body,omitempty"`
 	ShouldAutoMerge  bool            `json:"should_auto_merge,omitempty"`
 	Proposals        []RetroProposal `json:"proposals,omitempty"`
+	ChatAnswer       string          `json:"chat_answer,omitempty"`
+	ChatCitations    []ChatCitation  `json:"chat_citations,omitempty"`
 	Usage            Usage           `json:"usage,omitempty"`
 }
 

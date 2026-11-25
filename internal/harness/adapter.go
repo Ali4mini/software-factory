@@ -24,6 +24,7 @@ type Invocation struct {
 	ExtraEnv        []string
 	BaseURL         string
 	ProxyBaseURL    string
+	ProxyToken      string
 	Env             map[string]string
 	SessionID       string
 	PersistSession  bool

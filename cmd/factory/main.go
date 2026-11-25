@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/Ali4mini/software-factory/internal/api"
+	"github.com/Ali4mini/software-factory/internal/chat"
 	"github.com/Ali4mini/software-factory/internal/config"
 	"github.com/Ali4mini/software-factory/internal/gitsign"
 	"github.com/Ali4mini/software-factory/internal/harness"
@@ -272,6 +273,13 @@ func runServe(args []string, stderr io.Writer) error {
 			env    []string
 		}{name: "retro", binary: "factory-plugin-retro"})
 	}
+	if cfg.Chat.Enabled && isBuiltinChatPlugin(cfg.Chat.Plugin) {
+		builtinPlugins = append(builtinPlugins, struct {
+			name   string
+			binary string
+			env    []string
+		}{name: "chat", binary: "factory-plugin-chat"})
+	}
 	for _, bp := range builtinPlugins {
 		host.RegisterBuiltin(bp.name, filepath.Join(*pluginsDir, bp.binary), bp.env)
 	}
@@ -499,6 +507,29 @@ func runServe(args []string, stderr io.Writer) error {
 		logger:       logger,
 	}
 
+	var chatCfgMu sync.RWMutex
+	currentChatCfg := cfg
+	var chatSvc *chat.Service
+	if cfg.Chat.Enabled {
+		var tokenIssuer chat.TokenIssuer
+		if llmProxy != nil {
+			tokenIssuer = llmProxy
+		}
+		chatSvc = chat.NewService(chat.ServiceDeps{
+			Store:  st,
+			Config: cfg,
+			ConfigProvider: func() *config.Config {
+				chatCfgMu.RLock()
+				defer chatCfgMu.RUnlock()
+				return currentChatCfg
+			},
+			Plugins:      host,
+			ProxyBaseURL: llmProxyURL,
+			TokenIssuer:  tokenIssuer,
+			Logger:       logger,
+		})
+	}
+
 	apiSrv := api.NewServer(api.ServerDeps{
 		Config:             cfg,
 		ConfigPath:         *configPath,
@@ -510,6 +541,7 @@ func runServe(args []string, stderr io.Writer) error {
 		Preemption:         preemptMonitor,
 		LiveLogs:           liveHub,
 		Plugins:            host,
+		Chat:               chatSvc,
 		RetroRunner:        retroExec,
 		SandboxChecker:     sandboxMgr,
 		SandboxBuilder:     sandboxMgr,
@@ -524,6 +556,9 @@ func runServe(args []string, stderr io.Writer) error {
 			preemptMonitor.SetConfig(updated.Preemption)
 			retroExec.SetConfig(updated)
 			poller.SetConfig(updated)
+			chatCfgMu.Lock()
+			currentChatCfg = updated
+			chatCfgMu.Unlock()
 		},
 		Version: Version,
 		Logger:  logger,
@@ -818,6 +853,13 @@ func isBuiltinRetroPlugin(configured string) bool {
 	trimmed = strings.TrimPrefix(trimmed, "builtin://")
 	trimmed = strings.TrimPrefix(trimmed, "builtin/")
 	return trimmed == "" || trimmed == "retro"
+}
+
+func isBuiltinChatPlugin(configured string) bool {
+	trimmed := strings.TrimSpace(configured)
+	trimmed = strings.TrimPrefix(trimmed, "builtin://")
+	trimmed = strings.TrimPrefix(trimmed, "builtin/")
+	return trimmed == "" || trimmed == "chat"
 }
 
 func serveLifecycle(

@@ -32,6 +32,7 @@ type Config struct {
 	Crew        CrewConfig        `yaml:"crew" json:"crew"`
 	RiskPolicy  RiskPolicy        `yaml:"risk_policy" json:"risk_policy"`
 	Retro       RetroConfig       `yaml:"retro" json:"retro"`
+	Chat        ChatConfig        `yaml:"chat,omitempty" json:"chat,omitempty"`
 	Preemption  PreemptionConfig  `yaml:"preemption" json:"preemption"`
 	Plugins     []PluginDecl      `yaml:"plugins" json:"plugins"`
 }
@@ -179,6 +180,16 @@ type RetroConfig struct {
 	MaxPRsPerWeek   int      `yaml:"max_prs_per_week" json:"max_prs_per_week"`
 	MinOccurrences  int      `yaml:"min_occurrences" json:"min_occurrences"`
 	CoreRepo        string   `yaml:"core_repo" json:"core_repo"`
+}
+
+// ChatConfig defines optional operator chatbot plugin, harness, and model settings.
+type ChatConfig struct {
+	Enabled         bool     `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Plugin          string   `yaml:"plugin,omitempty" json:"plugin,omitempty"`
+	Harness         string   `yaml:"harness,omitempty" json:"harness,omitempty"`
+	Model           string   `yaml:"model,omitempty" json:"model,omitempty"`
+	ReasoningEffort string   `yaml:"reasoning_effort,omitempty" json:"reasoning_effort,omitempty"`
+	HarnessArgs     []string `yaml:"harness_args,omitempty" json:"harness_args,omitempty"`
 }
 
 // PreemptionConfig defines host resource and CI preemption thresholds.
@@ -340,6 +351,7 @@ func (c *Config) Clone() *Config {
 	cp.RiskPolicy.Labels = slices.Clone(c.RiskPolicy.Labels)
 	cp.Preemption.CIProcessPatterns = slices.Clone(c.Preemption.CIProcessPatterns)
 	cp.Preemption.CILockFiles = slices.Clone(c.Preemption.CILockFiles)
+	cp.Chat.HarnessArgs = slices.Clone(c.Chat.HarnessArgs)
 	if c.Plugins != nil {
 		cp.Plugins = make([]PluginDecl, len(c.Plugins))
 		for i, pl := range c.Plugins {
@@ -610,6 +622,29 @@ func (c *Config) Validate() error {
 	if raw := strings.TrimSpace(c.Retro.PRCron); raw != "" {
 		if err := validateCronExpr(raw); err != nil {
 			return fmt.Errorf("retro.pr_cron: %w", err)
+		}
+	}
+
+	if c.Chat.Plugin != "" {
+		trimmed := strings.TrimSpace(c.Chat.Plugin)
+		stripped := strings.TrimPrefix(strings.TrimPrefix(trimmed, "builtin://"), "builtin/")
+		if trimmed == "" || stripped == "" || strings.ContainsAny(stripped, " \t\r\n") {
+			return fmt.Errorf("chat.plugin is invalid: %q", c.Chat.Plugin)
+		}
+	}
+	if h := strings.TrimSpace(c.Chat.Harness); h != "" && !isValidHarness(h) {
+		return fmt.Errorf("chat.harness must be one of claude-code|codex|opencode|pi|antigravity|cursor, got %q", c.Chat.Harness)
+	}
+	if strings.TrimSpace(c.Chat.Model) != "" && strings.TrimSpace(c.Chat.Harness) == "" {
+		return errors.New("chat.harness is required when chat.model is set")
+	}
+	if e := strings.TrimSpace(c.Chat.ReasoningEffort); e != "" {
+		if !isValidReasoningEffort(e) {
+			return fmt.Errorf("chat.reasoning_effort must be lowercase low|medium|high, got %q", c.Chat.ReasoningEffort)
+		}
+		selected := effectiveHarness(c.Chat.Harness, "")
+		if !harnessSupportsReasoningEffort(selected) {
+			return fmt.Errorf("chat.reasoning_effort is not supported by harness %q (only codex and claude-code accept it)", selected)
 		}
 	}
 

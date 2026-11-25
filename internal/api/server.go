@@ -105,6 +105,7 @@ type ServerDeps struct {
 	VerifyGate           VerifyGateInspector
 	Preemption           PreemptionStatusProvider
 	Plugins              PluginClient
+	Chat                 ChatService
 	RetroRunner          RetroRunner
 	RetroConfig          *config.RetroConfig
 	SandboxChecker       SandboxStatusChecker
@@ -140,6 +141,7 @@ type Server struct {
 	verifyGate           VerifyGateInspector
 	preemption           PreemptionStatusProvider
 	plugins              PluginClient
+	chat                 ChatService
 	retroRunner          RetroRunner
 	retroConfig          *config.RetroConfig
 	retroRunning         atomic.Bool
@@ -395,6 +397,7 @@ func NewServer(deps ServerDeps) *Server {
 		verifyGate:           deps.VerifyGate,
 		preemption:           deps.Preemption,
 		plugins:              deps.Plugins,
+		chat:                 deps.Chat,
 		retroRunner:          deps.RetroRunner,
 		retroConfig:          deps.RetroConfig,
 		sandboxChecker:       deps.SandboxChecker,
@@ -417,6 +420,7 @@ func NewServer(deps ServerDeps) *Server {
 	s.registerPhase1Routes()
 	s.registerPhase3Routes()
 	s.registerPhase4Routes()
+	s.registerChatRoutes()
 	return s
 }
 
