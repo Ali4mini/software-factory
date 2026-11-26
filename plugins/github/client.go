@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Ali4mini/software-factory/internal/ghauth"
 )
 
 const (
@@ -198,7 +200,7 @@ func NewGitHubClient(baseURL, token, repo string, httpClient *http.Client) *GitH
 func NewGitHubClientFromEnv() *GitHubClient {
 	return NewGitHubClient(
 		os.Getenv("FACTORY_GITHUB_API_URL"),
-		"",
+		ghauth.ResolveToken(),
 		os.Getenv("FACTORY_GITHUB_REPO"),
 		nil,
 	)

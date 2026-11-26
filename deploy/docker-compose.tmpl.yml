@@ -25,12 +25,14 @@ services:
       - ./.devcontainer:/etc/factory/.devcontainer:ro
       - ./state:/data
       - /var/run/docker.sock:/var/run/docker.sock
+      - ${FACTORY_GH_CONFIG_DIR:-~/.config/gh}:/run/factory-gh-ro:ro
 {{- if .OAuthMountPath }}
       # Phase 0/1 read-only OAuth credentials mount (never writable by sandboxes)
       - {{.OAuthMountPath}}:/run/factory-oauth-ro:ro
 {{- end }}
     environment:
       HOME: "/tmp"
+      GH_CONFIG_DIR: "/run/factory-gh-ro"
       FACTORY_OPERATORS_JSON: "${FACTORY_OPERATORS_JSON:-{}}"
       FACTORY_BIND_ADDR: ":8080"
       FACTORY_HOST_BIND_ADDR: "${FACTORY_VPN_BIND_ADDR:-127.0.0.1}:${FACTORY_CORE_PORT:-8080}"

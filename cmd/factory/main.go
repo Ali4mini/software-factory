@@ -27,6 +27,7 @@ import (
 	"github.com/Ali4mini/software-factory/internal/api"
 	"github.com/Ali4mini/software-factory/internal/chat"
 	"github.com/Ali4mini/software-factory/internal/config"
+	"github.com/Ali4mini/software-factory/internal/ghauth"
 	"github.com/Ali4mini/software-factory/internal/gitsign"
 	"github.com/Ali4mini/software-factory/internal/harness"
 	"github.com/Ali4mini/software-factory/internal/hermes"
@@ -254,6 +255,12 @@ func runServe(args []string, stderr io.Writer) error {
 	if botLogin := strings.TrimSpace(os.Getenv("FACTORY_GITHUB_BOT_LOGIN")); botLogin != "" {
 		ghEnv = append(ghEnv, "FACTORY_GITHUB_BOT_LOGIN="+botLogin)
 	}
+	for _, key := range []string{"GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN", "XDG_CONFIG_HOME", "HOME"} {
+		if val := strings.TrimSpace(os.Getenv(key)); val != "" {
+			ghEnv = append(ghEnv, key+"="+val)
+		}
+	}
+	ghToken := ghauth.ResolveToken()
 
 	builtinPlugins := []struct {
 		name   string
@@ -431,6 +438,7 @@ func runServe(args []string, stderr io.Writer) error {
 		Plugins:        host,
 		Harnesses:      harness.NewDefaultRegistry(),
 		ArtifactDir:    artifactsDir,
+		GitHubToken:    ghToken,
 		GitHubPlugin:   "github",
 		MCPBridge:      bridge,
 		ToolBinaryPath: toolBinaryPath,
@@ -476,6 +484,7 @@ func runServe(args []string, stderr io.Writer) error {
 		Sandbox:      sbRunner,
 		Harnesses:    harness.NewDefaultRegistry(),
 		ArtifactDir:  artifactsDir,
+		GitHubToken:  ghToken,
 		GitHubPlugin: "github",
 		Logger:       logger,
 	})
