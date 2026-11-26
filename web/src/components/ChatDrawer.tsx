@@ -7,6 +7,8 @@ import {
   useRef,
   useState,
 } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import {
   ArrowUpRight,
   Bot,
@@ -58,44 +60,111 @@ function renderMessageContent(
   content: string,
   onSelectRun: (runId: string) => void
 ): ReactNode {
-  // Match markdown links [label](#/runs/id) or bare #/runs/id tokens.
-  const pattern = /\[([^\]]+)\]\((#\/runs\/([A-Za-z0-9._-]+))\)|(#\/runs\/([A-Za-z0-9._-]+))/g;
-  const parts: ReactNode[] = [];
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
+  // Convert bare #/runs/<id> tokens (not already inside markdown links) into markdown links.
+  const normalized = content.replace(
+    /(^|[\s(])(#\/runs\/([A-Za-z0-9._-]+))/g,
+    "$1[$2]($2)"
+  );
 
-  while ((match = pattern.exec(content)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push(content.slice(lastIndex, match.index));
-    }
-
-    const label = match[1] ?? match[4];
-    const href = match[2] ?? match[4];
-    const runId = match[3] ?? match[5];
-
-    parts.push(
-      <a
-        key={`${match.index}-${runId}`}
-        href={href}
-        onClick={(e) => {
-          e.preventDefault();
-          onSelectRun(runId);
+  return (
+    <div className="space-y-2 text-[13px] leading-relaxed">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          a: ({ href, children }) => {
+            const runMatch = href?.match(/^#\/runs\/([A-Za-z0-9._-]+)$/);
+            if (runMatch) {
+              const runId = runMatch[1];
+              return (
+                <a
+                  href={href}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    onSelectRun(runId);
+                  }}
+                  className="inline-flex items-center gap-0.5 rounded bg-[#B4F224]/15 px-1.5 py-0.5 font-mono text-[11px] font-medium text-[#B4F224] underline decoration-[#B4F224]/45 underline-offset-2 transition-colors hover:bg-[#B4F224]/25"
+                >
+                  <span>{children}</span>
+                  <ArrowUpRight className="h-3 w-3 shrink-0" />
+                </a>
+              );
+            }
+            return (
+              <a
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[#B4F224] underline decoration-[#B4F224]/45 underline-offset-2 hover:text-[#c8f75a]"
+              >
+                {children}
+              </a>
+            );
+          },
+          p: ({ children }) => <p className="my-1.5 first:mt-0 last:mb-0">{children}</p>,
+          ul: ({ children }) => (
+            <ul className="my-1.5 list-disc space-y-1 pl-5 first:mt-0 last:mb-0">{children}</ul>
+          ),
+          ol: ({ children }) => (
+            <ol className="my-1.5 list-decimal space-y-1 pl-5 first:mt-0 last:mb-0">{children}</ol>
+          ),
+          li: ({ children }) => <li className="leading-relaxed">{children}</li>,
+          h1: ({ children }) => (
+            <h1 className="mt-3 mb-1.5 text-sm font-semibold text-[#EDEDED] first:mt-0">{children}</h1>
+          ),
+          h2: ({ children }) => (
+            <h2 className="mt-2.5 mb-1 text-[13px] font-semibold text-[#EDEDED] first:mt-0">{children}</h2>
+          ),
+          h3: ({ children }) => (
+            <h3 className="mt-2 mb-1 text-xs font-semibold text-[#EDEDED] first:mt-0">{children}</h3>
+          ),
+          blockquote: ({ children }) => (
+            <blockquote className="my-2 border-l-2 border-[#B4F224]/40 pl-3 text-[#A1A1AA]">
+              {children}
+            </blockquote>
+          ),
+          code: ({ className, children, ...props }) => {
+            const isBlock = Boolean(className?.includes("language-"));
+            if (isBlock) {
+              return (
+                <code className={`font-mono text-[12px] text-[#EDEDED] ${className ?? ""}`} {...props}>
+                  {children}
+                </code>
+              );
+            }
+            return (
+              <code
+                className="rounded bg-[#0A0A0B] px-1.5 py-0.5 font-mono text-[11.5px] text-[#E4E4E7]"
+                {...props}
+              >
+                {children}
+              </code>
+            );
+          },
+          pre: ({ children }) => (
+            <pre className="my-2 overflow-x-auto rounded-lg border border-[#26262A] bg-[#0A0A0B] p-2.5 font-mono text-[12px] leading-snug">
+              {children}
+            </pre>
+          ),
+          table: ({ children }) => (
+            <div className="my-2 overflow-x-auto rounded-lg border border-[#26262A]">
+              <table className="w-full border-collapse text-left text-xs">{children}</table>
+            </div>
+          ),
+          th: ({ children }) => (
+            <th className="border-b border-[#26262A] bg-[#0E0E10] px-2.5 py-1.5 font-mono text-[11px] font-semibold text-[#A1A1AA]">
+              {children}
+            </th>
+          ),
+          td: ({ children }) => (
+            <td className="border-b border-[#26262A]/60 px-2.5 py-1.5 text-[#EDEDED]">{children}</td>
+          ),
+          hr: () => <hr className="my-2.5 border-[#26262A]" />,
         }}
-        className="inline-flex items-center gap-0.5 rounded bg-[#B4F224]/15 px-1.5 py-0.5 font-mono text-[11px] font-medium text-[#B4F224] underline decoration-[#B4F224]/45 underline-offset-2 transition-colors hover:bg-[#B4F224]/25"
       >
-        <span>{label}</span>
-        <ArrowUpRight className="h-3 w-3 shrink-0" />
-      </a>
-    );
-
-    lastIndex = pattern.lastIndex;
-  }
-
-  if (lastIndex < content.length) {
-    parts.push(content.slice(lastIndex));
-  }
-
-  return parts.length > 0 ? parts : content;
+        {normalized}
+      </ReactMarkdown>
+    </div>
+  );
 }
 
 function deriveSessionTitle(prompt: string): string {
@@ -577,7 +646,7 @@ export function ChatDrawer({
                         )}
                       </div>
 
-                      <div className="whitespace-pre-wrap break-words">
+                      <div className="break-words">
                         {renderMessageContent(msg.content, onSelectRun)}
                       </div>
 
@@ -630,7 +699,7 @@ export function ChatDrawer({
                       <span>Assistant</span>
                       <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[#B4F224]" />
                     </div>
-                    <div className="whitespace-pre-wrap break-words">
+                    <div className="break-words">
                       {streamingText
                         ? renderMessageContent(streamingText, onSelectRun)
                         : "Thinking..."}
