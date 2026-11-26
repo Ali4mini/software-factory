@@ -2298,7 +2298,7 @@ export function CrewConfigPage({
                         </option>
                       </select>
                     </div>
-                    <div>
+                    <div className={draft.sandbox.backend === "host" ? "hidden" : ""}>
                       <label htmlFor="cfg-sandbox-cpu" className={labelClasses}>
                         CPU Limit
                       </label>
@@ -2319,7 +2319,7 @@ export function CrewConfigPage({
                         className={inputClasses}
                       />
                     </div>
-                    <div>
+                    <div className={draft.sandbox.backend === "host" ? "hidden" : ""}>
                       <label
                         htmlFor="cfg-sandbox-memory"
                         className={labelClasses}
@@ -2343,7 +2343,7 @@ export function CrewConfigPage({
                         className={inputClasses}
                       />
                     </div>
-                    <div>
+                    <div className={draft.sandbox.backend === "host" ? "hidden" : ""}>
                       <label
                         htmlFor="cfg-sandbox-io-weight"
                         className={labelClasses}
