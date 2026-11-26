@@ -452,6 +452,13 @@ func (s *Server) handleCleanRerunRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	switch oldRun.Status {
+	case "failed", "cancelled", "merged", "superseded":
+	default:
+		writeError(w, http.StatusConflict, fmt.Sprintf("cannot clean-rerun run in status %q", oldRun.Status))
+		return
+	}
+
 	var issueBody string
 	var issueLabels []string
 	if events, evErr := s.store.ListEvents(r.Context(), runID, 0); evErr == nil {
@@ -489,10 +496,15 @@ func (s *Server) handleCleanRerunRun(w http.ResponseWriter, r *http.Request) {
 		CurrentStep: "spec",
 		CurrentTier: 0,
 		RiskLevel:   "low",
+		ParentRunID: oldRun.ID,
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
 	if err := s.store.CreateRun(r.Context(), newRun); err != nil {
+		if errors.Is(err, store.ErrDuplicateIssue) {
+			writeError(w, http.StatusConflict, fmt.Sprintf("an active run already exists for issue #%d", oldRun.IssueNumber))
+			return
+		}
 		s.logger.Error("create clean-rerun failed", "source_run_id", runID, "new_run_id", newRunID, "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to create clean run")
 		return

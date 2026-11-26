@@ -237,6 +237,16 @@ func (s *Store) DB() *sql.DB {
 }
 
 func applyMigrations(db *sql.DB) error {
+	// Temporarily disable foreign key enforcement outside migration transactions
+	// so table-rebuilding migrations (e.g. dropping UNIQUE constraints) do not
+	// trigger ON DELETE CASCADE or fail on referencing tables.
+	if _, err := db.Exec(`PRAGMA foreign_keys = OFF;`); err != nil {
+		return fmt.Errorf("store: disable foreign_keys for migrations: %w", err)
+	}
+	defer func() {
+		_, _ = db.Exec(`PRAGMA foreign_keys = ON;`)
+	}()
+
 	if _, err := db.Exec(`
 		CREATE TABLE IF NOT EXISTS schema_migrations (
 			version    TEXT PRIMARY KEY,
@@ -384,9 +394,9 @@ func (s *Store) GetRun(ctx context.Context, id string) (*Run, error) {
 	return &run, nil
 }
 
-// GetRunByIssue retrieves a run by its GitHub issue number.
+// GetRunByIssue retrieves the most recent run by its GitHub issue number.
 func (s *Store) GetRunByIssue(ctx context.Context, issueNum int) (*Run, error) {
-	row := s.db.QueryRowContext(ctx, runSelectWithTotalsQuery+` WHERE runs.issue_number = ?`, issueNum)
+	row := s.db.QueryRowContext(ctx, runSelectWithTotalsQuery+` WHERE runs.issue_number = ? ORDER BY runs.created_at DESC LIMIT 1`, issueNum)
 	run, err := scanRun(row)
 	if err != nil {
 		return nil, err
@@ -1187,9 +1197,9 @@ func scanRun(row rowScanner) (Run, error) {
 func isDuplicateIssueError(err error) bool {
 	var sqliteErr *sqlite.Error
 	if errors.As(err, &sqliteErr) && sqliteErr.Code() == sqliteConstraintUnique {
-		return strings.Contains(err.Error(), "runs.issue_number")
+		return strings.Contains(err.Error(), "runs.issue_number") || strings.Contains(err.Error(), "idx_runs_active_issue")
 	}
-	return strings.Contains(err.Error(), "UNIQUE constraint failed: runs.issue_number")
+	return strings.Contains(err.Error(), "UNIQUE constraint failed: runs.issue_number") || strings.Contains(err.Error(), "idx_runs_active_issue")
 }
 
 func marshalStringSlice(items []string) (string, error) {

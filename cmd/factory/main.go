@@ -1132,6 +1132,13 @@ func (p *githubPoller) pollOnce(ctx context.Context) error {
 			if ev.IssueNumber <= 0 {
 				continue
 			}
+			if existing, lookupErr := p.store.GetRunByIssue(ctx, ev.IssueNumber); lookupErr == nil && existing != nil {
+				continue
+			} else if lookupErr != nil && !errors.Is(lookupErr, store.ErrNotFound) {
+				logger.Warn("failed to check existing run for polled issue", "issue", ev.IssueNumber, "error", lookupErr)
+				continue
+			}
+
 			now := time.Now().UTC()
 			runID := generateRunID()
 			run := store.Run{

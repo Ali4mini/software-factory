@@ -800,3 +800,67 @@ func TestTruncateInlinePreview(t *testing.T) {
 		t.Fatalf("utf8 boundary truncation: got (%q, %v), want (%q, true)", p, trunc, "ab")
 	}
 }
+
+func TestStore_CleanRerunAllowsMultipleRunsPerIssue(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	now := time.Now().UTC()
+	first := store.Run{
+		ID:          "run-orig",
+		IssueNumber: 1499,
+		IssueTitle:  "Original run",
+		IssueURL:    "https://github.com/owner/repo/issues/1499",
+		Branch:      "factory/issue-1499",
+		Status:      "failed",
+		CurrentStep: "build",
+		CreatedAt:   now.Add(-time.Minute),
+		UpdatedAt:   now.Add(-time.Minute),
+	}
+	if err := s.CreateRun(ctx, first); err != nil {
+		t.Fatalf("CreateRun(first) failed: %v", err)
+	}
+
+	// Creating a new queued run for the same issue after the first failed must succeed.
+	rerun := store.Run{
+		ID:          "run-clean",
+		IssueNumber: 1499,
+		IssueTitle:  "Original run",
+		IssueURL:    "https://github.com/owner/repo/issues/1499",
+		Branch:      "factory/issue-1499",
+		Status:      "queued",
+		CurrentStep: "spec",
+		ParentRunID: "run-orig",
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := s.CreateRun(ctx, rerun); err != nil {
+		t.Fatalf("CreateRun(rerun) failed: %v", err)
+	}
+
+	// Creating a second active run for the same issue must still fail with ErrDuplicateIssue.
+	dupActive := store.Run{
+		ID:          "run-dup-active",
+		IssueNumber: 1499,
+		IssueTitle:  "Duplicate active",
+		IssueURL:    "https://github.com/owner/repo/issues/1499",
+		Branch:      "factory/issue-1499",
+		Status:      "queued",
+		CurrentStep: "spec",
+		CreatedAt:   now.Add(time.Second),
+		UpdatedAt:   now.Add(time.Second),
+	}
+	if err := s.CreateRun(ctx, dupActive); !errors.Is(err, store.ErrDuplicateIssue) {
+		t.Fatalf("expected ErrDuplicateIssue for second active run, got %v", err)
+	}
+
+	// GetRunByIssue must return the most recent run.
+	latest, err := s.GetRunByIssue(ctx, 1499)
+	if err != nil {
+		t.Fatalf("GetRunByIssue() failed: %v", err)
+	}
+	if latest.ID != "run-clean" {
+		t.Fatalf("GetRunByIssue() = %s, want run-clean", latest.ID)
+	}
+}
