@@ -16,6 +16,7 @@ import (
 	"github.com/Ali4mini/software-factory/internal/harness"
 	"github.com/Ali4mini/software-factory/internal/llmproxy"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
+	"github.com/Ali4mini/software-factory/internal/sandbox"
 	"github.com/Ali4mini/software-factory/internal/store"
 )
 
@@ -829,4 +830,91 @@ func TestSnapshotSecretRedaction_BoundaryAndTokens(t *testing.T) {
 	}
 	// Ensure os.TempDir isn't unused if we didn't need it.
 	_ = os.DevNull
+}
+
+type stubSandboxRunner struct {
+	fn func(ctx context.Context, req sandbox.ExecRequest) (sandbox.ExecResult, error)
+}
+
+func (s *stubSandboxRunner) RunInSandbox(ctx context.Context, req sandbox.ExecRequest) (sandbox.ExecResult, error) {
+	return s.fn(ctx, req)
+}
+
+func TestExecHarnessRunner_SandboxRunner(t *testing.T) {
+	stateDir := t.TempDir()
+	var gotReq sandbox.ExecRequest
+	var promptContent string
+
+	sb := &stubSandboxRunner{
+		fn: func(ctx context.Context, req sandbox.ExecRequest) (sandbox.ExecResult, error) {
+			gotReq = req
+			b, err := os.ReadFile(filepath.Join(req.WorkspaceDir, "prompt.txt"))
+			if err != nil {
+				return sandbox.ExecResult{}, fmt.Errorf("read prompt.txt: %w", err)
+			}
+			promptContent = string(b)
+
+			chunk1 := `{"type":"item.completed","item":{"type":"agent_message","text":"Hello "}}` + "\n"
+			chunk2 := `{"type":"item.completed","item":{"type":"agent_message","text":"operator!"}}` + "\n"
+			if req.OnOutput != nil {
+				req.OnOutput("stdout", []byte(chunk1))
+				req.OnOutput("stdout", []byte(chunk2))
+				req.OnOutput("stderr", []byte("ignored stderr chunk\n"))
+			}
+			return sandbox.ExecResult{
+				ExitCode: 0,
+				Stdout:   chunk1 + chunk2,
+			}, nil
+		},
+	}
+
+	runner := &ExecHarnessRunner{
+		Harnesses: harness.NewDefaultRegistry(),
+		Sandbox:   sb,
+		StateDir:  stateDir,
+		Project:   "demo-proj",
+		ConfigProvider: func() *config.Config {
+			return &config.Config{
+				Sandbox: config.SandboxConfig{
+					Backend: "docker",
+					WorkDir: "/workspace",
+				},
+			}
+		},
+	}
+
+	var streamed strings.Builder
+	res, err := runner.Run(context.Background(), HarnessRequest{
+		SessionID: "chat-abc123",
+		Harness:   "codex",
+		Model:     "gpt-5-mini",
+		Prompt:    "What failed?",
+		OnChunk: func(chunk string) {
+			streamed.WriteString(chunk)
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if promptContent != "What failed?" {
+		t.Fatalf("promptContent = %q, want %q", promptContent, "What failed?")
+	}
+	if !strings.HasPrefix(gotReq.WorkspaceDir, filepath.Join(stateDir, "chat-tmp")) {
+		t.Fatalf("WorkspaceDir = %q, want prefix %q", gotReq.WorkspaceDir, filepath.Join(stateDir, "chat-tmp"))
+	}
+	if gotReq.WorkDir != "/workspace" {
+		t.Fatalf("WorkDir = %q, want /workspace", gotReq.WorkDir)
+	}
+	if !gotReq.DisableSigning {
+		t.Fatalf("expected DisableSigning=true")
+	}
+	if !slices.Contains(gotReq.Command, "--sandbox") || !slices.Contains(gotReq.Command, "read-only") {
+		t.Fatalf("expected --sandbox read-only in command %v", gotReq.Command)
+	}
+	if streamed.String() != "Hello operator!" {
+		t.Fatalf("streamed = %q, want %q", streamed.String(), "Hello operator!")
+	}
+	if !strings.Contains(res.Output, "operator!") {
+		t.Fatalf("res.Output = %q, want operator!", res.Output)
+	}
 }

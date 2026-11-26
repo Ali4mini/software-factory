@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,8 +19,14 @@ import (
 	"github.com/Ali4mini/software-factory/internal/harness"
 	"github.com/Ali4mini/software-factory/internal/llmproxy"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
+	"github.com/Ali4mini/software-factory/internal/sandbox"
 	"github.com/Ali4mini/software-factory/internal/store"
 )
+
+// SandboxRunner abstracts sandboxed command execution (satisfied by *sandbox.SwitchableRunner).
+type SandboxRunner interface {
+	RunInSandbox(ctx context.Context, req sandbox.ExecRequest) (sandbox.ExecResult, error)
+}
 
 // TokenIssuer issues ephemeral LLM proxy tokens scoped to a chat turn.
 // Satisfied by *llmproxy.Proxy.
@@ -157,10 +164,15 @@ func fallbackHarness(cfg *config.Config) string {
 	return defaultChatHarness
 }
 
-// ExecHarnessRunner runs harness CLIs directly on the host using harness.Registry.
+// ExecHarnessRunner runs harness CLIs via SandboxRunner when configured, or
+// directly on the host using harness.Registry when Sandbox is nil.
 type ExecHarnessRunner struct {
-	Harnesses   *harness.Registry
-	TokenIssuer TokenIssuer
+	Harnesses      *harness.Registry
+	TokenIssuer    TokenIssuer
+	Sandbox        SandboxRunner
+	StateDir       string
+	Project        string
+	ConfigProvider func() *config.Config
 }
 
 // Run executes the resolved harness CLI, streaming stdout chunks to req.OnChunk.
@@ -174,21 +186,35 @@ func (r *ExecHarnessRunner) Run(ctx context.Context, req HarnessRequest) (Harnes
 		return HarnessResponse{}, fmt.Errorf("resolve chat harness %q: %w", req.Harness, err)
 	}
 
-	tmpDir, err := os.MkdirTemp("", "factory-chat-*")
+	tmpParent := ""
+	if r.Sandbox != nil && strings.TrimSpace(r.StateDir) != "" {
+		tmpParent = filepath.Join(strings.TrimSpace(r.StateDir), "chat-tmp")
+		if mkErr := os.MkdirAll(tmpParent, 0o755); mkErr != nil {
+			return HarnessResponse{}, fmt.Errorf("create chat temp parent dir: %w", mkErr)
+		}
+	}
+	tmpDir, err := os.MkdirTemp(tmpParent, "factory-chat-*")
 	if err != nil {
 		return HarnessResponse{}, fmt.Errorf("create chat temp dir: %w", err)
 	}
+	if r.Sandbox != nil {
+		_ = os.Chmod(tmpDir, 0o755)
+	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
+	promptPerm := os.FileMode(0o600)
+	if r.Sandbox != nil {
+		promptPerm = 0o644
+	}
 	promptPath := filepath.Join(tmpDir, "prompt.txt")
-	if err := os.WriteFile(promptPath, []byte(req.Prompt), 0o600); err != nil {
+	if err := os.WriteFile(promptPath, []byte(req.Prompt), promptPerm); err != nil {
 		return HarnessResponse{}, fmt.Errorf("write chat prompt file: %w", err)
 	}
 
 	explicitWorkDir := strings.TrimSpace(req.WorkDir)
-	persistSession := explicitWorkDir != ""
+	persistSession := explicitWorkDir != "" && r.Sandbox == nil
 	workDir := explicitWorkDir
-	if workDir == "" {
+	if workDir == "" || r.Sandbox != nil {
 		workDir = tmpDir
 	}
 	harnessSessionID := ""
@@ -208,12 +234,30 @@ func (r *ExecHarnessRunner) Run(ctx context.Context, req HarnessRequest) (Harnes
 		proxyToken = tok
 	}
 
+	isHostBackend := false
+	sandboxWorkDir := "/workspace"
+	if r.ConfigProvider != nil {
+		if cfg := r.ConfigProvider(); cfg != nil {
+			isHostBackend = strings.EqualFold(strings.TrimSpace(cfg.Sandbox.EffectiveMode()), "host")
+			if w := strings.TrimSpace(cfg.Sandbox.WorkDir); w != "" {
+				sandboxWorkDir = w
+			}
+		}
+	}
+
+	execPromptPath := promptPath
+	execWorkDir := workDir
+	if r.Sandbox != nil && !isHostBackend {
+		execWorkDir = sandboxWorkDir
+		execPromptPath = path.Join(execWorkDir, "prompt.txt")
+	}
+
 	inv := harness.Invocation{
-		PromptFile:      promptPath,
+		PromptFile:      execPromptPath,
 		Model:           req.Model,
 		ReasoningEffort: req.ReasoningEffort,
 		HarnessArgs:     sanitizeReadOnlyCmdArgs(req.HarnessArgs),
-		WorkDir:         workDir,
+		WorkDir:         execWorkDir,
 		MaxTurns:        1,
 		ProxyBaseURL:    proxyBase,
 		ProxyToken:      proxyToken,
@@ -244,6 +288,54 @@ func (r *ExecHarnessRunner) Run(ctx context.Context, req HarnessRequest) (Harnes
 	cmdArgs = enforceReadOnlyHarnessArgs(req.Harness, cmdArgs)
 	if len(cmdArgs) == 0 {
 		return HarnessResponse{}, errors.New("chat harness command is empty")
+	}
+
+	if r.Sandbox != nil {
+		runID := sanitizeChatRunID(req.SessionID)
+		emitter := newStreamLineEmitter(req.OnChunk)
+		var onOutput func(stream string, chunk []byte)
+		if emitter != nil {
+			onOutput = func(stream string, chunk []byte) {
+				if stream == "stdout" && len(chunk) > 0 {
+					emitter.write(chunk)
+				}
+			}
+		}
+		execRes, sbErr := r.Sandbox.RunInSandbox(ctx, sandbox.ExecRequest{
+			RunID:          runID,
+			Project:        strings.TrimSpace(r.Project),
+			WorkspaceDir:   tmpDir,
+			Command:        cmdArgs,
+			WorkDir:        execWorkDir,
+			ExtraEnv:       harness.EnvMapToSortedSlice(extraEnv),
+			DisableSigning: true,
+			LLMProxyURL:    proxyBase,
+			LLMProxyToken:  proxyToken,
+			OnOutput:       onOutput,
+		})
+		if emitter != nil {
+			emitter.flush()
+		}
+		if sbErr != nil {
+			return HarnessResponse{}, fmt.Errorf("chat harness %q failed: %w: %s", req.Harness, sbErr, strings.TrimSpace(execRes.Stderr))
+		}
+		if execRes.ExitCode != 0 {
+			return HarnessResponse{}, fmt.Errorf("chat harness %q exited with code %d: %s", req.Harness, execRes.ExitCode, strings.TrimSpace(execRes.Stderr))
+		}
+		parsed, parseErr := adapter.ParseOutput([]byte(execRes.Stdout), []byte(execRes.Stderr))
+		if parseErr != nil {
+			return HarnessResponse{}, fmt.Errorf("parse chat harness output: %w", parseErr)
+		}
+		return HarnessResponse{
+			Output:              parsed.Output,
+			SessionID:           parsed.SessionID,
+			TokensIn:            parsed.TokensIn,
+			TokensOut:           parsed.TokensOut,
+			CacheReadTokens:     parsed.CacheReadTokens,
+			CacheCreationTokens: parsed.CacheCreationTokens,
+			CacheHits:           parsed.CacheHits,
+			CostUSD:             parsed.CostUSD,
+		}, nil
 	}
 
 	if proxyBase != "" && proxyToken != "" {
@@ -280,57 +372,22 @@ func (r *ExecHarnessRunner) Run(ctx context.Context, req HarnessRequest) (Harnes
 	var stdoutBuf bytes.Buffer
 	var readWG sync.WaitGroup
 	var readErr error
+	emitter := newStreamLineEmitter(req.OnChunk)
 	readWG.Add(1)
 	go func() {
 		defer readWG.Done()
-		var lineBuf bytes.Buffer
 		buf := make([]byte, 4096)
-		inFactoryJSON := false
-		emitLine := func(line string) {
-			if req.OnChunk == nil || inFactoryJSON {
-				return
-			}
-			var out string
-			if text, isFrame := extractStreamText(line); isFrame {
-				out = text
-			} else {
-				out = line
-			}
-			if out == "" {
-				return
-			}
-			const marker = "<<<FACTORY_JSON>>>"
-			if idx := strings.Index(out, marker); idx >= 0 {
-				inFactoryJSON = true
-				out = out[:idx]
-				if out == "" {
-					return
-				}
-			}
-			req.OnChunk(out)
-		}
 		for {
 			n, rErr := stdoutPipe.Read(buf)
 			if n > 0 {
 				stdoutBuf.Write(buf[:n])
-				if req.OnChunk != nil {
-					lineBuf.Write(buf[:n])
-					for {
-						data := lineBuf.Bytes()
-						idx := bytes.IndexByte(data, '\n')
-						if idx < 0 {
-							break
-						}
-						line := string(data[:idx+1])
-						lineBuf.Next(idx + 1)
-						emitLine(line)
-					}
+				if emitter != nil {
+					emitter.write(buf[:n])
 				}
 			}
 			if rErr != nil {
-				if req.OnChunk != nil && lineBuf.Len() > 0 {
-					emitLine(lineBuf.String())
-					lineBuf.Reset()
+				if emitter != nil {
+					emitter.flush()
 				}
 				if !errors.Is(rErr, io.EOF) {
 					readErr = rErr
@@ -366,6 +423,93 @@ func (r *ExecHarnessRunner) Run(ctx context.Context, req HarnessRequest) (Harnes
 	}, nil
 }
 
+type streamLineEmitter struct {
+	onChunk       StreamCallback
+	lineBuf       bytes.Buffer
+	inFactoryJSON bool
+}
+
+func newStreamLineEmitter(onChunk StreamCallback) *streamLineEmitter {
+	if onChunk == nil {
+		return nil
+	}
+	return &streamLineEmitter{onChunk: onChunk}
+}
+
+func (e *streamLineEmitter) emitLine(line string) {
+	if e == nil || e.onChunk == nil || e.inFactoryJSON {
+		return
+	}
+	var out string
+	if text, isFrame := extractStreamText(line); isFrame {
+		out = text
+	} else {
+		out = line
+	}
+	if out == "" {
+		return
+	}
+	const marker = "<<<FACTORY_JSON>>>"
+	if idx := strings.Index(out, marker); idx >= 0 {
+		e.inFactoryJSON = true
+		out = out[:idx]
+		if out == "" {
+			return
+		}
+	}
+	e.onChunk(out)
+}
+
+func (e *streamLineEmitter) write(p []byte) {
+	if e == nil || len(p) == 0 {
+		return
+	}
+	e.lineBuf.Write(p)
+	for {
+		data := e.lineBuf.Bytes()
+		idx := bytes.IndexByte(data, '\n')
+		if idx < 0 {
+			break
+		}
+		line := string(data[:idx+1])
+		e.lineBuf.Next(idx + 1)
+		e.emitLine(line)
+	}
+}
+
+func (e *streamLineEmitter) flush() {
+	if e == nil || e.lineBuf.Len() == 0 {
+		return
+	}
+	e.emitLine(e.lineBuf.String())
+	e.lineBuf.Reset()
+}
+
+func sanitizeChatRunID(sessionID string) string {
+	trimmed := strings.TrimSpace(sessionID)
+	if trimmed == "" {
+		return "chat-session"
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed) + 5)
+	if !strings.HasPrefix(trimmed, "chat-") {
+		b.WriteString("chat-")
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := b.String()
+	if len(out) > 64 {
+		out = out[:64]
+	}
+	return out
+}
+
 // ServiceDeps configures the operator chatbot Service.
 type ServiceDeps struct {
 	Store          *store.Store
@@ -373,6 +517,9 @@ type ServiceDeps struct {
 	ConfigProvider func() *config.Config
 	Plugins        PluginCaller
 	Runner         HarnessRunner
+	Sandbox        SandboxRunner
+	StateDir       string
+	Project        string
 	ChatPlugin     string
 	WorkDir        string
 	ProxyBaseURL   string
@@ -400,9 +547,18 @@ type Service struct {
 func NewService(deps ServiceDeps) *Service {
 	runner := deps.Runner
 	if runner == nil {
+		cfgProvider := deps.ConfigProvider
+		if cfgProvider == nil && deps.Config != nil {
+			staticCfg := deps.Config
+			cfgProvider = func() *config.Config { return staticCfg }
+		}
 		runner = &ExecHarnessRunner{
-			Harnesses:   harness.NewDefaultRegistry(),
-			TokenIssuer: deps.TokenIssuer,
+			Harnesses:      harness.NewDefaultRegistry(),
+			TokenIssuer:    deps.TokenIssuer,
+			Sandbox:        deps.Sandbox,
+			StateDir:       deps.StateDir,
+			Project:        deps.Project,
+			ConfigProvider: cfgProvider,
 		}
 	}
 	chatPlugin := strings.TrimSpace(deps.ChatPlugin)

@@ -300,6 +300,9 @@ func defaultConfig() Config {
 			MinOccurrences: 3,
 			CoreRepo:       "Ali4mini/software-factory",
 		},
+		Chat: ChatConfig{
+			Enabled: true,
+		},
 		Preemption: PreemptionConfig{
 			Enabled:         false,
 			PollInterval:    10 * time.Second,

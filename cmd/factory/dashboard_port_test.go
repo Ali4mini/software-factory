@@ -35,8 +35,8 @@ func TestDashboardNginxStaysOnContainerPort8080(t *testing.T) {
 	if strings.Contains(conf, "${FACTORY_CORE_PORT}") || strings.Contains(conf, "proxy_pass http://core:$") {
 		t.Fatalf("nginx.conf must proxy to core:8080, not FACTORY_CORE_PORT:\n%s", conf)
 	}
-	if count := strings.Count(conf, "proxy_pass http://core:8080;"); count != 3 {
-		t.Fatalf("expected 3 proxy_pass directives to core:8080, got %d:\n%s", count, conf)
+	if count := strings.Count(conf, "proxy_pass http://core:8080;"); count != 4 {
+		t.Fatalf("expected 4 proxy_pass directives to core:8080, got %d:\n%s", count, conf)
 	}
 }
 

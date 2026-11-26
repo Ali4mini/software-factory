@@ -518,7 +518,7 @@ func runServe(args []string, stderr io.Writer) error {
 
 	var chatCfgMu sync.RWMutex
 	currentChatCfg := cfg
-	var chatSvc *chat.Service
+	var chatSvc api.ChatService
 	if cfg.Chat.Enabled {
 		var tokenIssuer chat.TokenIssuer
 		if llmProxy != nil {
@@ -533,6 +533,9 @@ func runServe(args []string, stderr io.Writer) error {
 				return currentChatCfg
 			},
 			Plugins:      host,
+			Sandbox:      sbRunner,
+			StateDir:     *stateDir,
+			Project:      cfg.Project.Name,
 			ProxyBaseURL: llmProxyURL,
 			TokenIssuer:  tokenIssuer,
 			Logger:       logger,
