@@ -541,6 +541,10 @@ export function CrewConfigPage({
     null
   );
   const [queueBusy, setQueueBusy] = useState(false);
+  const [showConfigDetails, setShowConfigDetails] = useState(false);
+  const [crewTab, setCrewTab] = useState<
+    "core" | "release_retro" | "capacity" | "all"
+  >("core");
 
   const loadRuntimeKnobs = useCallback(async () => {
     const [knobsRes, capRes] = await Promise.allSettled([
@@ -825,51 +829,62 @@ export function CrewConfigPage({
   return (
     <div className="space-y-6">
       {/* Live factory.yaml Configuration Banner */}
-      <div className="rounded-xl border border-[#26262A] bg-[#131316] px-5 py-4 text-xs text-[#A1A1AA]">
+      <div className="rounded-xl border border-[#26262A] bg-[#131316] px-5 py-3 text-xs text-[#A1A1AA]">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-semibold text-[#EDEDED]">
             <Sliders className="h-4 w-4 shrink-0 text-[#B4F224]" />
             <span>Live factory.yaml Configuration</span>
           </div>
-          {serverReadOnly && (
-            <span className="rounded-full border border-[#FBBF24]/35 bg-[#FBBF24]/10 px-2.5 py-0.5 font-mono text-[11px] text-[#FBBF24]">
-              Server running in read-only config mode
-            </span>
-          )}
-          {!serverReadOnly && isViewerOnly && (
-            <span className="rounded-full border border-[#FBBF24]/35 bg-[#FBBF24]/10 px-2.5 py-0.5 font-mono text-[11px] text-[#FBBF24]">
-              Operator role required to save changes
-            </span>
-          )}
+          <div className="flex items-center gap-2">
+            {serverReadOnly && (
+              <span className="rounded-full border border-[#FBBF24]/35 bg-[#FBBF24]/10 px-2.5 py-0.5 font-mono text-[11px] text-[#FBBF24]">
+                Server running in read-only config mode
+              </span>
+            )}
+            {!serverReadOnly && isViewerOnly && (
+              <span className="rounded-full border border-[#FBBF24]/35 bg-[#FBBF24]/10 px-2.5 py-0.5 font-mono text-[11px] text-[#FBBF24]">
+                Operator role required to save changes
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowConfigDetails((v) => !v)}
+              className="rounded-lg border border-[#26262A] bg-[#0E0E10] px-2.5 py-1 text-[11px] text-[#A1A1AA] transition-colors hover:border-[#3F3F46] hover:text-[#EDEDED]"
+            >
+              {showConfigDetails ? "Hide details" : "Schema & restart details"}
+            </button>
+          </div>
         </div>
-        <p className="mt-2 leading-relaxed">
-          Edits are validated against the{" "}
-          <code className="rounded border border-[#26262A] bg-[#0E0E10] px-1 py-0.5 font-mono text-[11px] text-[#EDEDED]">
-            factory.yaml
-          </code>{" "}
-          schema and persisted atomically.{" "}
-          <strong className="font-medium text-[#34D399]">
-            Applies to new runs immediately:
-          </strong>{" "}
-          <code className="font-mono text-[#EDEDED]">crew</code>,{" "}
-          <code className="font-mono text-[#EDEDED]">verify</code>,{" "}
-          <code className="font-mono text-[#EDEDED]">sandbox</code>,{" "}
-          <code className="font-mono text-[#EDEDED]">project</code> labels &amp;
-          branch settings,{" "}
-          <code className="font-mono text-[#EDEDED]">retro</code> model/caps, and{" "}
-          <code className="font-mono text-[#EDEDED]">preemption</code>{" "}
-          thresholds.{" "}
-          <strong className="font-medium text-[#FBBF24]">
-            Requires core restart:
-          </strong>{" "}
-          <code className="font-mono text-[#EDEDED]">plugins</code>,{" "}
-          <code className="font-mono text-[#EDEDED]">project.name</code> /{" "}
-          <code className="font-mono text-[#EDEDED]">project.repo</code>,{" "}
-          <code className="font-mono text-[#EDEDED]">retro.enabled</code> /{" "}
-          <code className="font-mono text-[#EDEDED]">retro.plugin</code> / cron
-          schedules, and{" "}
-          <code className="font-mono text-[#EDEDED]">preemption.enabled</code>.
-        </p>
+        {showConfigDetails && (
+          <p className="mt-2.5 border-t border-[#26262A] pt-2.5 leading-relaxed">
+            Edits are validated against the{" "}
+            <code className="rounded border border-[#26262A] bg-[#0E0E10] px-1 py-0.5 font-mono text-[11px] text-[#EDEDED]">
+              factory.yaml
+            </code>{" "}
+            schema and persisted atomically.{" "}
+            <strong className="font-medium text-[#34D399]">
+              Applies to new runs immediately:
+            </strong>{" "}
+            <code className="font-mono text-[#EDEDED]">crew</code>,{" "}
+            <code className="font-mono text-[#EDEDED]">verify</code>,{" "}
+            <code className="font-mono text-[#EDEDED]">sandbox</code>,{" "}
+            <code className="font-mono text-[#EDEDED]">project</code> labels &amp;
+            branch settings,{" "}
+            <code className="font-mono text-[#EDEDED]">retro</code> model/caps, and{" "}
+            <code className="font-mono text-[#EDEDED]">preemption</code>{" "}
+            thresholds.{" "}
+            <strong className="font-medium text-[#FBBF24]">
+              Requires core restart:
+            </strong>{" "}
+            <code className="font-mono text-[#EDEDED]">plugins</code>,{" "}
+            <code className="font-mono text-[#EDEDED]">project.name</code> /{" "}
+            <code className="font-mono text-[#EDEDED]">project.repo</code>,{" "}
+            <code className="font-mono text-[#EDEDED]">retro.enabled</code> /{" "}
+            <code className="font-mono text-[#EDEDED]">retro.plugin</code> / cron
+            schedules, and{" "}
+            <code className="font-mono text-[#EDEDED]">preemption.enabled</code>.
+          </p>
+        )}
       </div>
 
       {showSettings && ports && (
@@ -992,12 +1007,32 @@ export function CrewConfigPage({
           {/* CREW VIEW: 5 Role Cards (Planner, Coder, Reviewer, Release, Retro) */}
           {showCrew && (
             <section className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Bot className="h-4 w-4 text-[#A1A1AA]" />
-                  <h3 className="text-sm font-semibold text-[#EDEDED]">
-                    Agent Crew &amp; Escalation Tiers
-                  </h3>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#26262A] pb-3">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { id: "core", label: "Core Crew (Planner · Coder · Reviewer)" },
+                      { id: "release_retro", label: "Release, Retro & Chat" },
+                      { id: "capacity", label: "Capacity & Knobs" },
+                      { id: "all", label: "All" },
+                    ] as const
+                  ).map((tab) => {
+                    const active = crewTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setCrewTab(tab.id)}
+                        className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                          active
+                            ? "bg-[#B4F224] text-[#09090B]"
+                            : "border border-[#26262A] bg-[#0E0E10] text-[#A1A1AA] hover:border-[#3F3F46] hover:text-[#EDEDED]"
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    );
+                  })}
                 </div>
                 <div className="flex items-center gap-3">
                   <div className="flex items-center gap-2">
@@ -1029,7 +1064,13 @@ export function CrewConfigPage({
                 </div>
               </div>
 
-              <div className="grid gap-4 md:grid-cols-2">
+              <div
+                className={
+                  crewTab === "core" || crewTab === "all"
+                    ? "grid gap-4 md:grid-cols-2 xl:grid-cols-3"
+                    : "hidden"
+                }
+              >
                 {(["planner", "coder", "reviewer"] as const).map((roleKey) => {
                   const role = draft.crew[roleKey];
                   const tiers = role.tiers ?? [];
@@ -1251,7 +1292,15 @@ export function CrewConfigPage({
                     </div>
                   );
                 })}
+              </div>
 
+              <div
+                className={
+                  crewTab === "release_retro" || crewTab === "all"
+                    ? "grid gap-4 md:grid-cols-2"
+                    : "hidden"
+                }
+              >
                 {/* Release Role Card */}
                 <div
                   data-testid="crew-role-card-release"
@@ -2749,6 +2798,7 @@ export function CrewConfigPage({
 
       {/* RUNTIME KNOBS SECTION ON CREW VIEW */}
       {showCrew && (knobs.length > 0 || capacity !== null) && (
+        <div className={crewTab === "capacity" || crewTab === "all" ? "" : "hidden"}>
         <section
           data-testid="crew-runtime-knobs"
           className="rounded-xl border border-[#26262A] bg-[#131316] p-5"
@@ -2891,6 +2941,7 @@ export function CrewConfigPage({
             )}
           </div>
         </section>
+        </div>
       )}
 
       {/* PASSKEYS & SECURITY KEYS */}
