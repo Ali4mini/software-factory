@@ -463,6 +463,15 @@ export interface GitSigningStatus {
   key_configured: boolean;
 }
 
+export interface ChatConfig {
+  enabled?: boolean;
+  plugin?: string;
+  harness?: string;
+  model?: string;
+  reasoning_effort?: string;
+  harness_args?: string[];
+}
+
 export interface FactoryConfig {
   api_version: string;
   project: ProjectConfig;
@@ -473,6 +482,7 @@ export interface FactoryConfig {
   crew: CrewConfig;
   risk_policy: RiskPolicy;
   retro: RetroConfig;
+  chat?: ChatConfig;
   preemption: PreemptionConfig;
   plugins: PluginDecl[];
 }

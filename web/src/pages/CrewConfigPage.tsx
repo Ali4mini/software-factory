@@ -22,6 +22,7 @@ import {
 import {
   APIError,
   CapacityResponse,
+  ChatConfig,
   ConfigResponse,
   ConfigUpdatePayload,
   FactoryConfig,
@@ -109,6 +110,7 @@ interface ConfigDraft {
     reasoning_effort?: string;
     harness_args?: string[];
   };
+  chat: ChatConfig;
   preemption: Omit<
     FactoryConfig["preemption"],
     "poll_interval" | "ci_process_patterns" | "ci_lock_files"
@@ -199,6 +201,14 @@ function configToDraft(cfg: FactoryConfig): ConfigDraft {
       release: cloneRole(cfg.crew.release),
     },
     retro: { ...cfg.retro },
+    chat: {
+      enabled: cfg.chat?.enabled ?? true,
+      plugin: cfg.chat?.plugin ?? "",
+      harness: cfg.chat?.harness ?? "",
+      model: cfg.chat?.model ?? "",
+      reasoning_effort: cfg.chat?.reasoning_effort ?? "",
+      harness_args: cfg.chat?.harness_args ?? [],
+    },
     preemption: {
       enabled: Boolean(cfg.preemption.enabled),
       poll_interval: formatDurationForInput(cfg.preemption.poll_interval),
@@ -358,6 +368,18 @@ function draftToPayload(draft: ConfigDraft): {
       min_occurrences: Number(draft.retro.min_occurrences),
       core_repo: draft.retro.core_repo.trim(),
     } as FactoryConfig["retro"],
+    chat: {
+      enabled: Boolean(draft.chat.enabled ?? true),
+      ...(draft.chat.plugin?.trim() ? { plugin: draft.chat.plugin.trim() } : {}),
+      ...(draft.chat.harness?.trim() ? { harness: draft.chat.harness.trim() } : {}),
+      ...(draft.chat.model?.trim() ? { model: draft.chat.model.trim() } : {}),
+      ...(draft.chat.reasoning_effort?.trim()
+        ? { reasoning_effort: draft.chat.reasoning_effort.trim() }
+        : {}),
+      ...(draft.chat.harness_args && draft.chat.harness_args.length > 0
+        ? { harness_args: draft.chat.harness_args }
+        : {}),
+    },
     preemption: {
       enabled: Boolean(draft.preemption.enabled),
       poll_interval: draft.preemption.poll_interval.trim(),
@@ -1663,6 +1685,142 @@ export function CrewConfigPage({
                     Proposals beyond max_prs_per_week downgrade automatically to
                     GitHub issues.
                   </p>
+                </div>
+
+                {/* Factory AI Assistant (Ask AI) Card */}
+                <div
+                  data-testid="crew-role-card-chat"
+                  className="flex flex-col justify-between rounded-xl border border-[#26262A] bg-[#131316] p-5 md:col-span-2"
+                >
+                  <div>
+                    <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#26262A] pb-3">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <Bot className="h-4 w-4 text-[#B4F224]" />
+                          <h4 className="font-mono text-sm font-semibold text-[#EDEDED]">
+                            AI Assistant (Ask AI)
+                          </h4>
+                          <ApplyBadge kind="immediate" />
+                        </div>
+                        <p className="mt-0.5 text-xs text-[#A1A1AA]">
+                          Read-only operator assistant. Leave harness/model blank to
+                          inherit the cheapest configured crew tier.
+                        </p>
+                      </div>
+
+                      <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-[#26262A] bg-[#0E0E10] px-3 py-1.5 text-xs text-[#EDEDED]">
+                        <input
+                          id="cfg-chat-enabled"
+                          type="checkbox"
+                          disabled={!canEdit}
+                          checked={draft.chat.enabled ?? true}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              chat: {
+                                ...draft.chat,
+                                enabled: e.target.checked,
+                              },
+                            })
+                          }
+                          className="h-4 w-4 accent-[#B4F224]"
+                        />
+                        <span>Enable AI Assistant</span>
+                      </label>
+                    </div>
+
+                    <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+                      <div>
+                        <label
+                          htmlFor="cfg-chat-harness"
+                          className="block font-mono text-[11px] uppercase tracking-wider text-[#A1A1AA]"
+                        >
+                          Harness
+                        </label>
+                        <select
+                          id="cfg-chat-harness"
+                          disabled={!canEdit}
+                          value={draft.chat.harness ?? ""}
+                          onChange={(e) => {
+                            const nextHarness = e.target.value;
+                            setDraft({
+                              ...draft,
+                              chat: {
+                                ...draft.chat,
+                                harness: nextHarness,
+                                ...(supportsReasoningEffort(nextHarness)
+                                  ? {}
+                                  : { reasoning_effort: "" }),
+                              },
+                            });
+                          }}
+                          className={inputClasses}
+                        >
+                          <option value="">(Inherit from crew)</option>
+                          {HARNESS_OPTIONS.map((h) => (
+                            <option key={h.value} value={h.value}>
+                              {h.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="cfg-chat-model"
+                          className="block font-mono text-[11px] uppercase tracking-wider text-[#A1A1AA]"
+                        >
+                          Model
+                        </label>
+                        <input
+                          id="cfg-chat-model"
+                          type="text"
+                          disabled={!canEdit}
+                          placeholder="(Inherit from crew)"
+                          value={draft.chat.model ?? ""}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              chat: { ...draft.chat, model: e.target.value },
+                            })
+                          }
+                          className={inputClasses}
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="cfg-chat-reasoning"
+                          className="block font-mono text-[11px] uppercase tracking-wider text-[#A1A1AA]"
+                        >
+                          Reasoning Effort
+                        </label>
+                        <select
+                          id="cfg-chat-reasoning"
+                          disabled={
+                            !canEdit ||
+                            !supportsReasoningEffort(draft.chat.harness)
+                          }
+                          value={draft.chat.reasoning_effort ?? ""}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              chat: {
+                                ...draft.chat,
+                                reasoning_effort: e.target.value,
+                              },
+                            })
+                          }
+                          className={inputClasses}
+                        >
+                          <option value="">(Default)</option>
+                          <option value="low">low</option>
+                          <option value="medium">medium</option>
+                          <option value="high">high</option>
+                        </select>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </div>
             </section>
