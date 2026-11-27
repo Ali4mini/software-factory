@@ -37,7 +37,6 @@ docker build -t software-factory:latest -f deploy/Dockerfile .
 docker build -t software-factory-dashboard:latest -f web/Dockerfile web
 ```
 
-*(Optional: push these to GHCR if you prefer pulling prebuilt images instead of building on the server. Never `scp` built images from a local workstation to the server; if `docker build` hits network issues on `iran-entry-dev`, use the `docker-ca` alias / `DOCKER_HOST=unix:///run/dev-ca-docker/private/docker.sock`.)*
 
 ### 1.3 Shared Agent Auth (Subscription OAuth or API Keys)
 You have two options (both can coexist):
