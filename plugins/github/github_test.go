@@ -720,3 +720,72 @@ func TestClient_PollTracksMaxCursorAcrossMultipleWaitingIssues(t *testing.T) {
 		t.Fatalf("len(Events) = %d, want 2", len(res.Events))
 	}
 }
+
+func TestClient_PollIgnoresFactoryCommentsAndPostCommentAddsMarker(t *testing.T) {
+	var postedBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/owner/repo/issues/10/comments":
+			var payload map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			postedBody = payload["body"]
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 9001})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/owner/repo/issues":
+			w.WriteHeader(http.StatusNotModified)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/owner/repo/issues/10/comments":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"id":         101,
+					"body":       "Factory needs clarification before continuing:\n\n1. Which option?",
+					"created_at": "2026-11-27T18:38:00Z",
+					"user":       map[string]any{"login": "personal-pat-owner", "type": "User"},
+				},
+				{
+					"id":         102,
+					"body":       postedBody,
+					"created_at": "2026-11-27T18:39:00Z",
+					"user":       map[string]any{"login": "personal-pat-owner", "type": "User"},
+				},
+				{
+					"id":         103,
+					"body":       "Option 1 please.",
+					"created_at": "2026-11-27T18:40:00Z",
+					"user":       map[string]any{"login": "personal-pat-owner", "type": "User"},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewGitHubClient(srv.URL, "tok", "owner/repo", srv.Client())
+	ctx := context.Background()
+
+	if _, err := client.PostComment(ctx, PostCommentParams{
+		IssueOrPR: 10,
+		Body:      "Answer from operator:\n\nOption 2",
+	}); err != nil {
+		t.Fatalf("PostComment error = %v", err)
+	}
+	if !strings.Contains(postedBody, factoryCommentMarker) {
+		t.Fatalf("expected PostComment body to contain %q, got %q", factoryCommentMarker, postedBody)
+	}
+
+	res, err := client.Poll(ctx, SourcePollParams{
+		ETag: `W/"e1"`,
+		Config: PollConfig{
+			WaitingIssues: []int{10},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Poll error = %v", err)
+	}
+	if len(res.Events) != 1 {
+		t.Fatalf("len(Events) = %d, want 1 (only genuine human reply), got %+v", len(res.Events), res.Events)
+	}
+	if res.Events[0].CommentID != 103 || res.Events[0].Body != "Option 1 please." {
+		t.Fatalf("unexpected human_reply event: %+v", res.Events[0])
+	}
+}

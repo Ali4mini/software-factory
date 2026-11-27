@@ -428,7 +428,7 @@ func (c *GitHubClient) Poll(ctx context.Context, params SourcePollParams) (Sourc
 		}
 
 		for _, cm := range comments {
-			if isBotUser(cm.User, botLogin) {
+			if isBotUser(cm.User, botLogin) || isFactoryComment(cm.Body) {
 				continue
 			}
 
@@ -472,6 +472,16 @@ func (c *GitHubClient) Poll(ctx context.Context, params SourcePollParams) (Sourc
 		Cursor: nextCursor,
 		Events: events,
 	}, nil
+}
+
+const factoryCommentMarker = "<!-- software-factory:bot -->"
+
+func isFactoryComment(body string) bool {
+	if strings.Contains(body, factoryCommentMarker) {
+		return true
+	}
+	trimmed := strings.TrimSpace(body)
+	return strings.HasPrefix(trimmed, "Factory needs clarification before continuing:")
 }
 
 func isBotUser(u ghUser, configuredBotLogin string) bool {
@@ -551,9 +561,14 @@ func (c *GitHubClient) PostComment(ctx context.Context, params PostCommentParams
 		return PostCommentResult{}, &ValidationError{Message: "comment body is required"}
 	}
 
+	body := params.Body
+	if !strings.Contains(body, factoryCommentMarker) {
+		body = strings.TrimRight(body, "\n") + "\n\n" + factoryCommentMarker
+	}
+
 	path := fmt.Sprintf("/repos/%s/%s/issues/%d/comments", url.PathEscape(owner), url.PathEscape(repo), params.IssueOrPR)
 	req, err := c.newRequest(ctx, http.MethodPost, path, map[string]any{
-		"body": params.Body,
+		"body": body,
 	})
 	if err != nil {
 		return PostCommentResult{}, err
