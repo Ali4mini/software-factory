@@ -3,9 +3,11 @@
 FROM golang:alpine AS builder
 
 ARG VERSION=dev
+ARG GOPROXY=https://goproxy.io,direct
 ENV CGO_ENABLED=0 \
     GOOS=linux \
-    GOTOOLCHAIN=auto
+    GOTOOLCHAIN=auto \
+    GOPROXY=${GOPROXY}
 
 WORKDIR /src
 
@@ -26,10 +28,12 @@ RUN mkdir -p /out && \
     go build -trimpath -ldflags "-s -w" -o /out/factory-plugin-retro ./plugins/retro && \
     go build -trimpath -ldflags "-s -w" -o /out/factory-plugin-chat ./plugins/chat
 
-FROM alpine:3.21
+FROM node:24-alpine
 
-RUN sed -i 's|dl-cdn.alpinelinux.org|nl.alpinelinux.org|g' /etc/apk/repositories && \
-    apk add --no-cache git ca-certificates tzdata openssh-client gnupg docker-cli nodejs npm && \
+ARG ALPINE_MIRROR=mirror.arvancloud.ir
+
+RUN sed -i "s|dl-cdn.alpinelinux.org|${ALPINE_MIRROR}|g" /etc/apk/repositories && \
+    apk add --no-cache git ca-certificates tzdata openssh-client gnupg docker-cli bash python3 && \
     npm install -g @anthropic-ai/claude-code @openai/codex opencode-ai && \
     npm cache clean --force && \
     mkdir -p /data /etc/factory

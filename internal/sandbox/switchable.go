@@ -32,6 +32,8 @@ func (s *SwitchableRunner) active() (interface {
 	PrepareWorkspace(ctx context.Context, runID, repoHTTPS, baseBranch, branch, token string) (string, error)
 	ResetWorkingTree(ctx context.Context, workspaceDir string) error
 	DiffStats(ctx context.Context, workspaceDir, baseBranch string) ([]string, int, string, error)
+	CommitWorkspace(ctx context.Context, workspaceDir, authorName, authorEmail, message string) error
+	TagWorkspace(ctx context.Context, workspaceDir, tagName, message string) error
 	PushBranch(ctx context.Context, workspaceDir, branch, token string) error
 	CleanupContainers(ctx context.Context, runID string) error
 	CleanupRun(ctx context.Context, runID string) error
@@ -98,6 +100,22 @@ func (s *SwitchableRunner) DiffStats(ctx context.Context, workspaceDir, baseBran
 		return nil, 0, "", err
 	}
 	return a.DiffStats(ctx, workspaceDir, baseBranch)
+}
+
+func (s *SwitchableRunner) CommitWorkspace(ctx context.Context, workspaceDir, authorName, authorEmail, message string) error {
+	a, err := s.active()
+	if err != nil {
+		return err
+	}
+	return a.CommitWorkspace(ctx, workspaceDir, authorName, authorEmail, message)
+}
+
+func (s *SwitchableRunner) TagWorkspace(ctx context.Context, workspaceDir, tagName, message string) error {
+	a, err := s.active()
+	if err != nil {
+		return err
+	}
+	return a.TagWorkspace(ctx, workspaceDir, tagName, message)
 }
 
 func (s *SwitchableRunner) PushBranch(ctx context.Context, workspaceDir, branch, token string) error {

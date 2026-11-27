@@ -100,6 +100,8 @@ var (
 	_ containerCleaner     = (*sandbox.Runner)(nil)
 	_ workingTreeResetter  = (*sandbox.Runner)(nil)
 	_ workspaceCommitter   = (*sandbox.Runner)(nil)
+	_ workspaceCommitter   = (*sandbox.HostRunner)(nil)
+	_ workspaceCommitter   = (*sandbox.SwitchableRunner)(nil)
 	_ SandboxRunner        = (*sandbox.HostRunner)(nil)
 	_ containerCleaner     = (*sandbox.HostRunner)(nil)
 	_ workingTreeResetter  = (*sandbox.HostRunner)(nil)

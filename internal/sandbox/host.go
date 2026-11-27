@@ -95,6 +95,18 @@ func (h *HostRunner) PushBranch(ctx context.Context, workspaceDir, branch, token
 	return h.git.PushBranch(ctx, workspaceDir, branch, token)
 }
 
+// CommitWorkspace stages all uncommitted changes in workspaceDir and creates a
+// commit with message. When the working tree has no uncommitted changes, it is
+// a no-op and returns nil.
+func (h *HostRunner) CommitWorkspace(ctx context.Context, workspaceDir, authorName, authorEmail, message string) error {
+	return h.git.CommitWorkspace(ctx, workspaceDir, authorName, authorEmail, message)
+}
+
+// TagWorkspace creates an annotated git tag in workspaceDir.
+func (h *HostRunner) TagWorkspace(ctx context.Context, workspaceDir, tagName, message string) error {
+	return h.git.TagWorkspace(ctx, workspaceDir, tagName, message)
+}
+
 // CleanupContainers is a no-op for HostRunner because no Docker containers are created.
 // Preserving the workspace directory allows checkpointed preemption to resume cleanly.
 func (h *HostRunner) CleanupContainers(_ context.Context, runID string) error {
@@ -140,6 +152,9 @@ func (h *HostRunner) RunInSandbox(ctx context.Context, req ExecRequest) (res Exe
 	proxyEnabled := llmProxyURL != "" && llmProxyToken != ""
 
 	oauthPath := strings.TrimSpace(h.cfg.OAuthMountPath)
+	if oauthPath != "" && !dirExists(oauthPath) && dirExists(OAuthReadOnlyMount) {
+		oauthPath = OAuthReadOnlyMount
+	}
 	oauthEnabled := oauthPath != "" && !req.DisableOAuth && !proxyEnabled
 
 	baseEnv := collectSafeHostEnv()
