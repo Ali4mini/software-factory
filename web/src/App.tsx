@@ -28,6 +28,8 @@ import {
 import {
   APIError,
   CapacityResponse,
+  GitHubCheckResult,
+  fetchGitHubCheck,
   ConfigResponse,
   FactoryEvent,
   HealthResponse,
@@ -388,6 +390,11 @@ export function App() {
   const [runs, setRuns] = useState<Run[]>([]);
   const [subscriptions, setSubscriptions] = useState<SubscriptionUsage[]>([]);
   const [sandboxStatus, setSandboxStatus] = useState<SandboxImageStatus | null>(null);
+  const [ghCheck, setGhCheck] = useState<GitHubCheckResult | null>(null);
+
+  useEffect(() => {
+    fetchGitHubCheck().then(setGhCheck).catch(() => {});
+  }, []);
   const [sandboxBuilding, setSandboxBuilding] = useState(false);
   const [sandboxBuildError, setSandboxBuildError] = useState<string | null>(null);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
@@ -1258,6 +1265,18 @@ export function App() {
         {/* Main Content Slot */}
         <main className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
           <div className="mx-auto max-w-[1440px] space-y-5">
+            {ghCheck && !ghCheck.ok && (
+              <div
+                role="alert"
+                className="flex items-center gap-3 rounded-xl border border-[#FBBF24]/35 bg-[#FBBF24]/10 px-4 py-3 text-xs text-[#FBBF24]"
+              >
+                <ShieldAlert className="h-4 w-4 shrink-0" />
+                <div>
+                  <span className="font-semibold">GitHub Token Warning:</span>{" "}
+                  {ghCheck.message}
+                </div>
+              </div>
+            )}
             {health?.sandbox_mode !== "host" && (
               <SandboxImageBanner
                 status={sandboxStatus}

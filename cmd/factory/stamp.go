@@ -19,6 +19,7 @@ import (
 
 	"github.com/Ali4mini/software-factory/deploy/stamps"
 	"github.com/Ali4mini/software-factory/internal/config"
+	"github.com/Ali4mini/software-factory/internal/ghauth"
 	"github.com/Ali4mini/software-factory/internal/ports"
 	"github.com/Ali4mini/software-factory/internal/toolchain"
 )
@@ -360,6 +361,10 @@ func runStampWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, pr
 	_, _ = fmt.Fprintf(stdout, "assigned ports: core API %s (FACTORY_BIND_ADDR=%s), dashboard %s (FACTORY_DASHBOARD_PORT=%d)\n",
 		coreAddr, coreAddr, dashAddr, dashPort)
 	_, _ = fmt.Fprintf(stdout, "sibling .env scan only sees directories next to %s; factories stamped elsewhere are noticed once they are running\n", filepath.Dir(targetDir))
+
+	if ghRes := ghauth.CheckRepoAccess(context.Background(), ghauth.ResolveToken(), *repo, ""); !ghRes.OK {
+		_, _ = fmt.Fprintf(stdout, "WARNING: GitHub token check (%s): %s\n", ghRes.Status, ghRes.Message)
+	}
 
 	shouldBuild := *buildSandbox || (scanRepoDir != "" && !*skipSandboxBuild)
 	if shouldBuild && stampImageBuilder != nil {

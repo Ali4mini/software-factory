@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Ali4mini/software-factory/internal/config"
+	"github.com/Ali4mini/software-factory/internal/ghauth"
 	"github.com/Ali4mini/software-factory/internal/livelog"
 	"github.com/Ali4mini/software-factory/internal/pluginhost"
 	"github.com/Ali4mini/software-factory/internal/preemption"
@@ -426,6 +427,7 @@ func NewServer(deps ServerDeps) *Server {
 
 func (s *Server) registerPhase0Routes() {
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/github/check", s.handleGitHubCheck)
 	s.mux.Handle("POST /api/v1/submit", s.RequireAuth(http.HandlerFunc(s.handleSubmit)))
 	s.mux.Handle("GET /api/v1/runs", s.RequireAuth(http.HandlerFunc(s.handleListRuns)))
 	s.mux.Handle("GET /api/v1/runs/{id}", s.RequireAuth(http.HandlerFunc(s.handleGetRun)))
@@ -504,6 +506,18 @@ func extractBearerToken(header string) (string, bool) {
 func writeUnauthorized(w http.ResponseWriter) {
 	w.Header().Set("WWW-Authenticate", "Bearer")
 	writeError(w, http.StatusUnauthorized, "unauthorized")
+}
+
+func (s *Server) handleGitHubCheck(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	repo := ""
+	if s.cfg != nil {
+		repo = s.cfg.Project.Repo
+	}
+	res := ghauth.CheckRepoAccess(ctx, ghauth.ResolveToken(), repo, "")
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

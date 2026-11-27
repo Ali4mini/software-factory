@@ -1384,3 +1384,17 @@ export const sendChatMessage = (
   content: string,
   callbacks?: SendChatMessageCallbacks
 ) => defaultAPIClient.sendChatMessage(sessionId, content, callbacks);
+
+export interface GitHubCheckResult {
+  ok: boolean;
+  status: string;
+  message: string;
+}
+
+export async function fetchGitHubCheck(): Promise<GitHubCheckResult> {
+  const res = await fetch("/api/v1/github/check", { credentials: "include" });
+  if (!res.ok) {
+    throw new Error(`GitHub check failed: HTTP ${res.status}`);
+  }
+  return res.json() as Promise<GitHubCheckResult>;
+}

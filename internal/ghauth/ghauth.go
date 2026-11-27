@@ -3,6 +3,9 @@ package ghauth
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +14,112 @@ import (
 
 	"gopkg.in/yaml.v3"
 )
+
+const DefaultGitHubAPIURL = "https://api.github.com"
+
+// TokenCheckResult describes the outcome of verifying a GitHub token against a repository.
+type TokenCheckResult struct {
+	OK      bool   `json:"ok"`
+	Status  string `json:"status"` // "ok" | "missing" | "invalid" | "no_access" | "read_only" | "error"
+	Message string `json:"message"`
+}
+
+// CheckRepoAccess verifies that token is non-empty, valid, and has push access to repo (owner/name).
+// If apiBaseURL is empty, DefaultGitHubAPIURL is used.
+func CheckRepoAccess(ctx context.Context, token, repo, apiBaseURL string) TokenCheckResult {
+	tok := strings.TrimSpace(token)
+	if tok == "" {
+		return TokenCheckResult{
+			OK:      false,
+			Status:  "missing",
+			Message: "GitHub token is missing (set GH_TOKEN or GITHUB_TOKEN in .env).",
+		}
+	}
+	base := strings.TrimRight(strings.TrimSpace(apiBaseURL), "/")
+	if base == "" {
+		base = DefaultGitHubAPIURL
+	}
+
+	endpoint := base + "/user"
+	if strings.TrimSpace(repo) != "" {
+		endpoint = base + "/repos/" + strings.TrimSpace(repo)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return TokenCheckResult{
+			OK:      false,
+			Status:  "error",
+			Message: fmt.Sprintf("failed to build GitHub check request: %v", err),
+		}
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "software-factory")
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return TokenCheckResult{
+			OK:      false,
+			Status:  "error",
+			Message: fmt.Sprintf("GitHub API check failed: %v", err),
+		}
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusUnauthorized:
+		return TokenCheckResult{
+			OK:      false,
+			Status:  "invalid",
+			Message: "GitHub token is invalid or expired (HTTP 401).",
+		}
+	case http.StatusForbidden:
+		return TokenCheckResult{
+			OK:      false,
+			Status:  "no_access",
+			Message: fmt.Sprintf("GitHub token lacks access to %s (HTTP 403).", repo),
+		}
+	case http.StatusNotFound:
+		return TokenCheckResult{
+			OK:      false,
+			Status:  "no_access",
+			Message: fmt.Sprintf("Repository %s not found or token lacks access (HTTP 404).", repo),
+		}
+	case http.StatusOK:
+		if strings.TrimSpace(repo) == "" {
+			return TokenCheckResult{
+				OK:      true,
+				Status:  "ok",
+				Message: "GitHub token is valid.",
+			}
+		}
+		var payload struct {
+			Permissions struct {
+				Push bool `json:"push"`
+			} `json:"permissions"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&payload); err == nil && !payload.Permissions.Push {
+			return TokenCheckResult{
+				OK:      false,
+				Status:  "read_only",
+				Message: fmt.Sprintf("GitHub token has read-only access to %s (push permission required).", repo),
+			}
+		}
+		return TokenCheckResult{
+			OK:      true,
+			Status:  "ok",
+			Message: fmt.Sprintf("GitHub token is valid and has write access to %s.", repo),
+		}
+	default:
+		return TokenCheckResult{
+			OK:      false,
+			Status:  "error",
+			Message: fmt.Sprintf("GitHub API returned unexpected HTTP %d.", resp.StatusCode),
+		}
+	}
+}
 
 type ghHostEntry struct {
 	OAuthToken string `yaml:"oauth_token"`
