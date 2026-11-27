@@ -37,7 +37,6 @@ docker build -t software-factory:latest -f deploy/Dockerfile .
 docker build -t software-factory-dashboard:latest -f web/Dockerfile web
 ```
 
-*(Optional: push these to GHCR if you prefer pulling prebuilt images instead of building on the server.)*
 
 ### 1.3 Shared Agent Auth (Subscription OAuth or API Keys)
 You have two options (both can coexist):
@@ -224,6 +223,7 @@ Add the new project entry to `/srv/factory-overview/targets.yaml` using its `FAC
 ```bash
 docker restart factory-overview
 ```
+If you run `factory-overview` with Tailscale Serve and an auto-discovery sync loop (e.g., `sync-targets.py` polling `factory.role=dashboard` containers and extracting `read_only_token` from `factory.role=core` `FACTORY_OPERATORS_JSON`), new factories are picked up automatically without manual edits or `401` errors.
 
 ---
 
