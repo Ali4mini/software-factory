@@ -1392,11 +1392,11 @@ export interface GitHubCheckResult {
 }
 
 export async function fetchGitHubCheck(): Promise<GitHubCheckResult> {
-  const res = await fetch("/api/v1/github/check", { credentials: "include" });
-  if (!res.ok) {
-    throw new Error(`GitHub check failed: HTTP ${res.status}`);
-  }
-  return res.json() as Promise<GitHubCheckResult>;
+  return (
+    defaultAPIClient as unknown as {
+      request: <T>(path: string, init?: RequestInit) => Promise<T>;
+    }
+  ).request<GitHubCheckResult>("/api/v1/github/check");
 }
 
 export interface LabelsCheckResult {
@@ -1406,22 +1406,19 @@ export interface LabelsCheckResult {
 }
 
 export async function fetchLabelsCheck(): Promise<LabelsCheckResult> {
-  const res = await fetch("/api/v1/github/labels/check", {
-    credentials: "include",
-  });
-  if (!res.ok) {
-    throw new Error(`Labels check failed: HTTP ${res.status}`);
-  }
-  return res.json() as Promise<LabelsCheckResult>;
+  return (
+    defaultAPIClient as unknown as {
+      request: <T>(path: string, init?: RequestInit) => Promise<T>;
+    }
+  ).request<LabelsCheckResult>("/api/v1/github/labels/check");
 }
 
 export async function createMissingLabels(): Promise<LabelsCheckResult> {
-  const res = await fetch("/api/v1/github/labels/create", {
+  return (
+    defaultAPIClient as unknown as {
+      request: <T>(path: string, init?: RequestInit) => Promise<T>;
+    }
+  ).request<LabelsCheckResult>("/api/v1/github/labels/create", {
     method: "POST",
-    credentials: "include",
   });
-  if (!res.ok) {
-    throw new Error(`Create labels failed: HTTP ${res.status}`);
-  }
-  return res.json() as Promise<LabelsCheckResult>;
 }
