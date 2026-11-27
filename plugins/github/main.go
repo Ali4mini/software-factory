@@ -201,6 +201,17 @@ func dispatchRPC(ctx context.Context, client *GitHubClient, method string, rawPa
 		}
 		return res, nil
 
+	case pluginhost.MethodSourceListIssues:
+		var params ListIssuesParams
+		if rpcErr := decodeParams(rawParams, &params); rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := client.ListOpenIssues(ctx, params)
+		if err != nil {
+			return nil, mapClientError(err)
+		}
+		return res, nil
+
 	case pluginhost.MethodSinkPostComment:
 		var params PostCommentParams
 		if rpcErr := decodeParams(rawParams, &params); rpcErr != nil {

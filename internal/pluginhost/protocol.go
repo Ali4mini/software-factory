@@ -29,6 +29,7 @@ const (
 	MethodPluginHealth      = "plugin.health"
 	MethodSourcePoll        = "source.poll"
 	MethodSourceCreateIssue = "source.create_issue"
+	MethodSourceListIssues  = "source.list_issues"
 	MethodSinkPostComment   = "sink.post_comment"
 	MethodSinkNotify        = "sink.notify"
 	MethodAgentRun          = "agent.run"

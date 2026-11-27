@@ -124,6 +124,17 @@ type CreateIssueResult struct {
 	URL         string `json:"url"`
 }
 
+// ListIssuesParams mirrors plugins/github source.list_issues request parameters.
+type ListIssuesParams struct {
+	Repo  string `json:"repo,omitempty"`
+	Limit int    `json:"limit,omitempty"`
+}
+
+// ListIssuesResult mirrors plugins/github source.list_issues response payload.
+type ListIssuesResult struct {
+	Issues []pluginhost.OpenIssueSummary `json:"issues"`
+}
+
 // PostCommentParams mirrors plugins/github sink.post_comment request parameters.
 type PostCommentParams struct {
 	Repo      string `json:"repo,omitempty"`
@@ -617,19 +628,20 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		}
 
 		planParams := pluginhost.AgentRunParams{
-			RunID:         run.ID,
-			Step:          "spec",
-			WorkspaceDir:  workspaceDir,
-			IssueNumber:   run.IssueNumber,
-			IssueTitle:    run.IssueTitle,
-			IssueBody:     rctx.issueBody,
-			HumanAnswers:  rctx.humanAnswers,
-			ResumeSession: specRT.sessionID != "",
-			ProjectRules:  projectRules,
-			IssueLabels:   rctx.issueLabels,
-			Harness:       plannerHarness,
-			Model:         plannerModel,
-			Round:         1,
+			RunID:              run.ID,
+			Step:               "spec",
+			WorkspaceDir:       workspaceDir,
+			IssueNumber:        run.IssueNumber,
+			IssueTitle:         run.IssueTitle,
+			IssueBody:          rctx.issueBody,
+			ExistingOpenIssues: e.listOpenIssues(ctx, cfg.Project.Repo, run.IssueNumber),
+			HumanAnswers:       rctx.humanAnswers,
+			ResumeSession:      specRT.sessionID != "",
+			ProjectRules:       projectRules,
+			IssueLabels:        rctx.issueLabels,
+			Harness:            plannerHarness,
+			Model:              plannerModel,
+			Round:              1,
 		}
 		planRes, planRaw, err := e.runAgentStep(ctx, run, &specStep, workspaceDir, plannerPlugin, planParams, plannerEffort, harnessArgsForSelection(cfg.Crew.Planner, plannerHarness), specRT)
 		if specRT.sessionID != "" && (err != nil || planRes.Status == "failed") && ctx.Err() == nil {
@@ -709,7 +721,12 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 			createdNums := make([]int, 0, len(planRes.ChildIssues))
 			createdURLs := make([]string, 0, len(planRes.ChildIssues))
 			for _, ci := range planRes.ChildIssues {
-				labels := ensureLabel(ci.Labels, cfg.Project.TriggerLabel)
+				var labels []string
+				if cfg.Project.AutoLabelChildren {
+					labels = ensureLabel(ci.Labels, cfg.Project.TriggerLabel)
+				} else {
+					labels = removeLabel(ci.Labels, cfg.Project.TriggerLabel)
+				}
 				var created CreateIssueResult
 				if err := e.plugins.Call(ctx, e.githubPlugin, pluginhost.MethodSourceCreateIssue, CreateIssueParams{
 					Repo:        cfg.Project.Repo,
@@ -727,7 +744,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 				createdURLs = append(createdURLs, created.URL)
 			}
 
-			summaryComment := formatSplitSummaryComment(planRes.ChildIssues, createdNums, createdURLs)
+			summaryComment := formatSplitSummaryComment(planRes.ChildIssues, createdNums, createdURLs, cfg.Project.AutoLabelChildren, cfg.Project.TriggerLabel)
 			if err := e.postComment(ctx, run.IssueNumber, summaryComment); err != nil {
 				e.logger.Warn("failed to post split summary comment", "run_id", run.ID, "error", err)
 			}
@@ -2415,6 +2432,31 @@ func loadProjectRules(workspaceDir string) string {
 	return ""
 }
 
+func (e *Engine) listOpenIssues(ctx context.Context, repo string, excludeIssue int) []pluginhost.OpenIssueSummary {
+	if e.plugins == nil || strings.TrimSpace(e.githubPlugin) == "" {
+		return nil
+	}
+	var res ListIssuesResult
+	if err := e.plugins.Call(ctx, e.githubPlugin, pluginhost.MethodSourceListIssues, ListIssuesParams{
+		Repo:  repo,
+		Limit: 50,
+	}, &res); err != nil {
+		e.logger.Debug("list open issues for planner skipped", "error", err)
+		return nil
+	}
+	if len(res.Issues) == 0 {
+		return nil
+	}
+	filtered := make([]pluginhost.OpenIssueSummary, 0, len(res.Issues))
+	for _, it := range res.Issues {
+		if it.Number <= 0 || it.Number == excludeIssue {
+			continue
+		}
+		filtered = append(filtered, it)
+	}
+	return filtered
+}
+
 func ensureLabel(labels []string, required string) []string {
 	required = strings.TrimSpace(required)
 	out := make([]string, 0, len(labels)+1)
@@ -2435,6 +2477,22 @@ func ensureLabel(labels []string, required string) []string {
 	return out
 }
 
+func removeLabel(labels []string, excluded string) []string {
+	excluded = strings.TrimSpace(excluded)
+	out := make([]string, 0, len(labels))
+	for _, l := range labels {
+		trimmed := strings.TrimSpace(l)
+		if trimmed == "" {
+			continue
+		}
+		if excluded != "" && strings.EqualFold(trimmed, excluded) {
+			continue
+		}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
 func formatQuestionsComment(questions []string, summary string) string {
 	var b strings.Builder
 	b.WriteString("Factory needs clarification before continuing:\n")
@@ -2451,7 +2509,7 @@ func formatQuestionsComment(questions []string, summary string) string {
 	return b.String()
 }
 
-func formatSplitSummaryComment(children []pluginhost.ChildIssue, nums []int, urls []string) string {
+func formatSplitSummaryComment(children []pluginhost.ChildIssue, nums []int, urls []string, autoLabeled bool, triggerLabel string) string {
 	var b strings.Builder
 	b.WriteString("Factory decomposed this issue into smaller atomic child issues:\n\n")
 	for i, ci := range children {
@@ -2464,6 +2522,9 @@ func formatSplitSummaryComment(children []pluginhost.ChildIssue, nums []int, url
 		} else {
 			fmt.Fprintf(&b, "- %s\n", ci.Title)
 		}
+	}
+	if !autoLabeled && strings.TrimSpace(triggerLabel) != "" {
+		fmt.Fprintf(&b, "\nChild issues were created without the `%s` label so you can review them and apply `%s` in dependency order.", strings.TrimSpace(triggerLabel), strings.TrimSpace(triggerLabel))
 	}
 	return b.String()
 }

@@ -99,6 +99,24 @@ type CreateIssueResult struct {
 	URL         string `json:"url"`
 }
 
+// ListIssuesParams is the request payload for source.list_issues.
+type ListIssuesParams struct {
+	Repo  string `json:"repo,omitempty"`
+	Limit int    `json:"limit,omitempty"`
+}
+
+// OpenIssueSummary describes a single open issue returned by source.list_issues.
+type OpenIssueSummary struct {
+	Number int      `json:"number"`
+	Title  string   `json:"title"`
+	Labels []string `json:"labels,omitempty"`
+}
+
+// ListIssuesResult is the response payload for source.list_issues.
+type ListIssuesResult struct {
+	Issues []OpenIssueSummary `json:"issues"`
+}
+
 // PostCommentParams is the request payload for sink.post_comment.
 type PostCommentParams struct {
 	Repo      string `json:"repo,omitempty"`
@@ -546,6 +564,58 @@ func (c *GitHubClient) CreateIssue(ctx context.Context, params CreateIssueParams
 		IssueNumber: out.Number,
 		URL:         out.HTMLURL,
 	}, nil
+}
+
+// ListOpenIssues returns a compact list of open issues (excluding pull requests)
+// for a repository so the planner can recognize tracking issues and avoid duplicates.
+func (c *GitHubClient) ListOpenIssues(ctx context.Context, params ListIssuesParams) (ListIssuesResult, error) {
+	owner, repo, err := c.resolveRepo(params.Repo)
+	if err != nil {
+		return ListIssuesResult{}, err
+	}
+	limit := params.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 100 {
+		limit = 100
+	}
+
+	q := url.Values{}
+	q.Set("state", "open")
+	q.Set("per_page", strconv.Itoa(limit))
+	q.Set("sort", "updated")
+	q.Set("direction", "desc")
+
+	path := fmt.Sprintf("/repos/%s/%s/issues?%s", url.PathEscape(owner), url.PathEscape(repo), q.Encode())
+	req, err := c.newRequest(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return ListIssuesResult{}, err
+	}
+
+	var items []ghIssue
+	if _, _, err := c.doJSON(req, &items); err != nil {
+		return ListIssuesResult{}, err
+	}
+
+	issues := make([]OpenIssueSummary, 0, len(items))
+	for _, it := range items {
+		if it.PullRequest != nil {
+			continue
+		}
+		labels := make([]string, 0, len(it.Labels))
+		for _, l := range it.Labels {
+			if l.Name != "" {
+				labels = append(labels, l.Name)
+			}
+		}
+		issues = append(issues, OpenIssueSummary{
+			Number: it.Number,
+			Title:  it.Title,
+			Labels: labels,
+		})
+	}
+	return ListIssuesResult{Issues: issues}, nil
 }
 
 // PostComment posts a comment on an issue or pull request.

@@ -99,7 +99,7 @@ func preparePlannerPrompt(params pluginhost.AgentRunParams) pluginhost.AgentRunR
 	b.WriteString("You are the Factory Planner agent. Triage the issue and choose exactly one outcome:\n")
 	b.WriteString("1. If requirements are clear and scoped for a single atomic PR, produce a concrete implementation specification in `spec_markdown` with `status: \"done\"`.\n")
 	b.WriteString("2. If critical requirements are ambiguous or missing, ask concise blocking questions in `questions` with `status: \"waiting_human\"`, and provide 2-4 concrete pre-defined answer choices per question in `question_options` so the human can pick an option or type a custom reply.\n")
-	b.WriteString("3. If the issue is oversized and spans multiple independent deliverables, decompose it into atomic `child_issues` with `status: \"done\"`.\n")
+	b.WriteString("3. If the issue is oversized and spans multiple independent deliverables, decompose it into atomic `child_issues` with `status: \"done\"`. Before creating any child issue, check both the issue description and `Other Open Issues in Repository`: NEVER create a child issue that duplicates an already-open issue. If this is a tracking/umbrella issue whose deliverables are already covered by existing open issues, do NOT return `child_issues`; instead return `status: \"waiting_human\"` noting which existing open issues already cover the work and asking the human how to proceed (e.g., close/unlabel this tracking issue or specify any remaining untracked work).\n")
 	b.WriteString("Set `risk_flag: true` with a concise `risk_reason` if the work touches security, authentication, migrations, destructive data changes, or factory/CI configuration.\n\n")
 
 	b.WriteString("## Issue\n")
@@ -113,6 +113,21 @@ func preparePlannerPrompt(params pluginhost.AgentRunParams) pluginhost.AgentRunR
 		b.WriteString("\n### Issue Description\n")
 		b.WriteString(body)
 		b.WriteString("\n")
+	}
+
+	if len(params.ExistingOpenIssues) > 0 {
+		b.WriteString("\n## Other Open Issues in Repository\n")
+		b.WriteString("Do not create duplicate child issues for work already tracked below:\n")
+		for _, oi := range params.ExistingOpenIssues {
+			if oi.Number <= 0 {
+				continue
+			}
+			if len(oi.Labels) > 0 {
+				fmt.Fprintf(&b, "- #%d: %s [%s]\n", oi.Number, strings.TrimSpace(oi.Title), strings.Join(oi.Labels, ", "))
+			} else {
+				fmt.Fprintf(&b, "- #%d: %s\n", oi.Number, strings.TrimSpace(oi.Title))
+			}
+		}
 	}
 
 	if rules := strings.TrimSpace(params.ProjectRules); rules != "" {
@@ -155,7 +170,7 @@ func preparePlannerPrompt(params pluginhost.AgentRunParams) pluginhost.AgentRunR
     {"question": "clarifying question if waiting_human", "options": ["Option A (recommended)", "Option B"]}
   ],
   "child_issues": [
-    {"title": "atomic sub-issue title", "body": "scope and acceptance criteria", "labels": ["factory"]}
+    {"title": "atomic sub-issue title", "body": "scope and acceptance criteria", "labels": []}
   ],
   "risk_flag": false,
   "risk_reason": ""

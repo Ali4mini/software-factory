@@ -116,17 +116,26 @@ type ChatCitation struct {
 	Label string `json:"label,omitempty"`
 }
 
+// OpenIssueSummary describes an existing open issue passed to the planner so it
+// can recognize tracking/umbrella issues and avoid creating duplicate child issues.
+type OpenIssueSummary struct {
+	Number int      `json:"number"`
+	Title  string   `json:"title"`
+	Labels []string `json:"labels,omitempty"`
+}
+
 // AgentRunParams is the request payload for agent.run across built-in crew plugins.
 type AgentRunParams struct {
-	Mode            string             `json:"mode,omitempty"` // "prepare" | "parse" | ""
-	RunID           string             `json:"run_id,omitempty"`
-	Step            string             `json:"step,omitempty"`
-	WorkspaceDir    string             `json:"workspace_dir,omitempty"`
-	SpecPath        string             `json:"spec_path,omitempty"`
-	IssueNumber     int                `json:"issue_number,omitempty"`
-	IssueTitle      string             `json:"issue_title,omitempty"`
-	IssueBody       string             `json:"issue_body,omitempty"`
-	HumanAnswers    []string           `json:"human_answers,omitempty"`
+	Mode               string             `json:"mode,omitempty"` // "prepare" | "parse" | ""
+	RunID              string             `json:"run_id,omitempty"`
+	Step               string             `json:"step,omitempty"`
+	WorkspaceDir       string             `json:"workspace_dir,omitempty"`
+	SpecPath           string             `json:"spec_path,omitempty"`
+	IssueNumber        int                `json:"issue_number,omitempty"`
+	IssueTitle         string             `json:"issue_title,omitempty"`
+	IssueBody          string             `json:"issue_body,omitempty"`
+	ExistingOpenIssues []OpenIssueSummary `json:"existing_open_issues,omitempty"`
+	HumanAnswers       []string           `json:"human_answers,omitempty"`
 	ResumeSession   bool               `json:"resume_session,omitempty"`
 	SpecMarkdown    string             `json:"spec_markdown,omitempty"`
 	ProjectRules    string             `json:"project_rules,omitempty"`

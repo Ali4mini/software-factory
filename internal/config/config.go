@@ -73,13 +73,14 @@ func (s GitSigningConfig) EffectiveKeyEnv() string {
 
 // ProjectConfig defines repository identity and GitHub label conventions.
 type ProjectConfig struct {
-	Name          string `yaml:"name" json:"name"`
-	Repo          string `yaml:"repo" json:"repo"`
-	DefaultBranch string `yaml:"default_branch" json:"default_branch"`
-	BranchPrefix  string `yaml:"branch_prefix" json:"branch_prefix"`
-	TriggerLabel  string `yaml:"trigger_label" json:"trigger_label"`
-	WaitingLabel  string `yaml:"waiting_label" json:"waiting_label"`
-	RiskyLabel    string `yaml:"risky_label" json:"risky_label"`
+	Name              string `yaml:"name" json:"name"`
+	Repo              string `yaml:"repo" json:"repo"`
+	DefaultBranch     string `yaml:"default_branch" json:"default_branch"`
+	BranchPrefix      string `yaml:"branch_prefix" json:"branch_prefix"`
+	TriggerLabel      string `yaml:"trigger_label" json:"trigger_label"`
+	WaitingLabel      string `yaml:"waiting_label" json:"waiting_label"`
+	RiskyLabel        string `yaml:"risky_label" json:"risky_label"`
+	AutoLabelChildren bool   `yaml:"auto_label_children,omitempty" json:"auto_label_children,omitempty"`
 }
 
 // SandboxConfig defines resource caps and execution backend settings for run steps.

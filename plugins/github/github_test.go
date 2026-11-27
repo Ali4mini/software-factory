@@ -789,3 +789,45 @@ func TestClient_PollIgnoresFactoryCommentsAndPostCommentAddsMarker(t *testing.T)
 		t.Fatalf("unexpected human_reply event: %+v", res.Events[0])
 	}
 }
+
+func TestClient_ListOpenIssuesExcludesPullRequests(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/repos/owner/repo/issues" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.URL.Query().Get("state") != "open" {
+			t.Errorf("state query = %q, want open", r.URL.Query().Get("state"))
+		}
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{
+				"number": 6,
+				"title":  "Owner decisions",
+				"labels": []map[string]any{{"name": "factory"}},
+			},
+			{
+				"number":       25,
+				"title":        "PR: Backend foundation",
+				"pull_request": map[string]any{"url": "https://api.github.com/repos/owner/repo/pulls/25"},
+			},
+			{
+				"number": 8,
+				"title":  "Checkout flow",
+				"labels": []map[string]any{},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	client := NewGitHubClient(srv.URL, "tok", "owner/repo", srv.Client())
+	res, err := client.ListOpenIssues(context.Background(), ListIssuesParams{Limit: 20})
+	if err != nil {
+		t.Fatalf("ListOpenIssues error = %v", err)
+	}
+	if len(res.Issues) != 2 {
+		t.Fatalf("len(Issues) = %d, want 2 (PR excluded), got %+v", len(res.Issues), res.Issues)
+	}
+	if res.Issues[0].Number != 6 || res.Issues[1].Number != 8 {
+		t.Fatalf("unexpected issues: %+v", res.Issues)
+	}
+}

@@ -678,99 +678,126 @@ func TestEngine_WaitingHumanPausesFreesSandboxAndResumes(t *testing.T) {
 }
 
 func TestEngine_PlannerSplitsOversizedIssueIntoChildIssues(t *testing.T) {
-	ctx := context.Background()
-	st := openTestStore(t)
-	cfg := testConfig()
-	sb := &fakeSandboxRunner{wsBase: t.TempDir()}
+	for _, autoLabel := range []bool{false, true} {
+		name := "default_no_auto_label"
+		if autoLabel {
+			name = "auto_label_children_enabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			st := openTestStore(t)
+			cfg := testConfig()
+			cfg.Project.AutoLabelChildren = autoLabel
+			sb := &fakeSandboxRunner{wsBase: t.TempDir()}
 
-	nextIssueNum := 401
-	plugins := &fakePluginCaller{
-		handler: func(pluginName, method string, params map[string]any) (any, error) {
-			switch pluginName {
-			case "planner":
-				if params["mode"] == "prepare" {
-					return pluginhost.AgentRunResult{Status: "done", Prompt: "plan"}, nil
+			nextIssueNum := 401
+			var seenOpenIssues []any
+			plugins := &fakePluginCaller{
+				handler: func(pluginName, method string, params map[string]any) (any, error) {
+					switch pluginName {
+					case "planner":
+						if params["mode"] == "prepare" {
+							if raw, ok := params["existing_open_issues"].([]any); ok {
+								seenOpenIssues = raw
+							}
+							return pluginhost.AgentRunResult{Status: "done", Prompt: "plan"}, nil
+						}
+						return pluginhost.AgentRunResult{
+							Status:  "done",
+							Summary: "issue too big; split into 2 atomic child issues",
+							ChildIssues: []pluginhost.ChildIssue{
+								{Title: "Part 1: Backend API", Body: "Implement API", Labels: []string{"backend", cfg.Project.TriggerLabel}},
+								{Title: "Part 2: Frontend UI", Body: "Implement UI"},
+							},
+						}, nil
+					case "github":
+						switch method {
+						case pluginhost.MethodSourceListIssues:
+							return ListIssuesResult{
+								Issues: []pluginhost.OpenIssueSummary{
+									{Number: 40, Title: "Rewrite entire billing system", Labels: []string{"factory"}},
+									{Number: 12, Title: "Existing payment webhook", Labels: []string{"backend"}},
+								},
+							}, nil
+						case pluginhost.MethodSourceCreateIssue:
+							num := nextIssueNum
+							nextIssueNum++
+							return CreateIssueResult{
+								IssueNumber: num,
+								URL:         fmt.Sprintf("https://github.com/acme/demo/issues/%d", num),
+							}, nil
+						case pluginhost.MethodSinkPostComment:
+							return PostCommentResult{CommentID: 88}, nil
+						}
+					}
+					return nil, fmt.Errorf("unexpected call %s.%s", pluginName, method)
+				},
+			}
+
+			seedRun(t, st, store.Run{
+				ID:          "run-split-1",
+				IssueNumber: 40,
+				IssueTitle:  "Rewrite entire billing system",
+				IssueURL:    "https://github.com/acme/demo/issues/40",
+				Branch:      "factory/issue-40",
+				Status:      "queued",
+				CurrentStep: "spec",
+			})
+
+			eng := NewEngine(EngineDeps{
+				Config:      cfg,
+				Store:       st,
+				Sandbox:     sb,
+				Plugins:     plugins,
+				Harnesses:   harness.NewDefaultRegistry(),
+				ArtifactDir: t.TempDir(),
+			})
+
+			if err := eng.ExecuteRun(ctx, "run-split-1"); err != nil {
+				t.Fatalf("ExecuteRun error = %v", err)
+			}
+
+			got, err := st.GetRun(ctx, "run-split-1")
+			if err != nil {
+				t.Fatalf("GetRun error = %v", err)
+			}
+			if got.Status != "done" {
+				t.Fatalf("parent run.Status = %q, want %q", got.Status, "done")
+			}
+			if got.FinishedAt == nil {
+				t.Fatal("expected FinishedAt to be set for split parent run")
+			}
+			if len(seenOpenIssues) != 1 {
+				t.Fatalf("planner existing_open_issues count = %d, want 1 (excluding current issue #40), got %+v", len(seenOpenIssues), seenOpenIssues)
+			}
+
+			createCalls := plugins.callsFor("github", pluginhost.MethodSourceCreateIssue)
+			if len(createCalls) != 2 {
+				t.Fatalf("source.create_issue calls = %d, want 2", len(createCalls))
+			}
+			for i, c := range createCalls {
+				if int(c.Params["parent_issue"].(float64)) != 40 {
+					t.Errorf("create_issue[%d] parent_issue = %v, want 40", i, c.Params["parent_issue"])
 				}
-				return pluginhost.AgentRunResult{
-					Status:  "done",
-					Summary: "issue too big; split into 2 atomic child issues",
-					ChildIssues: []pluginhost.ChildIssue{
-						{Title: "Part 1: Backend API", Body: "Implement API", Labels: []string{"backend"}},
-						{Title: "Part 2: Frontend UI", Body: "Implement UI"},
-					},
-				}, nil
-			case "github":
-				switch method {
-				case pluginhost.MethodSourceCreateIssue:
-					num := nextIssueNum
-					nextIssueNum++
-					return CreateIssueResult{
-						IssueNumber: num,
-						URL:         fmt.Sprintf("https://github.com/acme/demo/issues/%d", num),
-					}, nil
-				case pluginhost.MethodSinkPostComment:
-					return PostCommentResult{CommentID: 88}, nil
+				rawLabels, _ := json.Marshal(c.Params["labels"])
+				hasTrigger := strings.Contains(string(rawLabels), cfg.Project.TriggerLabel)
+				if autoLabel && !hasTrigger {
+					t.Errorf("create_issue[%d] labels = %s, want trigger_label %q when auto_label_children=true", i, string(rawLabels), cfg.Project.TriggerLabel)
+				}
+				if !autoLabel && hasTrigger {
+					t.Errorf("create_issue[%d] labels = %s, must NOT include trigger_label %q when auto_label_children=false", i, string(rawLabels), cfg.Project.TriggerLabel)
 				}
 			}
-			return nil, fmt.Errorf("unexpected call %s.%s", pluginName, method)
-		},
-	}
-
-	seedRun(t, st, store.Run{
-		ID:          "run-split-1",
-		IssueNumber: 40,
-		IssueTitle:  "Rewrite entire billing system",
-		IssueURL:    "https://github.com/acme/demo/issues/40",
-		Branch:      "factory/issue-40",
-		Status:      "queued",
-		CurrentStep: "spec",
-	})
-
-	eng := NewEngine(EngineDeps{
-		Config:      cfg,
-		Store:       st,
-		Sandbox:     sb,
-		Plugins:     plugins,
-		Harnesses:   harness.NewDefaultRegistry(),
-		ArtifactDir: t.TempDir(),
-	})
-
-	if err := eng.ExecuteRun(ctx, "run-split-1"); err != nil {
-		t.Fatalf("ExecuteRun error = %v", err)
-	}
-
-	got, err := st.GetRun(ctx, "run-split-1")
-	if err != nil {
-		t.Fatalf("GetRun error = %v", err)
-	}
-	if got.Status != "done" {
-		t.Fatalf("parent run.Status = %q, want %q", got.Status, "done")
-	}
-	if got.FinishedAt == nil {
-		t.Fatal("expected FinishedAt to be set for split parent run")
-	}
-
-	createCalls := plugins.callsFor("github", pluginhost.MethodSourceCreateIssue)
-	if len(createCalls) != 2 {
-		t.Fatalf("source.create_issue calls = %d, want 2", len(createCalls))
-	}
-	for i, c := range createCalls {
-		if int(c.Params["parent_issue"].(float64)) != 40 {
-			t.Errorf("create_issue[%d] parent_issue = %v, want 40", i, c.Params["parent_issue"])
-		}
-		rawLabels, _ := json.Marshal(c.Params["labels"])
-		if !strings.Contains(string(rawLabels), cfg.Project.TriggerLabel) {
-			t.Errorf("create_issue[%d] labels = %s, want trigger_label %q", i, string(rawLabels), cfg.Project.TriggerLabel)
-		}
-	}
-	if len(plugins.callsFor("github", pluginhost.MethodSinkPostComment)) != 1 {
-		t.Fatalf("expected summary comment on parent issue")
-	}
-	if len(plugins.callsFor("coder", "")) != 0 {
-		t.Fatal("coder must NOT be invoked when planner splits issue")
-	}
-	if sb.cleanupCount() < 1 {
-		t.Fatal("expected CleanupRun to be called")
+			if len(plugins.callsFor("github", pluginhost.MethodSinkPostComment)) != 1 {
+				t.Fatalf("expected summary comment on parent issue")
+			}
+			if len(plugins.callsFor("coder", "")) != 0 {
+				t.Fatal("coder must NOT be invoked when planner splits issue")
+			}
+			if sb.cleanupCount() < 1 {
+				t.Fatal("expected CleanupRun to be called")
+			}
+		})
 	}
 }
 
