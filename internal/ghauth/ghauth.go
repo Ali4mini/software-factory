@@ -121,6 +121,110 @@ func CheckRepoAccess(ctx context.Context, token, repo, apiBaseURL string) TokenC
 	}
 }
 
+// LabelSpec describes a GitHub repository label to create.
+type LabelSpec struct {
+	Name        string `json:"name"`
+	Color       string `json:"color"`
+	Description string `json:"description,omitempty"`
+}
+
+// LabelsCheckResult describes which required labels are missing from a repository.
+type LabelsCheckResult struct {
+	OK      bool     `json:"ok"`
+	Missing []string `json:"missing"`
+	Error   string   `json:"error,omitempty"`
+}
+
+// CheckRepoLabels checks whether all required labels exist on repo.
+func CheckRepoLabels(ctx context.Context, token, repo, apiBaseURL string, required []string) LabelsCheckResult {
+	tok := strings.TrimSpace(token)
+	if tok == "" || strings.TrimSpace(repo) == "" {
+		return LabelsCheckResult{OK: true}
+	}
+	base := strings.TrimRight(strings.TrimSpace(apiBaseURL), "/")
+	if base == "" {
+		base = DefaultGitHubAPIURL
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/repos/"+strings.TrimSpace(repo)+"/labels?per_page=100", nil)
+	if err != nil {
+		return LabelsCheckResult{OK: false, Error: err.Error()}
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "software-factory")
+
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return LabelsCheckResult{OK: false, Error: err.Error()}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return LabelsCheckResult{OK: false, Error: fmt.Sprintf("HTTP %d", resp.StatusCode)}
+	}
+
+	var existing []struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&existing); err != nil {
+		return LabelsCheckResult{OK: false, Error: err.Error()}
+	}
+
+	have := make(map[string]bool, len(existing))
+	for _, l := range existing {
+		have[strings.ToLower(strings.TrimSpace(l.Name))] = true
+	}
+
+	var missing []string
+	for _, r := range required {
+		trimmed := strings.TrimSpace(r)
+		if trimmed != "" && !have[strings.ToLower(trimmed)] {
+			missing = append(missing, trimmed)
+		}
+	}
+	return LabelsCheckResult{
+		OK:      len(missing) == 0,
+		Missing: missing,
+	}
+}
+
+// CreateRepoLabels creates the given labels on repo (ignoring 422 already-exists).
+func CreateRepoLabels(ctx context.Context, token, repo, apiBaseURL string, labels []LabelSpec) error {
+	tok := strings.TrimSpace(token)
+	if tok == "" || strings.TrimSpace(repo) == "" {
+		return fmt.Errorf("github token and repo are required")
+	}
+	base := strings.TrimRight(strings.TrimSpace(apiBaseURL), "/")
+	if base == "" {
+		base = DefaultGitHubAPIURL
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	endpoint := base + "/repos/" + strings.TrimSpace(repo) + "/labels"
+
+	for _, l := range labels {
+		body, _ := json.Marshal(l)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "software-factory")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusUnprocessableEntity {
+			return fmt.Errorf("create label %q: HTTP %d", l.Name, resp.StatusCode)
+		}
+	}
+	return nil
+}
+
 type ghHostEntry struct {
 	OAuthToken string `yaml:"oauth_token"`
 }

@@ -1398,3 +1398,30 @@ export async function fetchGitHubCheck(): Promise<GitHubCheckResult> {
   }
   return res.json() as Promise<GitHubCheckResult>;
 }
+
+export interface LabelsCheckResult {
+  ok: boolean;
+  missing?: string[];
+  error?: string;
+}
+
+export async function fetchLabelsCheck(): Promise<LabelsCheckResult> {
+  const res = await fetch("/api/v1/github/labels/check", {
+    credentials: "include",
+  });
+  if (!res.ok) {
+    throw new Error(`Labels check failed: HTTP ${res.status}`);
+  }
+  return res.json() as Promise<LabelsCheckResult>;
+}
+
+export async function createMissingLabels(): Promise<LabelsCheckResult> {
+  const res = await fetch("/api/v1/github/labels/create", {
+    method: "POST",
+    credentials: "include",
+  });
+  if (!res.ok) {
+    throw new Error(`Create labels failed: HTTP ${res.status}`);
+  }
+  return res.json() as Promise<LabelsCheckResult>;
+}

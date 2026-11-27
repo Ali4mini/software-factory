@@ -29,7 +29,10 @@ import {
   APIError,
   CapacityResponse,
   GitHubCheckResult,
+  LabelsCheckResult,
+  createMissingLabels,
   fetchGitHubCheck,
+  fetchLabelsCheck,
   ConfigResponse,
   FactoryEvent,
   HealthResponse,
@@ -391,10 +394,25 @@ export function App() {
   const [subscriptions, setSubscriptions] = useState<SubscriptionUsage[]>([]);
   const [sandboxStatus, setSandboxStatus] = useState<SandboxImageStatus | null>(null);
   const [ghCheck, setGhCheck] = useState<GitHubCheckResult | null>(null);
+  const [labelsCheck, setLabelsCheck] = useState<LabelsCheckResult | null>(null);
+  const [creatingLabels, setCreatingLabels] = useState(false);
 
   useEffect(() => {
     fetchGitHubCheck().then(setGhCheck).catch(() => {});
+    fetchLabelsCheck().then(setLabelsCheck).catch(() => {});
   }, []);
+
+  const handleCreateLabels = async () => {
+    setCreatingLabels(true);
+    try {
+      const updated = await createMissingLabels();
+      setLabelsCheck(updated);
+    } catch {
+      // ignore
+    } finally {
+      setCreatingLabels(false);
+    }
+  };
   const [sandboxBuilding, setSandboxBuilding] = useState(false);
   const [sandboxBuildError, setSandboxBuildError] = useState<string | null>(null);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
@@ -1277,6 +1295,33 @@ export function App() {
                 </div>
               </div>
             )}
+            {ghCheck?.ok &&
+              labelsCheck &&
+              !labelsCheck.ok &&
+              (labelsCheck.missing?.length ?? 0) > 0 && (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#FBBF24]/35 bg-[#FBBF24]/10 px-4 py-3 text-xs text-[#FBBF24]"
+                >
+                  <div className="flex items-center gap-3">
+                    <ShieldAlert className="h-4 w-4 shrink-0" />
+                    <div>
+                      <span className="font-semibold">
+                        Missing GitHub Labels:
+                      </span>{" "}
+                      {labelsCheck.missing?.join(", ")}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={creatingLabels}
+                    onClick={() => void handleCreateLabels()}
+                    className="rounded-lg bg-[#B4F224] px-3 py-1.5 text-xs font-semibold text-[#09090B] transition-colors hover:bg-[#c6fa47] disabled:opacity-50"
+                  >
+                    {creatingLabels ? "Creating..." : "Make them right now"}
+                  </button>
+                </div>
+              )}
             {health?.sandbox_mode !== "host" && (
               <SandboxImageBanner
                 status={sandboxStatus}

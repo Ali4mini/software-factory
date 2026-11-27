@@ -428,6 +428,8 @@ func NewServer(deps ServerDeps) *Server {
 func (s *Server) registerPhase0Routes() {
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	s.mux.HandleFunc("GET /api/v1/github/check", s.handleGitHubCheck)
+	s.mux.HandleFunc("GET /api/v1/github/labels/check", s.handleGitHubLabelsCheck)
+	s.mux.HandleFunc("POST /api/v1/github/labels/create", s.handleGitHubLabelsCreate)
 	s.mux.Handle("POST /api/v1/submit", s.RequireAuth(http.HandlerFunc(s.handleSubmit)))
 	s.mux.Handle("GET /api/v1/runs", s.RequireAuth(http.HandlerFunc(s.handleListRuns)))
 	s.mux.Handle("GET /api/v1/runs/{id}", s.RequireAuth(http.HandlerFunc(s.handleGetRun)))
@@ -518,6 +520,69 @@ func (s *Server) handleGitHubCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	res := ghauth.CheckRepoAccess(ctx, ghauth.ResolveToken(), repo, "")
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) requiredRepoLabels() []string {
+	if s.cfg == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	add := func(l string) {
+		l = strings.TrimSpace(l)
+		if l != "" && !seen[strings.ToLower(l)] {
+			seen[strings.ToLower(l)] = true
+			out = append(out, l)
+		}
+	}
+	add(s.cfg.Project.TriggerLabel)
+	add(s.cfg.Project.WaitingLabel)
+	add(s.cfg.Project.RiskyLabel)
+	for _, l := range s.cfg.RiskPolicy.Labels {
+		add(l)
+	}
+	return out
+}
+
+func (s *Server) handleGitHubLabelsCheck(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	repo := ""
+	if s.cfg != nil {
+		repo = s.cfg.Project.Repo
+	}
+	res := ghauth.CheckRepoLabels(ctx, ghauth.ResolveToken(), repo, "", s.requiredRepoLabels())
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleGitHubLabelsCreate(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	repo := ""
+	if s.cfg != nil {
+		repo = s.cfg.Project.Repo
+	}
+	tok := ghauth.ResolveToken()
+	required := s.requiredRepoLabels()
+	check := ghauth.CheckRepoLabels(ctx, tok, repo, "", required)
+	if len(check.Missing) > 0 {
+		specs := make([]ghauth.LabelSpec, 0, len(check.Missing))
+		for _, name := range check.Missing {
+			specs = append(specs, ghauth.LabelSpec{
+				Name:        name,
+				Color:       "1D76DB",
+				Description: "Managed by software-factory",
+			})
+		}
+		if err := ghauth.CreateRepoLabels(ctx, tok, repo, "", specs); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	updated := ghauth.CheckRepoLabels(ctx, tok, repo, "", required)
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
