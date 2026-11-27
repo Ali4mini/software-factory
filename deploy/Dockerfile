@@ -28,7 +28,9 @@ RUN mkdir -p /out && \
 
 FROM alpine:3.21
 
-RUN apk add --no-cache git ca-certificates tzdata openssh-client gnupg docker-cli && \
+RUN apk add --no-cache git ca-certificates tzdata openssh-client gnupg docker-cli nodejs npm && \
+    npm install -g @anthropic-ai/claude-code @openai/codex opencode-ai && \
+    npm cache clean --force && \
     mkdir -p /data /etc/factory
 
 COPY --from=builder /out/factory /usr/local/bin/factory
