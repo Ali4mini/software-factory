@@ -3,6 +3,26 @@
 Newest first. Each entry: what was decided, when, and why. Superseded or
 amended entries stay for history and are marked.
 
+## D19 — Ask AI assistant, clean re-runs & overview auto-discovery (2026-11-27)
+**Decision:**
+- **Ask AI (`chat`):** Enabled by default (`chat.enabled: true`). Runs
+  `factory-plugin-chat` via `SandboxRunner` (with direct `exec` fallback when
+  `Sandbox == nil`) using stateless one-shot CLI invocations (`codex exec`),
+  injecting the latest 20 messages from SQLite (`chat_messages`) as
+  conversation history rather than relying on native CLI session resume or
+  cross-session long-term memory. Responses stream over SSE (`nginx.conf`
+  buffering disabled) and render as Markdown with `#/runs/<id>` links.
+- **Clean Re-run:** Terminal runs (`failed`, `cancelled`, `merged`,
+  `superseded`) can be cleanly re-run via `POST /api/v1/runs/{id}/clean-rerun`.
+  `007_allow_clean_rerun.sql` replaces the table-wide `UNIQUE` constraint on
+  `runs(issue_number)` with partial unique index `idx_runs_active_issue` so
+  historical runs remain preserved while preventing duplicate active runs.
+- **Agency overview (`factory-overview`):** Exposed over Tailscale Serve, with
+  optional host-side auto-discovery (`sync-targets.py`) that discovers
+  `factory.role=dashboard` containers and extracts `read_only_token` from
+  `factory.role=core` `FACTORY_OPERATORS_JSON` so newly spun-up factories
+  appear without manual config or `401` errors.
+
 ## D18 — Sandbox boundary, remote Hermes profiles & VPN dashboard (2026-11-22)
 **Decision:**
 - **Pragmatic Phase 0 sandbox:** Git, GitHub credentials, and project secrets stay
