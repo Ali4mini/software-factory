@@ -28,7 +28,8 @@ RUN mkdir -p /out && \
 
 FROM alpine:3.21
 
-RUN apk add --no-cache git ca-certificates tzdata openssh-client gnupg docker-cli nodejs npm && \
+RUN sed -i 's|dl-cdn.alpinelinux.org|nl.alpinelinux.org|g' /etc/apk/repositories && \
+    apk add --no-cache git ca-certificates tzdata openssh-client gnupg docker-cli nodejs npm && \
     npm install -g @anthropic-ai/claude-code @openai/codex opencode-ai && \
     npm cache clean --force && \
     mkdir -p /data /etc/factory
