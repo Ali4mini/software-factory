@@ -49,7 +49,9 @@ func (s *Server) collectCapacitySnapshot(ctx context.Context) CapacityResponse {
 	if cfg := s.currentConfig(); cfg != nil {
 		project = cfg.Project.Name
 		backend := strings.TrimSpace(cfg.Sandbox.Backend)
-		if backend == "" {
+		if cfg.Sandbox.EffectiveMode() == "host" {
+			backend = "host"
+		} else if backend == "" {
 			backend = "docker"
 		}
 		caps = TenantCaps{

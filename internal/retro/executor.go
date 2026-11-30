@@ -1667,7 +1667,7 @@ func (c *pluginRetroClassifier) Classify(ctx context.Context, req ClassifyReques
 		return nil, fmt.Errorf("resolve retro harness %q: %w", harnessName, err)
 	}
 
-	isHostBackend := strings.EqualFold(strings.TrimSpace(cfg.Sandbox.Backend), "host")
+	isHostBackend := cfg.Sandbox.EffectiveMode() == "host"
 	execWorkDir := strings.TrimSpace(cfg.Sandbox.WorkDir)
 	if execWorkDir == "" {
 		execWorkDir = "/workspace"

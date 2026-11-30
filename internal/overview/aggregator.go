@@ -36,27 +36,31 @@ const (
 type FactoryTarget struct {
 	Name          string `json:"name" yaml:"name"`
 	URL           string `json:"url" yaml:"url"`
+	PublicURL     string `json:"public_url,omitempty" yaml:"public_url,omitempty"`
 	ReadOnlyToken string `json:"read_only_token,omitempty" yaml:"read_only_token,omitempty"`
 }
 
 type sanitizedTarget struct {
-	Name string `json:"name" yaml:"name"`
-	URL  string `json:"url" yaml:"url"`
+	Name      string `json:"name" yaml:"name"`
+	URL       string `json:"url" yaml:"url"`
+	PublicURL string `json:"public_url,omitempty" yaml:"public_url,omitempty"`
 }
 
 // MarshalJSON omits ReadOnlyToken so credentials are never serialized into responses.
 func (t FactoryTarget) MarshalJSON() ([]byte, error) {
 	return json.Marshal(sanitizedTarget{
-		Name: t.Name,
-		URL:  sanitizeURL(t.URL),
+		Name:      t.Name,
+		URL:       sanitizeURL(t.URL),
+		PublicURL: sanitizeURL(t.PublicURL),
 	})
 }
 
 // MarshalYAML omits ReadOnlyToken so credentials are never serialized.
 func (t FactoryTarget) MarshalYAML() (any, error) {
 	return sanitizedTarget{
-		Name: t.Name,
-		URL:  sanitizeURL(t.URL),
+		Name:      t.Name,
+		URL:       sanitizeURL(t.URL),
+		PublicURL: sanitizeURL(t.PublicURL),
 	}, nil
 }
 
@@ -82,6 +86,7 @@ func (t FactoryTarget) LogValue() slog.Value {
 type FactorySnapshot struct {
 	Name              string      `json:"name"`
 	URL               string      `json:"url"`
+	PublicURL         string      `json:"public_url,omitempty"`
 	Status            string      `json:"status"`
 	Error             string      `json:"error,omitempty"`
 	QueuePaused       bool        `json:"queue_paused"`
@@ -201,6 +206,7 @@ func (a *Aggregator) pollFactory(ctx context.Context, target FactoryTarget) Fact
 	snap := FactorySnapshot{
 		Name:       name,
 		URL:        cleanURL,
+		PublicURL:  sanitizeURL(target.PublicURL),
 		Status:     StatusOffline,
 		RecentRuns: []store.Run{},
 	}
@@ -499,9 +505,17 @@ func validateTargets(targets []FactoryTarget) ([]FactoryTarget, error) {
 		if _, err := parseFactoryBaseURL(tgt.URL); err != nil {
 			return nil, fmt.Errorf("target[%d] (%q): %w", i, tgt.Name, err)
 		}
+		var cleanPublicURL string
+		if strings.TrimSpace(tgt.PublicURL) != "" {
+			if _, err := parseFactoryBaseURL(tgt.PublicURL); err != nil {
+				return nil, fmt.Errorf("target[%d] (%q) public_url: %w", i, tgt.Name, err)
+			}
+			cleanPublicURL = sanitizeURL(tgt.PublicURL)
+		}
 		out = append(out, FactoryTarget{
 			Name:          strings.TrimSpace(tgt.Name),
 			URL:           sanitizeURL(tgt.URL),
+			PublicURL:     cleanPublicURL,
 			ReadOnlyToken: strings.TrimSpace(tgt.ReadOnlyToken),
 		})
 	}
@@ -589,7 +603,8 @@ var overviewHTMLTemplate = template.Must(template.New("overview").Funcs(template
           <span class="badge badge-{{.Status}}">{{.Status}}</span>
         </div>
         <div class="meta">
-          {{if isSafeURL .URL}}<a href="{{.URL}}" rel="noopener noreferrer">{{.URL}}</a>{{else}}{{.URL}}{{end}}
+          {{$displayURL := .URL}}{{if .PublicURL}}{{$displayURL = .PublicURL}}{{end}}
+          {{if isSafeURL $displayURL}}<a href="{{$displayURL}}" rel="noopener noreferrer">{{$displayURL}}</a>{{else}}{{$displayURL}}{{end}}
           · {{.LatencyMS}} ms
         </div>
         <div class="kv">

@@ -439,3 +439,67 @@ func TestFuturePluginScaffolds_ManifestsValidAPIv1(t *testing.T) {
 		})
 	}
 }
+
+func TestOverview_PublicURLDisplayedWhilePollingInternalURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/runs":
+			_ = json.NewEncoder(w).Encode(api.ListRunsResponse{Runs: []store.Run{}})
+		case "/api/v1/capacity":
+			_ = json.NewEncoder(w).Encode(api.CapacityResponse{Project: "komak"})
+		case "/api/v1/retro":
+			_ = json.NewEncoder(w).Encode(api.RetroStatusResponse{CapRemaining: 3})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfgJSON := `[{"name":"komak-moshaver","url":"` + srv.URL + `","public_url":"https://komak-moshaver-factory.binux.tech/"}]`
+	targets, err := overview.ParseTargetsConfig([]byte(cfgJSON))
+	if err != nil {
+		t.Fatalf("ParseTargetsConfig error = %v", err)
+	}
+	if len(targets) != 1 || targets[0].PublicURL != "https://komak-moshaver-factory.binux.tech" {
+		t.Fatalf("unexpected parsed targets: %+v", targets)
+	}
+
+	agg := overview.NewAggregator(targets, 2*time.Second)
+	handler := agg.Handler()
+
+	// HTML view should link to the public URL, not the internal polling URL.
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `href="https://komak-moshaver-factory.binux.tech"`) {
+		t.Fatalf("expected public URL link in HTML, got:\n%s", body)
+	}
+	if strings.Contains(body, srv.URL) {
+		t.Fatalf("internal polling URL %q should not be displayed when public_url is set", srv.URL)
+	}
+
+	// JSON view should expose both url and public_url.
+	jsonReq := httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil)
+	jsonRec := httptest.NewRecorder()
+	handler.ServeHTTP(jsonRec, jsonReq)
+	if jsonRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/overview status = %d, want 200", jsonRec.Code)
+	}
+	var summary overview.AgencySummary
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &summary); err != nil {
+		t.Fatalf("unmarshal overview JSON: %v", err)
+	}
+	if len(summary.Factories) != 1 || summary.Factories[0].PublicURL != "https://komak-moshaver-factory.binux.tech" {
+		t.Fatalf("unexpected factory snapshot: %+v", summary.Factories)
+	}
+
+	// Invalid public_url must be rejected.
+	if _, err := overview.ParseTargetsConfig([]byte(`[{"name":"bad","url":"http://127.0.0.1:8080","public_url":"javascript:alert(1)"}]`)); err == nil {
+		t.Fatal("expected error for invalid public_url scheme, got nil")
+	}
+}

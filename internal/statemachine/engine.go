@@ -621,7 +621,7 @@ func (e *Engine) ExecuteRun(ctx context.Context, runID string) error {
 		}
 
 		specRT := agentRT
-		if artDir := strings.TrimSpace(e.artifactDir); artDir != "" && plannerHarness == "codex" && !strings.EqualFold(strings.TrimSpace(cfg.Sandbox.Backend), "host") {
+		if artDir := strings.TrimSpace(e.artifactDir); artDir != "" && plannerHarness == "codex" && cfg.Sandbox.EffectiveMode() != "host" {
 			specRT.sessionDir = filepath.Join(filepath.Dir(filepath.Clean(artDir)), "sessions", run.ID, "spec")
 			specRT.persistSession = true
 			specRT.sessionID = strings.TrimSpace(rctx.plannerSessionID)
@@ -1674,7 +1674,7 @@ func (e *Engine) runAgentStep(
 	}
 
 	cfg := e.currentConfig()
-	isHostBackend := strings.EqualFold(strings.TrimSpace(cfg.Sandbox.Backend), "host")
+	isHostBackend := cfg.Sandbox.EffectiveMode() == "host"
 	execWorkDir := strings.TrimSpace(cfg.Sandbox.WorkDir)
 	if execWorkDir == "" {
 		execWorkDir = "/workspace"
