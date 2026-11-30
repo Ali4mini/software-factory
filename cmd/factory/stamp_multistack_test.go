@@ -373,11 +373,11 @@ func TestStamp_AllTemplatesUseTwoTierSolReasoningEffortShape(t *testing.T) {
 				if len(role.cfg.Tiers) != 2 {
 					t.Fatalf("%s.%s.tiers len = %d, want 2: %+v", tmpl, role.name, len(role.cfg.Tiers), role.cfg.Tiers)
 				}
-				if role.cfg.Tiers[0].Model != "sol-6.2" || role.cfg.Tiers[0].ReasoningEffort != "low" {
-					t.Errorf("%s.%s.tiers[0] = %+v, want sol-6.2/low", tmpl, role.name, role.cfg.Tiers[0])
+				if role.cfg.Tiers[0].Model != "gpt-6.2-sol" || role.cfg.Tiers[0].ReasoningEffort != "low" {
+					t.Errorf("%s.%s.tiers[0] = %+v, want gpt-6.2-sol/low", tmpl, role.name, role.cfg.Tiers[0])
 				}
-				if role.cfg.Tiers[1].Model != "sol-6.2" || role.cfg.Tiers[1].ReasoningEffort != "high" {
-					t.Errorf("%s.%s.tiers[1] = %+v, want sol-6.2/high", tmpl, role.name, role.cfg.Tiers[1])
+				if role.cfg.Tiers[1].Model != "gpt-6.2-sol" || role.cfg.Tiers[1].ReasoningEffort != "high" {
+					t.Errorf("%s.%s.tiers[1] = %+v, want gpt-6.2-sol/high", tmpl, role.name, role.cfg.Tiers[1])
 				}
 			}
 		})

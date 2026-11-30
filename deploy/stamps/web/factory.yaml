@@ -56,20 +56,20 @@ crew:
     plugin: builtin/planner
     harness: codex
     tiers:
-      - { model: sol-6.2, reasoning_effort: low }
-      - { model: sol-6.2, reasoning_effort: high }
+      - { model: gpt-6.2-sol, reasoning_effort: low }
+      - { model: gpt-6.2-sol, reasoning_effort: high }
   coder:
     plugin: builtin/coder
     harness: codex
     tiers:
-      - { model: sol-6.2, reasoning_effort: low }
-      - { model: sol-6.2, reasoning_effort: high }
+      - { model: gpt-6.2-sol, reasoning_effort: low }
+      - { model: gpt-6.2-sol, reasoning_effort: high }
   reviewer:
     plugin: builtin/reviewer
     harness: codex
     tiers:
-      - { model: sol-6.2, reasoning_effort: low }
-      - { model: sol-6.2, reasoning_effort: high }
+      - { model: gpt-6.2-sol, reasoning_effort: low }
+      - { model: gpt-6.2-sol, reasoning_effort: high }
   release:
     plugin: builtin/release
     auto_merge: true
@@ -95,7 +95,7 @@ retro:
   enabled: true
   plugin: builtin/retro
   harness: codex
-  model: sol-6.2
+  model: gpt-6.2-sol
   scan_cron: "0 2 * * *"
   pr_cron: "0 3 * * 1"
   max_prs_per_week: 3

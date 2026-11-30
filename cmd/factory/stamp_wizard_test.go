@@ -349,7 +349,7 @@ func TestStampWizard_ExistingFactoryYAMLPromptsBeforeOverwrite(t *testing.T) {
 		}
 	}
 
-	// Initial non-interactive stamp creates factory.yaml (with template default codex/sol-6.2).
+	// Initial non-interactive stamp creates factory.yaml (with template default codex/gpt-6.2-sol).
 	var initOut, initErr bytes.Buffer
 	if err := runStamp([]string{
 		"--template", "web",
