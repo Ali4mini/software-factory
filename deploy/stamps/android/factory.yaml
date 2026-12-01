@@ -85,7 +85,7 @@ retro:
 preemption:
   enabled: false
   poll_interval: 10s
-  max_load_avg_ratio: 1.75
+  max_load_avg_ratio: 3.0
   min_free_mem_mb: 1024
   ci_process_patterns: ["Runner.Worker", "gitlab-runner", "actions-runner"]
   ci_lock_files: ["/var/run/ci-active.lock"]
