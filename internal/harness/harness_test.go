@@ -820,3 +820,62 @@ func TestAdapters_ReasoningEffortAndHarnessArgs(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexAdapter_ClassifyQuotaError(t *testing.T) {
+	adapter := NewCodexAdapter()
+
+	cases := []struct {
+		name      string
+		exitCode  int
+		stdout    string
+		stderr    string
+		wantQuota bool
+	}{
+		{
+			name:     "chatgpt usage limit turn.failed",
+			exitCode: 1,
+			stdout: `{"type":"thread.started","thread_id":"01a22f55"}
+{"type":"turn.started"}
+{"type":"error","message":"You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 4:52 AM."}
+{"type":"turn.failed","error":{"message":"You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 4:52 AM."}}`,
+			wantQuota: true,
+		},
+		{
+			name:     "rate limit 429 error",
+			exitCode: 1,
+			stdout: `{"type":"turn.failed","error":{"message":"HTTP 429: rate limit exceeded"}}`,
+			wantQuota: true,
+		},
+		{
+			name:      "ordinary task failure is not quota",
+			exitCode:  1,
+			stdout:    `{"type":"turn.failed","error":{"message":"compilation failed in main.go"}}`,
+			wantQuota: false,
+		},
+		{
+			name:      "exit zero with assistant message mentioning usage limit is not quota",
+			exitCode:  0,
+			stdout:    `{"type":"item.completed","item":{"type":"agent_message","text":"handled usage limit error"}}`,
+			wantQuota: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			qErr := adapter.ClassifyQuotaError(tc.exitCode, []byte(tc.stdout), []byte(tc.stderr))
+			if tc.wantQuota {
+				if qErr == nil {
+					t.Fatal("ClassifyQuotaError() = nil, want *QuotaError")
+				}
+				if !errors.Is(qErr, ErrQuotaExhausted) {
+					t.Errorf("errors.Is(qErr, ErrQuotaExhausted) = false")
+				}
+				if qErr.Harness != "codex" {
+					t.Errorf("qErr.Harness = %q, want codex", qErr.Harness)
+				}
+			} else if qErr != nil {
+				t.Fatalf("ClassifyQuotaError() = %v, want nil", qErr)
+			}
+		})
+	}
+}

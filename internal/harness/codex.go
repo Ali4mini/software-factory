@@ -13,6 +13,7 @@ const codexHarnessName = "codex"
 var (
 	_ Adapter            = (*CodexAdapter)(nil)
 	_ CommandSpecAdapter = (*CodexAdapter)(nil)
+	_ QuotaClassifier    = (*CodexAdapter)(nil)
 )
 
 // CodexAdapter implements Adapter and CommandSpecAdapter for the OpenAI Codex CLI (`codex exec`).
@@ -171,6 +172,7 @@ type codexEvent struct {
 	Item         *codexItem      `json:"item"`
 	Response     *codexResponse  `json:"response"`
 	Usage        *codexUsage     `json:"usage"`
+	Error        json.RawMessage `json:"error"`
 	TotalCostUSD *float64        `json:"total_cost_usd"`
 	CostUSD      *float64        `json:"cost_usd"`
 }
@@ -345,4 +347,66 @@ func joinCodexParts(parts []codexContentPart) string {
 		}
 	}
 	return strings.Join(texts, "\n")
+}
+
+// ClassifyQuotaError inspects a `codex exec` exit code and JSONL error events
+// to distinguish ChatGPT/OpenAI usage-limit or rate-limit stops from ordinary task failures.
+func (a *CodexAdapter) ClassifyQuotaError(exitCode int, stdout, stderr []byte) *QuotaError {
+	var errParts []string
+	hasErrorSignal := exitCode != 0
+
+	for _, line := range bytes.Split(bytes.TrimSpace(stdout), []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var ev codexEvent
+		if err := json.Unmarshal(line, &ev); err != nil {
+			continue
+		}
+		if ev.Type == "error" || ev.Type == "turn.failed" {
+			hasErrorSignal = true
+			if msg := strings.TrimSpace(ev.Message); msg != "" {
+				errParts = append(errParts, msg)
+			}
+		}
+		if msg := extractErrorMessage(ev.Error); msg != "" {
+			hasErrorSignal = true
+			errParts = append(errParts, msg)
+		}
+	}
+
+	if !hasErrorSignal {
+		return nil
+	}
+	if stderrText := strings.TrimSpace(string(stderr)); stderrText != "" {
+		errParts = append(errParts, stderrText)
+	}
+
+	combined := strings.Join(errParts, "\n")
+	if !isCodexQuotaText(combined) {
+		return nil
+	}
+
+	reason := strings.TrimSpace(combined)
+	if len(reason) > 300 {
+		reason = reason[:300] + "..."
+	}
+	return &QuotaError{
+		Harness: codexHarnessName,
+		Reason:  reason,
+	}
+}
+
+func isCodexQuotaText(text string) bool {
+	if isQuotaErrorText(text) {
+		return true
+	}
+	lower := strings.ToLower(text)
+	for _, p := range []string{"usage limit", "hit your usage"} {
+		if strings.Contains(lower, p) {
+			return true
+		}
+	}
+	return false
 }
