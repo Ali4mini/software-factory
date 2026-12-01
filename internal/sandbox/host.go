@@ -31,6 +31,8 @@ var safeHostEnvAllowlist = []string{
 	"GOPATH",
 	"GOMODCACHE",
 	"GOCACHE",
+	"GOPROXY",
+	"GOSUMDB",
 	"CARGO_HOME",
 	"RUSTUP_HOME",
 	"NPM_CONFIG_CACHE",
