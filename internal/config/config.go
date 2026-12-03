@@ -307,7 +307,7 @@ func defaultConfig() Config {
 		Preemption: PreemptionConfig{
 			Enabled:         false,
 			PollInterval:    10 * time.Second,
-			MaxLoadAvgRatio: 1.75,
+			MaxLoadAvgRatio: 0,
 			MinFreeMemMB:    1024,
 		},
 	}
@@ -656,8 +656,8 @@ func (c *Config) Validate() error {
 		if c.Preemption.PollInterval <= 0 {
 			return fmt.Errorf("preemption.poll_interval must be > 0, got %v", c.Preemption.PollInterval)
 		}
-		if c.Preemption.MaxLoadAvgRatio <= 0 {
-			return fmt.Errorf("preemption.max_load_avg_ratio must be > 0, got %v", c.Preemption.MaxLoadAvgRatio)
+		if c.Preemption.MaxLoadAvgRatio < 0 {
+			return fmt.Errorf("preemption.max_load_avg_ratio must be >= 0, got %v", c.Preemption.MaxLoadAvgRatio)
 		}
 		if c.Preemption.MinFreeMemMB < 0 {
 			return fmt.Errorf("preemption.min_free_mem_mb must be >= 0, got %d", c.Preemption.MinFreeMemMB)
