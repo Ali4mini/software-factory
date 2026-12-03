@@ -556,6 +556,9 @@ func tightenPrivatePerms(root string) error {
 	}
 	return filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
 			return walkErr
 		}
 		if p == root {
@@ -563,10 +566,16 @@ func tightenPrivatePerms(root string) error {
 		}
 		st, statErr := d.Info()
 		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				return nil
+			}
 			return statErr
 		}
 		if st.Mode()&os.ModeSocket != 0 {
-			return os.Remove(p)
+			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			return nil
 		}
 		if d.IsDir() {
 			return os.Chmod(p, privateDirMode)
