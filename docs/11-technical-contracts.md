@@ -145,6 +145,13 @@ preemption:
   ci_process_patterns: ["Runner.Worker", "gitlab-runner", "actions-runner"]
   ci_lock_files: ["/var/run/ci-active.lock"]
 
+chat:
+  enabled: true                  # default true; toggles Ask AI drawer
+  harness: codex                 # claude-code | codex | opencode | pi | antigravity | cursor
+  model: gpt-5.4
+  reasoning_effort: medium       # low | medium | high
+  max_turns: 20                  # latest messages injected from SQLite chat_messages
+
 plugins:
   - name: github
     source: builtin://github
@@ -341,7 +348,10 @@ resolving to an `actor_id` (e.g. `alireza`, `partner`, `hermes:<project>`).
 | `/api/v1/runs/{id}/artifacts/{artifactId}` | `GET` | Read artifact contents (spec, diff, verify log, review report) |
 | `/api/v1/runs/{id}/cancel` | `POST` | Cancel queued/running/waiting run (logs operator actor) |
 | `/api/v1/runs/{id}/rerun` | `POST` | Requeue failed/cancelled run (optional `start_tier` override) |
+| `/api/v1/runs/{id}/clean-rerun` | `POST` | Start a fresh run from a terminal run (`failed`/`cancelled`/`merged`/`superseded`), setting `parent_run_id` |
 | `/api/v1/runs/{id}/answer` | `POST` | Submit human answer to `waiting_human` run (also posts GitHub comment) |
+| `/api/v1/chat/sessions` | `GET`/`POST` | List or create Ask AI chat sessions |
+| `/api/v1/chat/sessions/{id}/messages` | `POST` | Send message and stream Ask AI response over SSE |
 | `/api/v1/queue/pause` | `POST` | Pause admission of new runs |
 | `/api/v1/queue/resume` | `POST` | Resume queue admission |
 | `/api/v1/config` | `GET` | Read-only active `factory.yaml` + `factory.lock` |

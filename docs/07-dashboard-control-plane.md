@@ -36,7 +36,12 @@ with no infra-level code and no direct mutation of git config files.
 - Answer or approve dashboard human gates (such as planner `waiting-human`
   clarifications); risky PRs link straight to GitHub for diff review & merge.
 - Re-run a failed or preempted run (optionally starting at an escalated model
-  tier).
+  tier), or trigger a **Clean Re-run** on any terminal run (`failed`, `cancelled`,
+  `merged`, `superseded`) to start a fresh run/branch linked via `parent_run_id`.
+- **Ask AI (`ChatDrawer`):** Query the factory's SQLite state, events, and logs
+  through a read-only AI assistant drawer (streaming SSE, Markdown output with
+  clickable `#/runs/<id>` links), with `enabled`, `harness`, `model`, and
+  `reasoning_effort` configurable in **Crew & Config → AI Assistant**.
 - Trigger a retro run on demand (`factory retro run`).
 - Change *runtime* knobs that are explicitly runtime-safe (e.g. concurrency,
   retro PR cap within bounds) — applied immediately and logged as events with
